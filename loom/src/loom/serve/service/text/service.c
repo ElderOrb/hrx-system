@@ -6,6 +6,7 @@
 
 #include "loom/serve/service/text/service.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "iree/async/util/proactor_pool.h"
@@ -352,6 +353,55 @@ static iree_status_t loom_serve_text_enqueue(
   return iree_ok_status();
 }
 
+// Reads an optional nonnegative decimal process setting. Absent, empty or
+// malformed values keep the default; settings are read once per service.
+static iree_host_size_t loom_serve_text_environment_size(
+    const char* name, iree_host_size_t default_value) {
+  const char* text = getenv(name);
+  if (!text || !*text) {
+    return default_value;
+  }
+  char* end = NULL;
+  const unsigned long long value = strtoull(text, &end, 10);
+  if (*end || text[0] == '-' || value > INT32_MAX) {
+    return default_value;
+  }
+  return (iree_host_size_t)value;
+}
+
+// Input-relative position where a replayed prompt pauses once so the prefix
+// cache can retain a frontier the client's next turn still shares. Row
+// continuations hold only suffix IDs and image prompts keep ordinary chunking.
+static iree_host_size_t loom_serve_text_prefix_pause(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session) {
+  const iree_host_size_t tail = service->prefix_pause.tail;
+  if (!tail || !service->prefixes.capacity ||
+      service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.chat.images.count ||
+      session->request.retained_count != session->request.input.origin ||
+      session->request.input.count <= tail) {
+    return 0;
+  }
+  const iree_host_size_t pause = session->request.input.count - tail;
+  if (pause < service->prefix_pause.minimum ||
+      session->request.input.origin + pause <
+          service->pool.geometry.block_size) {
+    return 0;
+  }
+  return pause;
+}
+
+// Unconsumed input IDs before the row's pause, or zero once it has passed.
+static iree_host_size_t loom_serve_text_prefix_pause_remaining(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session) {
+  const iree_host_size_t pause = loom_serve_text_prefix_pause(service, session);
+  return pause > session->request.input.offset
+             ? pause - session->request.input.offset
+             : 0;
+}
+
 // Delivery owns a published slot and a staging slot. An empty stage permits
 // another epoch even while the preceding output is unread. A full stage behind
 // a stalled consumer pauses only that row; cancellation waits for retirement.
@@ -401,7 +451,8 @@ static iree_status_t loom_serve_text_prepare_ready(
   }
   if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_PREFILL) {
     *out_ready = (loom_serve_ready_span_t){
-        session->request.input.count - session->request.input.offset, 1};
+        session->request.input.count - session->request.input.offset, 1,
+        loom_serve_text_prefix_pause_remaining(service, session)};
   } else {
     // A final single output cannot amortize drafting. Near the context limit,
     // ordinary decode avoids writing speculative KV beyond allocated capacity.
@@ -466,6 +517,9 @@ static iree_status_t loom_serve_text_submit_epoch(
                                : 0,
         .input_offset =
             session->request.input.origin + session->request.input.offset,
+        .input_pause =
+            prefill ? loom_serve_text_prefix_pause_remaining(service, session)
+                    : 0,
         .media = prefill ? loom_serve_text_media_request_input(
                                session->request.media)
                          : NULL,
@@ -653,12 +707,16 @@ static iree_status_t loom_serve_text_capture_prefix(
         session->request.input.origin + session->request.input.count;
     const iree_host_size_t extension_start =
         input_count - iree_min(input_count, window);
+    const iree_host_size_t pause =
+        loom_serve_text_prefix_pause(service, session);
+    const bool tail = pause && session->request.input.offset == pause;
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
-        extension_start, service->pending.prepared.prefix, &evicted, &frontier);
+        extension_start, tail, service->pending.prepared.prefix, &evicted,
+        &frontier);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
@@ -924,6 +982,10 @@ iree_status_t loom_serve_text_service_allocate(
                   .admission = {.budget = options->admission_overtakes}},
       .cache = {.capacity = options->session_cache_capacity},
       .prefixes = {.capacity = options->prefix_cache_capacity},
+      .prefix_pause = {.tail = loom_serve_text_environment_size(
+                           "LOOM_SERVE_PREFIX_TAIL", 64),
+                       .minimum = loom_serve_text_environment_size(
+                           "LOOM_SERVE_PREFIX_TAIL_MIN", 1024)},
       .pool = {.geometry = loom_serve_text_model_pool_usage(model)},
       .scheduling = {
           .model_mode = model_mode,

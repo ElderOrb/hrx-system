@@ -133,6 +133,15 @@ struct loom_serve_text_service_t {
   loom_serve_text_session_cache_t cache;
   // Shared consumed-token frontiers, independent of completed chat histories.
   loom_serve_text_prefix_cache_t prefixes;
+  // Prompt-end prefix capture. Prefill pauses once, `tail` tokens before a
+  // replayed prompt's end, so the frontier a client's next turn extends is
+  // retained; the rendered generation header lies after it. Zero tail disables
+  // the pause. Prompts adding fewer than `minimum` tokens past their reused
+  // prefix do not pause.
+  struct {
+    iree_host_size_t tail;
+    iree_host_size_t minimum;
+  } prefix_pause;
   // Shared CPU encoding scratch, copied into consumer-owned staged output.
   iree_string_builder_t scratch;
   // Shared validated tool records used after complete source parsing.

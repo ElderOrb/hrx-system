@@ -21,6 +21,10 @@ typedef struct loom_serve_ready_span_t {
   // Smallest indivisible prefix, such as one known token or a full verifier.
   // For eligible rows this is positive and no larger than token_count.
   iree_host_size_t minimum_count;
+  // Optional expansion ceiling below token_count, such as a prompt position
+  // where the row must pause for a checkpoint. Zero means no row ceiling. It
+  // never reduces minimum_count, so a selected span stays a strict prefix.
+  iree_host_size_t expansion_limit;
 } loom_serve_ready_span_t;
 
 typedef struct loom_serve_packed_span_t {

@@ -4,6 +4,11 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
 #include "loom/serve/service/text/service_test_fixture.h"
 
 namespace {
@@ -31,6 +36,30 @@ class PrefixServiceTest : public SourceTextServiceTest {
                   "\"prompt_tokens\":" + std::to_string(prompt.size()) + ","),
               std::string::npos)
         << response;
+  }
+
+  // An agent client replays its history without the reply's exact generated
+  // text (for example, it drops reasoning), so the resident row cannot
+  // continue and each turn replays. Returns the cached counts of three turns.
+  std::vector<size_t> ReplayedAgentTurns() {
+    std::vector<size_t> cached;
+    std::string messages = Message("user", "abxabbxaxabb");
+    std::string rendered = "abxabbxaxabb";
+    for (const char* next : {"b", "a", "x"}) {
+      const auto response = Read(Send(Request(messages, 2)));
+      EXPECT_EQ(Content(response), Oracle::Complete(rendered, 2));
+      const size_t begin = response.find("\"cached_tokens\":");
+      EXPECT_NE(begin, std::string::npos) << response;
+      cached.push_back(begin == std::string::npos
+                           ? SIZE_MAX
+                           : std::stoul(response.substr(begin + 16)));
+      // Any reply text other than the generated one forces a replay.
+      const std::string reply = Content(response) == "xx" ? "aa" : "xx";
+      messages += "," + Message("assistant", reply) + "," +
+                  Message("user", next);
+      rendered += reply + "#" + next;
+    }
+    return cached;
   }
 };
 
@@ -239,5 +268,48 @@ TEST_P(PrefixCaptureRetirementTest,
 
 INSTANTIATE_TEST_SUITE_P(NaturalFrontiers, PrefixCaptureRetirementTest,
                          ::testing::Values(4, 8));
+
+// Sets the prompt-end pause settings read when a service is created.
+class ScopedPrefixPause {
+ public:
+  ScopedPrefixPause(const char* tail, const char* minimum) {
+    setenv("LOOM_SERVE_PREFIX_TAIL", tail, 1);
+    setenv("LOOM_SERVE_PREFIX_TAIL_MIN", minimum, 1);
+  }
+  ~ScopedPrefixPause() {
+    unsetenv("LOOM_SERVE_PREFIX_TAIL");
+    unsetenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+  }
+};
+
+TEST_F(PrefixServiceTest, ReplayedTurnsResumeAtPromptEndPause) {
+  ScopedPrefixPause pause("2", "1");
+  Start(4);
+  // The first prompt (12 tokens) pauses at 10. Each later turn appends four
+  // tokens, resumes at the previous pause, and pauses two before its own end.
+  EXPECT_EQ(ReplayedAgentTurns(), (std::vector<size_t>{0, 10, 14}));
+  const auto log =
+      Read(Send("", "X-Loom-Model: fixture-text\r\n", "/logz", "GET"));
+  EXPECT_NE(log.find(R"("event":"prefix_capture")"), std::string::npos) << log;
+}
+
+TEST_F(PrefixServiceTest, ReplayedTurnsUseChunkFrontiersWithoutPause) {
+  ScopedPrefixPause pause("0", "1");
+  Start(4);
+  // Without the pause only chunk frontiers are retained, and a full table of
+  // ancestors stops following the conversation.
+  const auto cached = ReplayedAgentTurns();
+  ASSERT_EQ(cached.size(), 3u);
+  EXPECT_EQ(cached[0], 0u);
+  EXPECT_LT(cached[1], 10u);
+  EXPECT_LT(cached[2], 14u);
+}
+
+TEST_F(PrefixServiceTest, ShortPromptsDoNotPause) {
+  ScopedPrefixPause pause("2", "64");
+  Start(4);
+  // The minimum gain disables the pause, preserving the chunk frontiers.
+  EXPECT_EQ(ReplayedAgentTurns()[1], 8u);
+}
 
 }  // namespace

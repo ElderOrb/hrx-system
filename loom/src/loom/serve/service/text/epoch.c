@@ -89,7 +89,13 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
     const iree_host_size_t remaining_input =
         row->input_count ? row->input_count - span->token_count : 0;
     if (remaining_input) {
-      ready[i] = (loom_serve_ready_span_t){remaining_input, 1};
+      // A row pausing for a prefix checkpoint retires exactly there before its
+      // prompt continues, so the owner can capture that frontier.
+      if (!row->input_pause || span->token_count < row->input_pause) {
+        ready[i] = (loom_serve_ready_span_t){
+            remaining_input, 1,
+            row->input_pause ? row->input_pause - span->token_count : 0};
+      }
     } else {
       const iree_host_size_t minimum_consumed =
           output_limits[i] ? 1 : span->token_count;

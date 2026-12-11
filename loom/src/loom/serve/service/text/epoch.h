@@ -49,6 +49,9 @@ typedef struct loom_serve_text_epoch_row_t {
   iree_host_size_t input_count;
   // Absolute first unconsumed input in the request's prepared token array.
   iree_host_size_t input_offset;
+  // Unconsumed input IDs before a prefix-checkpoint pause, or zero. A cohort
+  // never carries the row past this point; the next turn resumes after it.
+  iree_host_size_t input_pause;
   // Borrowed projected request media, or NULL for an ordinary text request.
   const loom_serve_text_media_input_t* media;
   // Remaining client output allowance, including terminal selection.

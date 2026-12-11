@@ -36,9 +36,12 @@ loom_serve_packing_plan_t loom_serve_pack_spans(
   iree_host_size_t expanded_span = count;
   for (iree_host_size_t i = 0; i < count && remaining; ++i) {
     loom_serve_packed_span_t* span = &spans[i];
+    const loom_serve_ready_span_t* row = &ready[span->row_index];
+    const iree_host_size_t row_limit =
+        row->expansion_limit ? iree_min(row->token_count, row->expansion_limit)
+                             : row->token_count;
     const iree_host_size_t limit =
-        iree_max(span->token_count,
-                 iree_min(ready[span->row_index].token_count, chunk_size));
+        iree_max(span->token_count, iree_min(row_limit, chunk_size));
     const iree_host_size_t extra =
         iree_min(remaining, limit - span->token_count);
     if (extra && expanded_span == count) {

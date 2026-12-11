@@ -373,6 +373,33 @@ TEST(PackingTest, ReservesWholeVerifiersBeforePromptExpansion) {
   }
 }
 
+TEST(PackingTest, ExpansionLimitPausesPromptBeforeItsEnd) {
+  loom_serve_ready_span_t ready[3] = {};
+  ready[0] = {100, 1};
+  ready[0].expansion_limit = 37;
+  ready[1] = {4, 4};
+  ready[2] = {50, 1};
+  ready[2].expansion_limit = 80;
+  loom_serve_packed_span_t spans[3];
+  auto plan = loom_serve_pack_spans(3, ready, 128, 3, 64, 0, spans);
+  ASSERT_EQ(plan.span_count, 3);
+  // The limit stops expansion at the pause point; the freed budget is not
+  // spent past it. A limit above the ready count has no effect.
+  EXPECT_EQ(spans[0].token_count, 37);
+  EXPECT_EQ(spans[1].token_count, 4);
+  EXPECT_EQ(spans[2].token_count, 50);
+  // The chunk size still applies below the limit.
+  plan = loom_serve_pack_spans(3, ready, 128, 3, 16, 0, spans);
+  ASSERT_EQ(plan.span_count, 3);
+  EXPECT_EQ(spans[0].token_count, 16);
+  EXPECT_EQ(spans[2].token_count, 16);
+  // A limit never shrinks an indivisible minimum.
+  ready[1].expansion_limit = 2;
+  plan = loom_serve_pack_spans(3, ready, 128, 3, 64, 0, spans);
+  ASSERT_EQ(plan.span_count, 3);
+  EXPECT_EQ(spans[1].token_count, 4);
+}
+
 TEST(PackingTest, FillsGapsWithoutSplittingOrStarvingVerifiers) {
   const loom_serve_ready_span_t ready[] = {{4, 4}, {4, 4}, {30, 1}};
   loom_serve_packed_span_t spans[3];

@@ -120,19 +120,30 @@ bool loom_serve_text_prefix_cache_evict(
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start,
+    iree_host_size_t extension_start, bool tail,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
   // Include equality when checking ancestors; admission itself is strict.
-  const loom_serve_text_prefix_entry_t* ancestor =
+  loom_serve_text_prefix_entry_t* ancestor =
       loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
-  if (ancestor && (cache->count == cache->capacity || count < extension_start ||
-                   ancestor->count >= extension_start)) {
+  loom_serve_text_prefix_entry_t* entry = NULL;
+  if (tail) {
+    if (ancestor && ancestor->count == count) {
+      return iree_ok_status();
+    }
+    // The previous turn's prompt-end frontier is covered by this one; reusing
+    // its record keeps one growing conversation from filling the table.
+    if (ancestor && ancestor->tail &&
+        loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
+      entry = ancestor;
+    }
+  } else if (ancestor &&
+             (cache->count == cache->capacity || count < extension_start ||
+              ancestor->count >= extension_start)) {
     return iree_ok_status();
   }
-  loom_serve_text_prefix_entry_t* entry = NULL;
   for (iree_host_size_t i = 0; i < cache->capacity && !entry; ++i) {
     if (!cache->entries[i].state) {
       entry = &cache->entries[i];
@@ -165,6 +176,7 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->tokens = copy;
     entry->count = count;
     entry->media = media;
+    entry->tail = tail;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;
   } else {
