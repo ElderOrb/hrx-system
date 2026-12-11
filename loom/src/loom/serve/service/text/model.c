@@ -1065,11 +1065,37 @@ static iree_status_t loom_serve_text_invoke(loom_serve_text_model_t* model,
   return status;
 }
 
+// Accepted rows were admitted with room for this invocation, but the pool may
+// still be returning idle workspace or another pin may be draining when the
+// next epoch is planned. That is backpressure, not a model failure: report it
+// as UNAVAILABLE (nothing is submitted or pinned) so the service can retry the
+// epoch, or shed a request if memory truly cannot be returned.
+static iree_status_t loom_serve_text_model_acquire_invocation(
+    loom_serve_text_model_t* model) {
+  loom_runtime_residency_admission_t admission;
+  IREE_RETURN_IF_ERROR(loom_runtime_residency_try_acquire_admission(
+      model->residency, &admission));
+  model->invocation.refusal = admission;
+  if (admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED) {
+    return iree_ok_status();
+  }
+  return iree_make_status(
+      IREE_STATUS_UNAVAILABLE,
+      admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_DEFERRED
+          ? "text invocation is waiting for memory to be returned"
+          : "text invocation does not fit in available memory");
+}
+
+loom_runtime_residency_admission_t loom_serve_text_model_invocation_refusal(
+    const loom_serve_text_model_t* model) {
+  return model->invocation.refusal;
+}
+
 static iree_status_t loom_serve_text_submit_step(
     loom_serve_text_row_t* row, int32_t initialize,
     loom_runtime_execution_frontier_t* out_frontier) {
   loom_serve_text_model_t* model = row->model;
-  IREE_RETURN_IF_ERROR(loom_runtime_residency_acquire(model->residency));
+  IREE_RETURN_IF_ERROR(loom_serve_text_model_acquire_invocation(model));
   iree_vm_variant_t arguments[TEXT_BINDING_COUNT + 4] = {
       iree_vm_buffer_variant_from_ptr_borrowed(&model->source.vm_types,
                                                model->source.control_state),
@@ -1443,7 +1469,7 @@ iree_status_t loom_serve_text_model_submit_epoch(
         LOOM_SERVE_TEXT_MEDIA_PACKET_FEATURE_ALIGNMENT);
   }
   if (iree_status_is_ok(status)) {
-    status = loom_runtime_residency_acquire(model->residency);
+    status = loom_serve_text_model_acquire_invocation(model);
   }
   if (!iree_status_is_ok(status)) {
     loom_serve_text_media_epoch_deinitialize(&media);

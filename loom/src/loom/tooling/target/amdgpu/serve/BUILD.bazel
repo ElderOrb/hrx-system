@@ -297,6 +297,9 @@ loom_py_test(
 loom_py_test(
     name = "pressure_test",
     size = "small",
+    # These tests assert exact-fit admission; the serving reserve would hold
+    # back part of their small pools.
+    env = {"LOOM_SERVE_STATE_RESERVE_BYTES": "0"},
     srcs = ["//loom/src/loom/serve/server:pressure_test.py"],
     args = [
         "--server=$(rootpath :loom-serve-test-tool)",
@@ -321,6 +324,9 @@ loom_py_test(
 loom_py_test(
     name = "pressure_stress_test",
     size = "medium",
+    # These tests assert exact-fit admission; the serving reserve would hold
+    # back part of their small pools.
+    env = {"LOOM_SERVE_STATE_RESERVE_BYTES": "0"},
     srcs = ["//loom/src/loom/serve/server:pressure_test.py"],
     args = [
         "--server=$(rootpath :loom-serve-test-tool)",
@@ -966,6 +972,9 @@ loom_cc_test(
 
 loom_cc_test(
     name = "weights_test",
+    # These tests assert exact-fit admission; the serving reserve would hold
+    # back part of their small pools.
+    env = {"LOOM_SERVE_STATE_RESERVE_BYTES": "0"},
     srcs = [
         "//loom/src/loom/runtime/parameter:bank_test.cc",
         "//loom/src/loom/runtime/parameter:residency_pressure_test.cc",

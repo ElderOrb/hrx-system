@@ -5,6 +5,8 @@
 
 #include "loom/runtime/parameter/residency.h"
 
+#include <stdlib.h>
+
 #include "iree/base/threading/mutex.h"
 #include "loom/runtime/storage/virtual_pool.h"
 
@@ -1198,9 +1200,29 @@ typedef struct loom_runtime_residency_budget_t {
   uint64_t resident_bytes;
   // Capacity left for mutable state after protecting parameters and workspace.
   uint64_t state_capacity;
+  // Reserve withheld from state_capacity for new mutable state only.
+  uint64_t reserve;
   // Aggregate command peak, including workspace already backed by the pool.
   loom_runtime_memory_headroom_t workspace;
 } loom_runtime_residency_budget_t;
+
+// Bytes of a bounded pool kept free of admitted mutable state so accepted
+// execution always has room for its transient allocations. Default 4 GiB or
+// 4% of the pool limit, whichever is smaller; LOOM_SERVE_STATE_RESERVE_BYTES
+// overrides it (0 restores the previous behaviour).
+static uint64_t loom_runtime_residency_state_reserve(
+    const loom_runtime_residency_cache_t* cache) {
+  static int64_t configured = -2;  // -2 unread, -1 default
+  if (configured == -2) {
+    const char* value = getenv("LOOM_SERVE_STATE_RESERVE_BYTES");
+    configured = value && value[0] ? (int64_t)strtoull(value, NULL, 10) : -1;
+  }
+  if (configured >= 0) {
+    return (uint64_t)configured;
+  }
+  const uint64_t limit = loom_runtime_memory_pool_limit(cache->pool);
+  return iree_min((uint64_t)4 << 30, limit / 25);
+}
 
 // Forecast against service-owned requirements and live reservation accounting.
 // Unpinned weight groups are reclaimable; shared pinned groups count once.
@@ -1259,16 +1281,30 @@ static bool loom_runtime_residency_state_budget(
   if (workspace_bytes > workspace_capacity) {
     return false;
   }
-  out_budget->state_capacity = workspace_capacity - workspace_bytes;
+  // Execution also allocates outside the command workspace peak (state growth
+  // slack, staging, draft and capture buffers). Without a reserve, admission
+  // can book the pool to its last page; the next epoch then cannot get those
+  // transient bytes and stalls or fails. Hold a reserve back from state.
+  const uint64_t reserve = iree_min(loom_runtime_residency_state_reserve(cache),
+                                    workspace_capacity - workspace_bytes);
+  out_budget->reserve = reserve;
+  out_budget->state_capacity = workspace_capacity - workspace_bytes - reserve;
   return true;
 }
 
 static bool loom_runtime_residency_fits(
     const loom_runtime_residency_t* residency, uint64_t additional_state,
     uint64_t private_bytes, loom_runtime_residency_budget_t* out_budget) {
-  return loom_runtime_residency_state_budget(residency, private_bytes,
-                                             out_budget) &&
-         additional_state <= out_budget->state_capacity &&
+  if (!loom_runtime_residency_state_budget(residency, private_bytes,
+                                           out_budget)) {
+    return false;
+  }
+  // Only new mutable state must leave the reserve free. Accepted state and
+  // its execution may use it, which absorbs small growth after admission.
+  if (!additional_state) {
+    out_budget->state_capacity += out_budget->reserve;
+  }
+  return additional_state <= out_budget->state_capacity &&
          out_budget->resident_bytes <=
              out_budget->state_capacity - additional_state;
 }
@@ -1640,6 +1676,16 @@ iree_status_t loom_runtime_residency_acquire(
   return admitted ? iree_ok_status()
                   : iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                                      "model residency is waiting for capacity");
+}
+
+iree_status_t loom_runtime_residency_try_acquire_admission(
+    loom_runtime_residency_t* residency,
+    loom_runtime_residency_admission_t* out_admission) {
+  *out_admission = LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY;
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_residency_cache_query_status(residency->cache));
+  return loom_runtime_residency_acquire_parameters(residency, NULL,
+                                                   out_admission);
 }
 
 iree_status_t loom_runtime_residency_acquire_wait(

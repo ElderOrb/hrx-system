@@ -126,6 +126,14 @@ struct loom_serve_text_service_t {
       // until collection replaces it with the completed delta.
       loom_serve_text_trim_result_t result;
     } trim;
+    // An epoch the pool could not back yet. Waiting is normal while idle
+    // workspace is returned; a wait that outlives the deadline sheds a request.
+    struct {
+      // First refusal of the current wait, or zero when not waiting.
+      iree_time_t since;
+      // Consecutive refused epoch submissions.
+      uint64_t count;
+    } wait;
   } pool;
   // Named native endpoints and their immutable host continuation state.
   loom_serve_text_checkpoint_registry_t checkpoints;

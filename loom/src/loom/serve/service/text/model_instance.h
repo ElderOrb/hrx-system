@@ -105,6 +105,10 @@ struct loom_serve_text_model_t {
     loom_serve_text_epoch_flags_t flags;
     // Exact mixed-input host plan and packet records; empty for text-only.
     loom_serve_text_media_epoch_t media;
+    // Why the last submission was refused memory, for the service to choose
+    // between waiting (DEFERRED) and shedding a request (CAPACITY). Only
+    // meaningful after a submission returned IREE_STATUS_UNAVAILABLE.
+    loom_runtime_residency_admission_t refusal;
   } invocation;
 };
 

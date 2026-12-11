@@ -331,6 +331,15 @@ void loom_runtime_residency_cancel_admission(
 iree_status_t loom_runtime_residency_acquire(
     loom_runtime_residency_t* residency);
 
+// Invocation admission that reports why it was refused. Same pin semantics as
+// try_acquire and, like it, never joins the new-work FIFO, so accepted work is
+// never queued behind the requests it must finish. DEFERRED means native
+// retirement or another pin can return capacity and will wake the cache
+// observer; the caller retries on its next turn instead of failing.
+iree_status_t loom_runtime_residency_try_acquire_admission(
+    loom_runtime_residency_t* residency,
+    loom_runtime_residency_admission_t* out_admission);
+
 // Synchronous outer-thread invocation admission and readiness join. Waits for
 // already-accepted native capacity operations before retrying admission. Live
 // pins and model-owned history needing scheduler progress still deny capacity.

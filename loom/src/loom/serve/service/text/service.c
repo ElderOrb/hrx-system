@@ -491,9 +491,49 @@ static void loom_serve_text_separate_ready(
   }
 }
 
-static iree_status_t loom_serve_text_submit_epoch(
+// A deferred epoch normally resumes within milliseconds, once the pool returns
+// idle workspace. Past this deadline (or on a hard capacity refusal) the
+// service sheds a request instead of waiting forever with every row stalled.
+#define LOOM_SERVE_TEXT_MEMORY_WAIT_NS (10ll * 1000000000ll)
+
+// Fails the most recently started request in this plan so its reserved
+// completion capacity returns to the pool; earlier, longer-running requests
+// keep their progress. The model and every other request stay up.
+static bool loom_serve_text_shed_newest(
     loom_serve_text_service_t* service, const loom_serve_packing_plan_t* plan,
     const loom_serve_packed_span_t* scheduled) {
+  loom_serve_text_session_t* victim = NULL;
+  for (iree_host_size_t i = 0; i < plan->span_count; ++i) {
+    loom_serve_text_session_t* session =
+        service->sessions[scheduled[i].row_index];
+    if (!session->request.consumer.self) {
+      continue;
+    }
+    if (!victim || session->request.start_time > victim->request.start_time) {
+      victim = session;
+    }
+  }
+  if (!victim) {
+    return false;
+  }
+  iree_status_t reason = iree_make_status(
+      IREE_STATUS_RESOURCE_EXHAUSTED,
+      "the model's memory is full; this request was stopped so the others "
+      "can continue; retry it");
+  loom_service_telemetry_diagnostic_capture(reason,
+                                            &victim->request.diagnostic);
+  loom_serve_text_telemetry_diagnose(&service->telemetry,
+                                     victim->lifetime.serial, reason);
+  loom_serve_text_row_release_reservation(victim->row);
+  loom_serve_text_request_cancel(service, victim);
+  loom_serve_text_row_reset_retired(victim->row);
+  service->pool.trim.pending = true;
+  return true;
+}
+
+static iree_status_t loom_serve_text_submit_epoch(
+    loom_serve_text_service_t* service, const loom_serve_packing_plan_t* plan,
+    const loom_serve_packed_span_t* scheduled, bool* out_progress) {
   IREE_TRACE_ZONE_BEGIN(z0);
   IREE_TRACE_ZONE_APPEND_TEXT(z0, service->name.data, service->name.size);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(
@@ -530,6 +570,7 @@ static iree_status_t loom_serve_text_submit_epoch(
     };
   }
   loom_serve_text_continuation_t continuation;
+  const iree_host_size_t previous_cursor = service->cursor;
   service->cursor = loom_serve_text_epoch_prepare(
       &service->scheduling, rows, service->row_count, plan, scheduled,
       &service->epoch, &continuation);
@@ -548,11 +589,43 @@ static iree_status_t loom_serve_text_submit_epoch(
   loom_serve_text_capture_t* capture = NULL;
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  IREE_RETURN_AND_END_ZONE_IF_ERROR(
-      z0, loom_serve_text_epoch_submit(
-              service->model, service->scheduling.schedule_mode,
-              &service->epoch, &continuation, encodes ? &capture : NULL,
-              &service->completion.frontier));
+  iree_status_t submitted = loom_serve_text_epoch_submit(
+      service->model, service->scheduling.schedule_mode, &service->epoch,
+      &continuation, encodes ? &capture : NULL, &service->completion.frontier);
+  if (iree_status_code(submitted) == IREE_STATUS_UNAVAILABLE) {
+    // Nothing was submitted or pinned. Undo this plan's bookkeeping; the next
+    // turn plans again from the same rows.
+    iree_status_free(submitted);
+    service->cursor = previous_cursor;
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    service->heartbeat.snapshot.issued_epochs -= service->epoch.device_epochs;
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    service->epoch.count = 0;
+    const iree_time_t now = iree_time_now();
+    if (!service->pool.wait.count) {
+      service->pool.wait.since = now;
+    }
+    ++service->pool.wait.count;
+    const bool capacity = loom_serve_text_model_invocation_refusal(
+                              service->model) ==
+                          LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY;
+    if (capacity ||
+        now - service->pool.wait.since > LOOM_SERVE_TEXT_MEMORY_WAIT_NS) {
+      // Returning memory cannot make room: free one request's reservation.
+      *out_progress = loom_serve_text_shed_newest(service, plan, scheduled);
+      service->pool.wait.count = 0;
+    } else {
+      // Memory is being returned; the pool or residency wakes this service.
+      // Ask the model to release idle caches meanwhile.
+      service->pool.trim.pending = true;
+    }
+    loom_serve_text_observe(service, "memory_wait");
+    IREE_TRACE_ZONE_END(z0);
+    return iree_ok_status();
+  }
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, submitted);
+  service->pool.wait.count = 0;
+  *out_progress = true;
   iree_status_t status = iree_ok_status();
   if (capture) {
     status = loom_serve_text_capture_download(capture, &service->capture,
@@ -1305,8 +1378,7 @@ static iree_status_t loom_serve_text_advance_work(
         service->scheduling.span_capacity, service->scheduling.chunk_size,
         service->cursor, spans);
     if (plan.span_count) {
-      *out_progress = true;
-      status = loom_serve_text_submit_epoch(service, &plan, spans);
+      status = loom_serve_text_submit_epoch(service, &plan, spans, out_progress);
     } else if (yield_preparation) {
       // With no ready device work, rejection never stalls the remaining FIFO.
       *out_progress |= loom_serve_text_begin_preparation(service);
