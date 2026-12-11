@@ -7,6 +7,7 @@
 #include "loom/serve/service/text/http.h"
 
 #include "loom/serve/service/text/sequence.h"
+#include "loom/serve/service/text/tool_xml.h"
 #include "loom/service/telemetry/record.h"
 #include "loom/util/json.h"
 
@@ -147,6 +148,61 @@ static iree_status_t loom_serve_text_http_append(
                                     &consumer->packet);
 }
 
+static iree_status_t loom_serve_text_http_append_tool_delta(
+    void* self, const loom_serve_text_chat_response_t* response,
+    iree_string_view_t delta) {
+  loom_serve_text_http_consumer_t* consumer = self;
+  return loom_serve_text_chat_event(response, delta, iree_string_view_empty(),
+                                    &consumer->packet);
+}
+
+// Final tool-call delta. Calls already streamed send only the arguments the
+// stream has not published; others are sent whole, as without streaming.
+static iree_status_t loom_serve_text_http_tool_calls(
+    const loom_serve_text_chat_response_t* response,
+    const loom_serve_text_tool_calls_t* calls, iree_string_builder_t* scratch,
+    bool* out_any) {
+  *out_any = false;
+  const iree_host_size_t streamed =
+      response->tool_stream
+          ? loom_serve_text_tool_stream_count(response->tool_stream)
+          : 0;
+  iree_string_builder_reset(scratch);
+  IREE_RETURN_IF_ERROR(
+      iree_string_builder_append_cstring(scratch, "{\"tool_calls\":["));
+  for (iree_host_size_t i = 0; i < calls->count; ++i) {
+    const loom_serve_text_tool_call_t call =
+        loom_serve_text_tool_calls_at(calls, i);
+    if (i < streamed) {
+      const iree_string_view_t published =
+          loom_serve_text_tool_stream_arguments(response->tool_stream, i);
+      const iree_string_view_t remainder = iree_string_view_substr(
+          call.arguments, published.size, IREE_HOST_SIZE_MAX);
+      if (!remainder.size) {
+        continue;
+      }
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+          scratch,
+          "%s{\"index\":%" PRIhsz ",\"function\":{\"arguments\":",
+          *out_any ? "," : "", i));
+      IREE_RETURN_IF_ERROR(loom_serve_text_http_quote(scratch, remainder));
+    } else {
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+          scratch,
+          "%s{\"index\":%" PRIhsz ",\"id\":\"%.*s\",\"type\":\"function\","
+          "\"function\":{\"name\":",
+          *out_any ? "," : "", i, (int)call.id.size, call.id.data));
+      IREE_RETURN_IF_ERROR(loom_serve_text_http_quote(scratch, call.name));
+      IREE_RETURN_IF_ERROR(
+          iree_string_builder_append_cstring(scratch, ",\"arguments\":"));
+      IREE_RETURN_IF_ERROR(loom_serve_text_http_quote(scratch, call.arguments));
+    }
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(scratch, "}}"));
+    *out_any = true;
+  }
+  return iree_string_builder_append_cstring(scratch, "]}");
+}
+
 static iree_status_t loom_serve_text_http_complete(
     void* self, const loom_serve_text_chat_response_t* response,
     iree_string_builder_t* content, iree_string_builder_t* reasoning,
@@ -155,15 +211,14 @@ static iree_status_t loom_serve_text_http_complete(
   loom_serve_text_http_consumer_t* consumer = self;
   if (iree_any_bit_set(response->flags, LOOM_SERVE_TEXT_CHAT_FLAG_STREAM)) {
     if (calls->count) {
-      iree_string_builder_reset(scratch);
+      bool any = false;
       IREE_RETURN_IF_ERROR(
-          iree_string_builder_append_cstring(scratch, "{\"tool_calls\":"));
-      IREE_RETURN_IF_ERROR(
-          loom_serve_text_tool_calls_write_json(calls, true, scratch));
-      IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(scratch, "}"));
-      IREE_RETURN_IF_ERROR(loom_serve_text_chat_event(
-          response, iree_string_builder_view(scratch), iree_string_view_empty(),
-          &consumer->packet));
+          loom_serve_text_http_tool_calls(response, calls, scratch, &any));
+      if (any) {
+        IREE_RETURN_IF_ERROR(loom_serve_text_chat_event(
+            response, iree_string_builder_view(scratch),
+            iree_string_view_empty(), &consumer->packet));
+      }
     }
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_event(
         response, IREE_SV("{}"), finish_reason, &consumer->packet));
@@ -311,6 +366,7 @@ static const loom_serve_text_consumer_vtable_t loom_serve_text_http_vtable = {
     .publish = loom_serve_text_http_publish,
     .reject = loom_serve_text_http_reject_consumer,
     .end = loom_serve_text_http_end,
+    .append_tool_delta = loom_serve_text_http_append_tool_delta,
 };
 
 static const loom_serve_text_consumer_vtable_t

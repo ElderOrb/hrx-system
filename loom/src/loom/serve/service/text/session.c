@@ -6,6 +6,7 @@
 
 #include "loom/serve/service/text/session.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "loom/runtime/host/clock.h"
@@ -69,6 +70,8 @@ iree_status_t loom_serve_text_session_initialize(
       .mode = mode,
   };
   iree_string_builder_initialize(host_allocator, &out_session->response);
+  loom_serve_text_tool_stream_initialize(host_allocator,
+                                         &out_session->tool_stream);
   if (mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
     iree_host_size_t decoder_size = 0;
     IREE_RETURN_IF_ERROR(
@@ -98,6 +101,7 @@ void loom_serve_text_session_deinitialize(loom_serve_text_session_t* session) {
   loom_serve_text_session_release_request(session);
   iree_allocator_free(session->host_allocator, session->decoder_storage.data);
   iree_string_builder_deinitialize(&session->response);
+  loom_serve_text_tool_stream_deinitialize(&session->tool_stream);
   loom_serve_text_chat_completion_deinitialize(&session->completion);
   memset(session, 0, sizeof(*session));
 }
@@ -131,6 +135,7 @@ iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,
                                             iree_string_view_t model_name) {
   session->request.created_unix_seconds = loom_runtime_clock_now_unix_seconds();
   iree_string_builder_reset(&session->response);
+  loom_serve_text_tool_stream_reset(&session->tool_stream);
   loom_serve_text_chat_completion_deinitialize(&session->completion);
   if (session->mode == LOOM_SERVE_TEXT_MODE_ENCODE) {
     return session->request.consumer.vtable->begin_sequence(
@@ -167,6 +172,72 @@ static iree_status_t loom_serve_text_emit_output(
     }
   } while (iree_status_is_ok(status) && output.advanced);
   return status;
+}
+
+// Streams generated tool calls as deltas unless LOOM_SERVE_STREAM_TOOL_CALLS=0.
+static bool loom_serve_text_tool_streaming_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char* value = getenv("LOOM_SERVE_STREAM_TOOL_CALLS");
+    enabled = !(value && (value[0] == '0' || value[0] == 'f' ||
+                          value[0] == 'F' || value[0] == 'n' ||
+                          value[0] == 'N'));
+  }
+  return enabled != 0;
+}
+
+typedef struct loom_serve_text_tool_delta_context_t {
+  loom_serve_text_session_t* session;
+  const loom_serve_text_chat_response_t* response;
+} loom_serve_text_tool_delta_context_t;
+
+static iree_status_t loom_serve_text_tool_delta_emit(void* user_data,
+                                                     iree_string_view_t delta) {
+  loom_serve_text_tool_delta_context_t* context = user_data;
+  loom_serve_text_session_t* session = context->session;
+  IREE_RETURN_IF_ERROR(session->request.consumer.vtable->append_tool_delta(
+      session->request.consumer.self, context->response, delta));
+  session->request.publication.pending = true;
+  return iree_ok_status();
+}
+
+// Publishes tool-call text withheld from content as incremental deltas.
+static iree_status_t loom_serve_text_emit_tool_deltas(
+    loom_serve_text_session_t* session,
+    const loom_serve_text_chat_response_t* response) {
+  if (!session->request.consumer.vtable->append_tool_delta ||
+      !loom_serve_text_tool_streaming_enabled()) {
+    return iree_ok_status();
+  }
+  loom_serve_text_tool_delta_context_t context = {.session = session,
+                                                  .response = response};
+  return loom_serve_text_tool_stream_update(
+      &session->tool_stream, session->request.chat.tool_schemas,
+      iree_string_builder_view(&session->response),
+      session->request.chat.output.cursor, session->lifetime.serial,
+      loom_serve_text_tool_delta_emit, &context);
+}
+
+// Every streamed call must be a prefix of the authoritative parse; clients
+// cannot retract published deltas, so a mismatch fails the request.
+static iree_status_t loom_serve_text_verify_tool_stream(
+    const loom_serve_text_tool_stream_t* stream,
+    const loom_serve_text_tool_calls_t* tool_calls) {
+  const iree_host_size_t count =
+      iree_min(loom_serve_text_tool_stream_count(stream), tool_calls->count);
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    const loom_serve_text_tool_call_t call =
+        loom_serve_text_tool_calls_at(tool_calls, i);
+    if (!iree_string_view_equal(call.name,
+                                loom_serve_text_tool_stream_name(stream, i)) ||
+        !iree_string_view_starts_with(
+            call.arguments, loom_serve_text_tool_stream_arguments(stream, i))) {
+      return iree_make_status(
+          IREE_STATUS_INTERNAL,
+          "streamed tool call %" PRIhsz " diverged from the final parse", i);
+    }
+  }
+  return iree_ok_status();
 }
 
 static iree_status_t loom_serve_text_complete(
@@ -229,8 +300,14 @@ static iree_status_t loom_serve_text_complete(
         iree_string_builder_size(&session->request.chat.output.reasoning) ||
         tool_count;
   }
+  loom_serve_text_chat_response_t final_response = *response;
+  if (loom_serve_text_tool_stream_count(&session->tool_stream)) {
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_verify_tool_stream(&session->tool_stream, tool_calls));
+    final_response.tool_stream = &session->tool_stream;
+  }
   IREE_RETURN_IF_ERROR(session->request.consumer.vtable->complete(
-      session->request.consumer.self, response,
+      session->request.consumer.self, &final_response,
       &session->request.chat.output.content,
       &session->request.chat.output.reasoning, tool_calls, finish_reason,
       scratch));
@@ -288,6 +365,9 @@ static iree_status_t loom_serve_text_session_decode_tokens(
       status = loom_serve_text_emit_output(
           session, &response, LOOM_SERVE_TEXT_CHAT_OUTPUT_STREAMING, scratch,
           scratch_allocator);
+      if (iree_status_is_ok(status)) {
+        status = loom_serve_text_emit_tool_deltas(session, &response);
+      }
     }
   }
   return status;

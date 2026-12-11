@@ -70,6 +70,12 @@ typedef struct loom_serve_text_consumer_vtable_t {
   // complete means final output was delivered, including a translated error;
   // false discards undelivered output. code preserves failure/cancellation.
   void (*end)(void* self, bool complete, iree_status_code_t code);
+  // Optional. Encodes one serialized chat delta object, such as an incremental
+  // tool call, on the finite CPU output loan of a streaming request. Consumers
+  // that leave it null receive tool calls only through complete().
+  iree_status_t (*append_tool_delta)(
+      void* self, const loom_serve_text_chat_response_t* response,
+      iree_string_view_t delta);
 } loom_serve_text_consumer_vtable_t;
 
 // Compact movable ownership. Immutable operations are shared by each delivery

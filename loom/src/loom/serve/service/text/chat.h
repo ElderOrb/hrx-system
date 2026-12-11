@@ -338,6 +338,10 @@ typedef struct loom_serve_text_chat_response_t {
     // Selected output tokens, including a terminal EOS prediction.
     iree_host_size_t output_tokens;
   } usage;
+  // Tool calls already streamed as deltas, or null. Set only for the final
+  // complete() call of a streaming request; complete() then sends each listed
+  // call's remaining arguments instead of the whole call.
+  const struct loom_serve_text_tool_stream_t* tool_stream;
 } loom_serve_text_chat_response_t;
 
 // Appends one SSE chat event. Delta is already serialized JSON; finish_reason
