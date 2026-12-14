@@ -1513,34 +1513,34 @@ static void* loom_npu_driver_thread_main(void* arg) {
 
     // Release split CBs (and unquarantined bridge_buffer) BEFORE clearing
     // busy/retiring_resources so is_retired() / await_retirement() never
-    // return while fixed_buffers[0] or bridge_buffer is still held.
+    // return while fixed_buffers[0] or bridge_buffer is still held. Keep
+    // driver->mutex held continuously across clearing driver->busy = false
+    // when nothing needs retiring so loom_npu_driver_retire() can never race
+    // between an unlock and busy = false.
     pthread_mutex_lock(&driver->mutex);
-    iree_hal_buffer_t* retire_bridge = NULL;
-    loom_npu_split_stage_t retire_prefix = {0};
-    loom_npu_split_stage_t retire_suffix = {0};
-    const bool do_retire = driver->retiring && !driver->has_job;
-    if (do_retire) {
-      driver->retiring_resources = true;
+    while (driver->retiring && !driver->has_job &&
+           (driver->prefix_stage.valid || driver->suffix_stage.valid ||
+            (!driver->quarantined && driver->bridge_buffer != NULL))) {
+      iree_hal_buffer_t* retire_bridge = NULL;
       if (!driver->quarantined) {
         retire_bridge = driver->bridge_buffer;
         driver->bridge_buffer = NULL;
       }
-      retire_prefix = driver->prefix_stage;
+      loom_npu_split_stage_t retire_prefix = driver->prefix_stage;
       memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
-      retire_suffix = driver->suffix_stage;
+      loom_npu_split_stage_t retire_suffix = driver->suffix_stage;
       memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
       driver->has_split_stages = false;
-    }
-    pthread_mutex_unlock(&driver->mutex);
+      driver->retiring_resources = true;
+      pthread_mutex_unlock(&driver->mutex);
 
-    if (do_retire) {
       loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
       loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
       iree_hal_buffer_release(retire_bridge);
-    }
 
-    pthread_mutex_lock(&driver->mutex);
-    driver->retiring_resources = false;
+      pthread_mutex_lock(&driver->mutex);
+      driver->retiring_resources = false;
+    }
     driver->busy = false;
     // Invoke wake under driver->mutex (matching loom_runtime_retirement_release
     // in retirement.c:26-29) before broadcasting cond, so detaching via
