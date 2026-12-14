@@ -255,6 +255,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/execution",
         "//loom/src/loom/runtime/host",
         "//loom/src/loom/runtime/storage:memory",
+        "//loom/src/loom/runtime/storage:snapshot",
         "//loom/src/loom/runtime/testing:device",
         "//loom/src/loom/runtime/testing:native_allocator",
         "//runtime/src/iree/base",
@@ -372,6 +373,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/execution:workspace",
         "//loom/src/loom/runtime/host",
         "//loom/src/loom/runtime/host:reclamation",
+        "//loom/src/loom/runtime/storage:snapshot",
         "//loom/src/loom/runtime/testing:application",
         "//loom/src/loom/runtime/testing:compiler",
         "//loom/src/loom/runtime/testing:device",
@@ -710,6 +712,7 @@ loom_cc_library(
     deps = [
         "//loom/src/loom/runtime/storage:relocation",
         "//loom/src/loom/runtime/storage:snapshot",
+        "//loom/src/loom/util:digest",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/vm",

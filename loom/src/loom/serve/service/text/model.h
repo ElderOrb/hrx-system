@@ -16,6 +16,7 @@
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/program/variant_pool.h"
 #include "loom/runtime/storage/memory.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/service/text/cache_policy.h"
 #include "loom/serve/service/text/capture.h"
 #include "loom/serve/service/text/chat.h"
@@ -780,6 +781,40 @@ void loom_serve_text_checkpoint_complete_suspend(
 // Synchronous outer-thread join over capture submission/completion.
 iree_status_t loom_serve_text_checkpoint_suspend(
     loom_serve_text_checkpoint_t* checkpoint);
+
+// Non-destructively copies a checkpoint's immutable state into a host snapshot
+// without waiting. Works on both fixed and elastic backing; the checkpoint
+// retains its device IDs and host residency state. Already-cold checkpoints
+// retain their existing host snapshot without submitting device work.
+iree_status_t loom_serve_text_checkpoint_submit_copy(
+    loom_serve_text_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier);
+
+// Imports a host snapshot as a cold checkpoint owned by |model| on either
+// fixed or elastic backing. Retains |snapshot|. Returns OK with NULL output
+// when checkpoint capacity is exhausted.
+iree_status_t loom_serve_text_model_import_cold_checkpoint(
+    loom_serve_text_model_t* model, uint32_t position,
+    uint32_t source_position, loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_checkpoint_t** out_checkpoint);
+
+// Exact consumed input frontier retained by |checkpoint|.
+uint32_t loom_serve_text_checkpoint_position(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
+// Exact source-owned logical position retained by |checkpoint|.
+uint32_t loom_serve_text_checkpoint_source_position(
+    const loom_serve_text_checkpoint_t* checkpoint);
+
+// Exact packed byte length of a checkpoint snapshot at |position| consumed
+// tokens, or zero for dense (unpooled) models.
+iree_host_size_t loom_serve_text_model_snapshot_bytes(
+    const loom_serve_text_model_t* model, uint32_t position);
+
+// Deterministic SHA-256 fingerprint of |model|'s snapshot storage geometry.
+void loom_serve_text_model_storage_fingerprint(
+    const loom_serve_text_model_t* model, uint8_t out_sha256[32]);
 
 // Retained host payload bytes, separate from device pool accounting. Warm
 // restore or release destroys the image. Resident endpoints report zero.

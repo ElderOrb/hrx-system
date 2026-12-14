@@ -600,6 +600,106 @@ void loom_serve_text_state_checkpoint_complete_suspend(
   loom_serve_text_state_backing_checkpoint_changed(checkpoint);
 }
 
+iree_host_size_t loom_serve_text_state_snapshot_bytes(
+    const loom_serve_text_state_t* state, uint32_t position) {
+  if (!state || !state->cache.capacity) {
+    return 0;
+  }
+  return loom_serve_text_storage_checkpoint_snapshot_bytes(&state->storage,
+                                                           position);
+}
+
+iree_status_t loom_serve_text_state_checkpoint_submit_copy(
+    loom_serve_text_state_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot) {
+  if (out_snapshot) {
+    *out_snapshot = NULL;
+  }
+  if (!checkpoint || !out_snapshot) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "checkpoint copy requires valid arguments");
+  }
+  if (checkpoint->snapshot) {
+    loom_runtime_snapshot_retain(checkpoint->snapshot);
+    *out_snapshot = checkpoint->snapshot;
+    return iree_ok_status();
+  }
+  if (checkpoint->recurrent_slot == UINT32_MAX) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "checkpoint has no retained state");
+  }
+  loom_serve_text_state_t* state = checkpoint->owner;
+  iree_host_size_t range_count = 0;
+  loom_runtime_snapshot_range_t* ranges = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_checkpoint_plan_snapshot(
+      checkpoint, &range_count, &ranges));
+  iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
+    buffers[i] = *loom_serve_text_state_allocation(state, i);
+  }
+  iree_status_t status = loom_runtime_snapshot_capture(
+      state->execution, IREE_ARRAYSIZE(buffers), buffers, range_count, ranges,
+      state->host_allocator, out_snapshot);
+  iree_allocator_free(state->host_allocator, ranges);
+  return status;
+}
+
+iree_status_t loom_serve_text_state_checkpoint_create_cold(
+    loom_serve_text_state_t* state, uint32_t position,
+    uint32_t source_position, loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_state_checkpoint_t** out_checkpoint) {
+  if (!out_checkpoint) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "out_checkpoint must be non-null");
+  }
+  *out_checkpoint = NULL;
+  if (!state || !snapshot || !position || !state->cache.capacity ||
+      !state->checkpoints.values || !state->storage.block_size) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "invalid cold checkpoint parameters");
+  }
+  const uint64_t block_capacity =
+      ((uint64_t)position - 1) / state->storage.block_size + 1;
+  if (block_capacity > state->storage.blocks_per_row) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "cold checkpoint position exceeds model context");
+  }
+  const iree_host_size_t expected_bytes =
+      loom_serve_text_state_snapshot_bytes(state, position);
+  if (!expected_bytes ||
+      loom_runtime_snapshot_size(snapshot) != expected_bytes) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "cold checkpoint snapshot size mismatch");
+  }
+  if (!state->checkpoints.pool.available) {
+    return iree_ok_status();
+  }
+  uint32_t index = 0;
+  loom_runtime_block_pool_acquire(&state->checkpoints.pool, 1, &index);
+  uint32_t* blocks = NULL;
+  iree_status_t status = iree_allocator_malloc_array(
+      state->host_allocator, (iree_host_size_t)block_capacity, sizeof(*blocks),
+      (void**)&blocks);
+  if (!iree_status_is_ok(status)) {
+    loom_runtime_block_pool_release(&state->checkpoints.pool, 1, &index);
+    return status;
+  }
+  loom_runtime_snapshot_retain(snapshot);
+  loom_serve_text_state_checkpoint_t* checkpoint =
+      &state->checkpoints.values[index];
+  *checkpoint = (loom_serve_text_state_checkpoint_t){
+      .owner = state,
+      .position = position,
+      .source_position = source_position,
+      .recurrent_slot = UINT32_MAX,
+      .block_count = 0,
+      .blocks = blocks,
+      .snapshot = snapshot,
+  };
+  *out_checkpoint = checkpoint;
+  return iree_ok_status();
+}
+
 static iree_host_size_t loom_serve_text_row_private_ranges(
     const loom_serve_text_state_row_t* row,
     loom_runtime_memory_range_t* ranges) {
@@ -629,7 +729,7 @@ static iree_status_t loom_serve_text_checkpoint_try_resume(
   bool available = false;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_cache_ensure_available(state, needed, &available));
-  if (!available) {
+  if (!available || !state->recurrent.pool.available) {
     return iree_ok_status();
   }
   loom_runtime_block_pool_acquire(&state->cache.pool, needed,
@@ -646,25 +746,36 @@ static iree_status_t loom_serve_text_checkpoint_try_resume(
                                                       &ranges);
   }
   loom_runtime_memory_range_t* commitments = NULL;
-  if (iree_status_is_ok(status)) {
+  if (iree_status_is_ok(status) && state->memory.pool) {
     status =
         iree_allocator_malloc_array(state->host_allocator, range_count + 4,
                                     sizeof(*commitments), (void**)&commitments);
   }
   bool admitted = false;
   if (iree_status_is_ok(status)) {
-    iree_host_size_t count =
-        loom_serve_text_row_private_ranges(row, commitments);
-    for (iree_host_size_t i = 0; i < range_count; ++i) {
-      const loom_runtime_snapshot_range_t* range = &ranges[i];
-      loom_runtime_virtual_buffer_t* buffer =
-          state->memory.buffers[range->buffer_index];
-      if (buffer) {
-        commitments[count++] =
-            (loom_runtime_memory_range_t){buffer, range->offset, range->length};
+    if (state->memory.pool) {
+      iree_host_size_t count =
+          state->memory.buffers[1]
+              ? loom_serve_text_row_private_ranges(row, commitments)
+              : 0;
+      for (iree_host_size_t i = 0; i < range_count; ++i) {
+        const loom_runtime_snapshot_range_t* range = &ranges[i];
+        loom_runtime_virtual_buffer_t* buffer =
+            state->memory.buffers[range->buffer_index];
+        if (buffer) {
+          commitments[count++] = (loom_runtime_memory_range_t){
+              buffer, range->offset, range->length};
+        }
       }
+      if (count) {
+        status =
+            loom_serve_text_try_commit(state, count, commitments, &admitted);
+      } else {
+        admitted = true;
+      }
+    } else {
+      admitted = true;
     }
-    status = loom_serve_text_try_commit(state, count, commitments, &admitted);
   }
   if (iree_status_is_ok(status) && admitted) {
     iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];

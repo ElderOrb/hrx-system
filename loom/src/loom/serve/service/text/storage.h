@@ -128,6 +128,19 @@ iree_status_t loom_serve_text_storage_plan_snapshot(
     iree_allocator_t host_allocator, iree_host_size_t* out_count,
     loom_runtime_snapshot_range_t** out_ranges);
 
+// Exact packed byte length of a checkpoint snapshot at |position| consumed
+// tokens (recurrent slot, optional carry, and ceil_div(position, block_size)
+// cache pages). Returns zero for NULL or unrepresentable sizes.
+iree_host_size_t loom_serve_text_storage_checkpoint_snapshot_bytes(
+    const loom_serve_text_storage_t* storage, uint32_t position);
+
+// Deterministic SHA-256 fingerprint of the snapshot-relevant storage geometry.
+// Invariant to pool capacity, row count, context capacity, and buffer origins
+// or plane strides so persisted snapshots remain valid across restarts with
+// different pool or row budgets.
+void loom_serve_text_storage_fingerprint(
+    const loom_serve_text_storage_t* storage, uint8_t out_sha256[32]);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

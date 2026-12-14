@@ -6,7 +6,10 @@
 
 #include "loom/serve/service/text/storage.h"
 
+#include <array>
+#include <cstring>
 #include <tuple>
+#include <vector>
 
 #include "iree/hal/memory/heap_pool.h"
 #include "iree/testing/gtest.h"
@@ -494,6 +497,259 @@ TEST_F(TextStorageTest, AcceptsEmptyOriginPayload) {
                                                     host_allocator, &storage));
   EXPECT_EQ(storage.bytes[LOOM_SERVE_TEXT_STORAGE_TARGET_ORIGINS].data_length,
             0u);
+}
+
+TEST_F(TextStorageTest, CheckpointSnapshotBytesMatchesPlannedRanges) {
+  EXPECT_EQ(loom_serve_text_storage_checkpoint_snapshot_bytes(nullptr, 5), 0u);
+  for (uint64_t carry_stride : {uint64_t{128}, uint64_t{0}}) {
+    SCOPED_TRACE(carry_stride);
+    loom_serve_text_storage_deinitialize(&storage);
+    iree_vm_variant_span_reset(iree_vm_variant_span_from_array(results));
+    const iree_host_size_t lengths[] = {11 * 24, 3 * 4 * 16, 73, 129,
+                                        64 + 2 * 40};
+    for (size_t i = 0; i < IREE_ARRAYSIZE(lengths); ++i) {
+      iree_vm_buffer_t* buffer = nullptr;
+      IREE_ASSERT_OK(
+          iree_vm_buffer_create(lengths[i], 8, host_allocator, &buffer));
+      IREE_ASSERT_OK(
+          iree_vm_buffer_map_write(buffer, 0, lengths[i], &bytes[i]));
+      results[i] = iree_vm_buffer_variant_from_ptr_move(&types, &buffer);
+    }
+    for (size_t slot = 0; slot < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
+         ++slot) {
+      iree_unaligned_store_le_u64(bytes[0].data + slot * 24 + 8, 256);
+    }
+    for (uint64_t slot : {1u, 9u}) {
+      iree_unaligned_store_le_u64(bytes[0].data + slot * 24, 1 << 20);
+      iree_unaligned_store_le_u64(bytes[0].data + slot * 24 + 16, 256);
+    }
+    for (uint64_t slot : {3u, 10u}) {
+      iree_unaligned_store_le_u64(bytes[0].data + slot * 24, 512);
+    }
+    for (size_t row = 0; row < 3; ++row) {
+      const uint64_t views[] = {row * 64,      8, 0, 0, row * 64 + 40, 8,
+                                row * 64 + 48, 8};
+      for (size_t i = 0; i < IREE_ARRAYSIZE(views); ++i) {
+        iree_unaligned_store_le_u64(bytes[1].data + row * 64 + i * 8, views[i]);
+      }
+    }
+    const uint64_t geometry[] = {
+        4,   256, carry_stride, 256, 8, 64,  32, 3,    1,
+        256, 2,   4096,         128, 9, 512, 1,  8192, 64,
+    };
+    for (size_t i = 0; i < IREE_ARRAYSIZE(geometry); ++i) {
+      iree_unaligned_store_le_u64(bytes[4].data + i * 8, geometry[i]);
+    }
+    IREE_ASSERT_OK(loom_serve_text_storage_initialize(
+        &types, results, 3, 17, 32, host_allocator, &storage));
+
+    iree_hal_pool_t* heap = nullptr;
+    const iree_hal_pool_host_access_t host_access = {
+        .access = IREE_HAL_MEMORY_ACCESS_READ | IREE_HAL_MEMORY_ACCESS_WRITE,
+        .modes = IREE_HAL_MAPPING_MODE_SCOPED,
+    };
+    IREE_ASSERT_OK(iree_hal_heap_pool_create(host_access, host_allocator,
+                                             host_allocator, &heap));
+    iree_hal_buffer_t* arena = nullptr;
+    IREE_ASSERT_OK(iree_hal_pool_allocate_buffer(
+        heap, iree_hal_make_pool_reservation_request(1 << 20, 0),
+        iree_infinite_timeout(), &arena));
+    iree_hal_buffer_t* views[5] = {};
+    IREE_ASSERT_OK(iree_hal_buffer_subspan(arena, storage.recurrent.origin,
+                                           storage.recurrent.length,
+                                           host_allocator, &views[1]));
+
+    for (uint32_t position : {0u, 1u, 4u, 5u, 16u, 17u}) {
+      const uint32_t block_count =
+          position ? static_cast<uint32_t>(
+                         iree_host_size_ceil_div(position, storage.block_size))
+                   : 0u;
+      std::vector<uint32_t> blocks(block_count);
+      for (uint32_t i = 0; i < block_count; ++i) {
+        blocks[i] = (i * 3 + 1) % 8;
+      }
+      const loom_serve_text_storage_blocks_t selected = {
+          block_count, block_count ? blocks.data() : nullptr};
+      iree_host_size_t range_count = 0;
+      loom_runtime_snapshot_range_t* ranges = nullptr;
+      IREE_ASSERT_OK(loom_serve_text_storage_plan_snapshot(
+          &storage, 3, views, true, 1, &selected, host_allocator, &range_count,
+          &ranges));
+      iree_host_size_t planned_bytes = 0;
+      for (iree_host_size_t i = 0; i < range_count; ++i) {
+        planned_bytes += ranges[i].length;
+      }
+      iree_allocator_free(host_allocator, ranges);
+      EXPECT_EQ(
+          loom_serve_text_storage_checkpoint_snapshot_bytes(&storage, position),
+          planned_bytes)
+          << "position=" << position;
+    }
+
+    iree_hal_buffer_release(views[1]);
+    iree_hal_buffer_release(arena);
+    iree_hal_pool_release(heap);
+  }
+}
+
+TEST_F(TextStorageTest, StorageFingerprintIsDeterministicAndGeometrySensitive) {
+  struct Config {
+    size_t row_count = 3;
+    size_t context_capacity = 17;
+    size_t pool_capacity = 32;
+    uint64_t block_size = 4;
+    uint64_t carry_stride = 128;
+    uint64_t feedback_split = 256;
+    uint64_t recurrent_origin = 8;
+    uint64_t recurrent_stride = 64;
+    uint64_t recurrent_length = 32;
+    uint64_t recurrent_capacity = 3;
+    uint64_t region_count = 2;
+    uint64_t r0_alloc = 1;
+    uint64_t r0_origin = 256;
+    uint64_t r0_planes = 2;
+    uint64_t r0_stride = 4096;
+    uint64_t r0_block_bytes = 128;
+    uint64_t r1_alloc = 9;
+    uint64_t r1_origin = 512;
+    uint64_t r1_planes = 1;
+    uint64_t r1_stride = 8192;
+    uint64_t r1_block_bytes = 64;
+  };
+
+  auto compute = [&](const Config& cfg) -> std::array<uint8_t, 32> {
+    loom_serve_text_storage_t parsed = {};
+    iree_vm_variant_t local_results[5] = {};
+    iree_byte_span_t local_bytes[5] = {};
+    const iree_host_size_t lengths[] = {
+        11 * 24, cfg.row_count * 4 * 16, 73, 129,
+        64 + static_cast<iree_host_size_t>(cfg.region_count) * 40};
+    for (size_t i = 0; i < IREE_ARRAYSIZE(lengths); ++i) {
+      iree_vm_buffer_t* buffer = nullptr;
+      IREE_EXPECT_OK(
+          iree_vm_buffer_create(lengths[i], 8, host_allocator, &buffer));
+      IREE_EXPECT_OK(
+          iree_vm_buffer_map_write(buffer, 0, lengths[i], &local_bytes[i]));
+      std::memset(local_bytes[i].data, 0, lengths[i]);
+      local_results[i] = iree_vm_buffer_variant_from_ptr_move(&types, &buffer);
+    }
+    for (size_t slot = 0; slot < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
+         ++slot) {
+      iree_unaligned_store_le_u64(local_bytes[0].data + slot * 24 + 8, 256);
+    }
+    for (uint64_t slot : {1u, 9u}) {
+      iree_unaligned_store_le_u64(local_bytes[0].data + slot * 24, 1 << 22);
+      iree_unaligned_store_le_u64(local_bytes[0].data + slot * 24 + 16, 0);
+    }
+    for (uint64_t slot : {3u, 10u}) {
+      iree_unaligned_store_le_u64(local_bytes[0].data + slot * 24, 1 << 16);
+    }
+    for (size_t row = 0; row < cfg.row_count; ++row) {
+      const uint64_t base =
+          cfg.recurrent_origin - 8 + row * cfg.recurrent_stride;
+      const uint64_t views[] = {base,      8, 0, 0, base + 40, 8,
+                                base + 48, 8};
+      for (size_t i = 0; i < IREE_ARRAYSIZE(views); ++i) {
+        iree_unaligned_store_le_u64(local_bytes[1].data + row * 64 + i * 8,
+                                    views[i]);
+      }
+    }
+    const uint64_t header[] = {
+        cfg.block_size,      256,
+        cfg.carry_stride,    cfg.feedback_split,
+        cfg.recurrent_origin, cfg.recurrent_stride,
+        cfg.recurrent_length, cfg.recurrent_capacity,
+    };
+    for (size_t i = 0; i < IREE_ARRAYSIZE(header); ++i) {
+      iree_unaligned_store_le_u64(local_bytes[4].data + i * 8, header[i]);
+    }
+    const uint64_t r0[] = {cfg.r0_alloc, cfg.r0_origin, cfg.r0_planes,
+                           cfg.r0_stride, cfg.r0_block_bytes};
+    for (size_t i = 0; i < IREE_ARRAYSIZE(r0); ++i) {
+      iree_unaligned_store_le_u64(local_bytes[4].data + 64 + i * 8, r0[i]);
+    }
+    if (cfg.region_count > 1) {
+      const uint64_t r1[] = {cfg.r1_alloc, cfg.r1_origin, cfg.r1_planes,
+                             cfg.r1_stride, cfg.r1_block_bytes};
+      for (size_t i = 0; i < IREE_ARRAYSIZE(r1); ++i) {
+        iree_unaligned_store_le_u64(local_bytes[4].data + 64 + 40 + i * 8,
+                                    r1[i]);
+      }
+    }
+    IREE_EXPECT_OK(loom_serve_text_storage_initialize(
+        &types, local_results, cfg.row_count, cfg.context_capacity,
+        cfg.pool_capacity, host_allocator, &parsed));
+    std::array<uint8_t, 32> digest = {};
+    loom_serve_text_storage_fingerprint(&parsed, digest.data());
+    loom_serve_text_storage_deinitialize(&parsed);
+    iree_vm_variant_span_reset(iree_vm_variant_span_from_array(local_results));
+    return digest;
+  };
+
+  const Config base;
+  const auto fp_base = compute(base);
+  EXPECT_EQ(fp_base, compute(base));
+  EXPECT_NE(fp_base, (std::array<uint8_t, 32>{}));
+
+  // Invariant to pool capacity, row count, context capacity, recurrent
+  // capacity/placement, and cache plane origins/strides.
+  {
+    Config resized = base;
+    resized.row_count = 6;
+    resized.context_capacity = 65;
+    resized.pool_capacity = 128;
+    resized.recurrent_capacity = 10;
+    resized.recurrent_origin = 16384 + 8;
+    resized.r0_origin = 65536;
+    resized.r0_stride = 16384;
+    resized.r1_origin = 4096;
+    resized.r1_stride = 16384;
+    EXPECT_EQ(compute(resized), fp_base);
+  }
+
+  // Sensitive to every snapshot-layout-affecting field.
+  {
+    Config c = base;
+    c.block_size = 8;
+    c.pool_capacity = 64;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.carry_stride = 0;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.feedback_split = 512;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.recurrent_length = 24;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.region_count = 1;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.r1_alloc = 1;
+    c.r1_origin = 32768;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.r0_planes = 1;
+    EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    Config c = base;
+    c.r1_block_bytes = 32;
+    EXPECT_NE(compute(c), fp_base);
+  }
 }
 
 }  // namespace

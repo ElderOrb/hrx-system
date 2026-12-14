@@ -444,6 +444,23 @@ iree_status_t loom_serve_text_state_checkpoint_submit_suspend(
 // endpoints retain their image without releasing any IDs twice.
 void loom_serve_text_state_checkpoint_complete_suspend(
     loom_serve_text_state_checkpoint_t* checkpoint);
+// Exact packed byte length of a checkpoint snapshot at |position| consumed
+// tokens, or zero when state is unpooled (dense).
+iree_host_size_t loom_serve_text_state_snapshot_bytes(
+    const loom_serve_text_state_t* state, uint32_t position);
+// Non-destructively copies a checkpoint's immutable state into a host snapshot.
+// Works on both fixed and elastic backing. Already-cold checkpoints retain
+// their existing host snapshot without submitting a device transfer.
+iree_status_t loom_serve_text_state_checkpoint_submit_copy(
+    loom_serve_text_state_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot);
+// Imports an externally populated host snapshot as a cold checkpoint on either
+// fixed or elastic backing. Retains |snapshot|. Returns OK with NULL output
+// when checkpoint capacity is exhausted.
+iree_status_t loom_serve_text_state_checkpoint_create_cold(
+    loom_serve_text_state_t* state, uint32_t position,
+    uint32_t source_position, loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_state_checkpoint_t** out_checkpoint);
 void loom_serve_text_state_checkpoint_release(
     loom_serve_text_state_checkpoint_t* checkpoint);
 // Starts at a successfully completed model frontier and submits dead-backing

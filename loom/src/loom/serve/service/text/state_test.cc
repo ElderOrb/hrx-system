@@ -6,6 +6,7 @@
 
 #include "loom/serve/service/text/state.h"
 
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "iree/testing/status_matchers.h"
 #include "iree/vm/environment.h"
 #include "loom/runtime/execution/execution.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/runtime/testing/application.h"
 #include "loom/runtime/testing/device.h"
 
@@ -743,6 +745,143 @@ TEST_P(TextStateTest, FeedbackFollowsDraftScheduling) {
   iree_unaligned_store_le_u64(bytes[0].data + 8 * 24,
                               (GetParam() & 8) ? 64 : 0);
   IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Allocate());
+}
+
+TEST_P(TextStateTest, CheckpointCopyAndImportColdAcrossStorageLayouts) {
+  IREE_ASSERT_OK(Allocate());
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  loom_serve_text_storage_release_payloads(&state.storage);
+
+  const int32_t tokens[] = {0, 1, 2, 1, 0};
+  const loom_serve_text_span_t span = {0, 5, tokens};
+  const uint32_t extent = 5;
+  IREE_ASSERT_OK(loom_serve_text_state_grow(&state, 1, &span, &extent));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  auto* row = state.rows[0];
+  ASSERT_NO_FATAL_FAILURE(CacheContents(row, true));
+  const std::vector<uint8_t> recurrent(16, 0x58);
+  IREE_ASSERT_OK(Upload(row->buffers[TEXT_RECURRENT], 0, recurrent));
+  std::vector<uint8_t> carry(state.storage.carry_stride);
+  for (size_t i = 0; i < carry.size(); ++i) {
+    carry[i] = static_cast<uint8_t>((i * 23 + i / 256 + 5) % 251);
+  }
+  if (!carry.empty()) {
+    IREE_ASSERT_OK(Upload(state.carry, 0, carry));
+  }
+  row->position = 5;
+  row->source_position = 9;
+
+  loom_serve_text_state_checkpoint_t* checkpoint = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_state_row_submit_pin(row, &checkpoint));
+  ASSERT_NE(checkpoint, nullptr);
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+
+  const iree_host_size_t expected_bytes =
+      loom_serve_text_state_snapshot_bytes(&state, 5);
+  EXPECT_EQ(expected_bytes,
+            16u + carry.size() + state.storage.region_count * 32u);
+
+  const uint32_t cache_avail_before = state.cache.pool.available;
+  const uint32_t recurrent_avail_before = state.recurrent.pool.available;
+  const uint32_t slot_before = checkpoint->recurrent_slot;
+  const uint32_t block_count_before = checkpoint->block_count;
+  loom_runtime_snapshot_t* copy = nullptr;
+  IREE_ASSERT_OK(
+      loom_serve_text_state_checkpoint_submit_copy(checkpoint, &copy));
+  ASSERT_NE(copy, nullptr);
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  EXPECT_EQ(loom_runtime_snapshot_size(copy), expected_bytes);
+  // Non-destructive: checkpoint remains hot with unchanged ownership.
+  EXPECT_EQ(checkpoint->snapshot, nullptr);
+  EXPECT_EQ(checkpoint->recurrent_slot, slot_before);
+  EXPECT_EQ(checkpoint->block_count, block_count_before);
+  EXPECT_EQ(state.cache.pool.available, cache_avail_before);
+  EXPECT_EQ(state.recurrent.pool.available, recurrent_avail_before);
+
+  // Overwrite live carry and release all GPU state for the original prefix.
+  const std::vector<uint8_t> clobber(carry.size(), 0xCC);
+  if (!carry.empty()) {
+    const auto cp_index =
+        state.row_count + (checkpoint - state.checkpoints.values);
+    IREE_ASSERT_OK(Upload(state.carry, 0, clobber));
+    IREE_ASSERT_OK(
+        Upload(state.carry, cp_index * state.storage.carry_stride, clobber));
+  }
+  loom_serve_text_state_checkpoint_release(checkpoint);
+  loom_serve_text_state_row_reset(row);
+
+  // Reject mismatched snapshot size and out-of-range position.
+  loom_runtime_snapshot_t* bad = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      expected_bytes + 1, host_allocator, &bad, nullptr));
+  loom_serve_text_state_checkpoint_t* invalid = nullptr;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_state_checkpoint_create_cold(
+                            &state, 5, 9, bad, &invalid));
+  EXPECT_EQ(invalid, nullptr);
+  loom_runtime_snapshot_release(bad);
+
+  // Import cold checkpoint and restore via row_try_restore.
+  loom_serve_text_state_checkpoint_t* cold = nullptr;
+  IREE_ASSERT_OK(
+      loom_serve_text_state_checkpoint_create_cold(&state, 5, 9, copy, &cold));
+  ASSERT_NE(cold, nullptr);
+  EXPECT_EQ(cold->block_count, 0u);
+  EXPECT_EQ(cold->recurrent_slot, UINT32_MAX);
+  EXPECT_EQ(cold->snapshot, copy);
+
+  auto* fork = state.rows[1];
+  bool restored = false;
+  IREE_ASSERT_OK(loom_serve_text_state_row_try_restore(fork, cold, &restored));
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(cold->snapshot, nullptr);
+  EXPECT_EQ(fork->position, 5u);
+  EXPECT_EQ(fork->source_position, 9u);
+  ASSERT_NO_FATAL_FAILURE(CheckMaps());
+  ASSERT_NO_FATAL_FAILURE(CacheContents(fork, false));
+  ASSERT_NO_FATAL_FAILURE(
+      CheckBytes(fork->buffers[TEXT_RECURRENT], 0, recurrent));
+  if (!carry.empty()) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckBytes(state.carry, state.storage.carry_stride, carry));
+  }
+  loom_serve_text_state_row_reset(fork);
+  loom_serve_text_state_checkpoint_release(cold);
+
+  // Import another cold checkpoint and restore via row_submit_reserve.
+  if (!carry.empty()) {
+    IREE_ASSERT_OK(
+        Upload(state.carry, state.storage.carry_stride, clobber));
+  }
+  loom_serve_text_state_checkpoint_t* cold2 = nullptr;
+  IREE_ASSERT_OK(
+      loom_serve_text_state_checkpoint_create_cold(&state, 5, 9, copy, &cold2));
+  ASSERT_NE(cold2, nullptr);
+  loom_runtime_memory_admission_t admission;
+  IREE_ASSERT_OK(loom_serve_text_state_row_submit_reserve(
+      fork, LOOM_SERVE_TEXT_RESERVE_CHECKPOINT, cold2, 9, nullptr, nullptr,
+      &admission));
+  ASSERT_EQ(admission, LOOM_RUNTIME_MEMORY_ADMISSION_AVAILABLE);
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  loom_serve_text_state_row_complete_reserve(fork);
+  EXPECT_EQ(cold2->snapshot, nullptr);
+  ASSERT_NE(fork->recurrent.anchor, UINT32_MAX);
+  ASSERT_NO_FATAL_FAILURE(CheckBytes(
+      state.recurrent.buffers[fork->recurrent.anchor], 0, recurrent));
+  loom_serve_text_state_row_release_reservation(fork);
+  EXPECT_EQ(fork->position, 5u);
+  EXPECT_EQ(fork->source_position, 9u);
+  ASSERT_NO_FATAL_FAILURE(CheckMaps());
+  ASSERT_NO_FATAL_FAILURE(CacheContents(fork, false));
+  ASSERT_NO_FATAL_FAILURE(
+      CheckBytes(fork->buffers[TEXT_RECURRENT], 0, recurrent));
+  if (!carry.empty()) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckBytes(state.carry, state.storage.carry_stride, carry));
+  }
+  loom_serve_text_state_row_reset(fork);
+  loom_serve_text_state_checkpoint_release(cold2);
+  loom_runtime_snapshot_release(copy);
 }
 
 INSTANTIATE_TEST_SUITE_P(DraftStorage, TextStateTest, ::testing::Range(0u, 8u));

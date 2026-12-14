@@ -230,6 +230,85 @@ iree_status_t loom_serve_text_checkpoint_suspend(
   return status;
 }
 
+iree_status_t loom_serve_text_checkpoint_submit_copy(
+    loom_serve_text_checkpoint_t* checkpoint,
+    loom_runtime_snapshot_t** out_snapshot,
+    loom_runtime_execution_frontier_t* out_frontier) {
+  if (out_snapshot) {
+    *out_snapshot = NULL;
+  }
+  if (out_frontier) {
+    *out_frontier = (loom_runtime_execution_frontier_t){0};
+  }
+  if (!checkpoint || !checkpoint->state || !out_snapshot) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "checkpoint copy requires valid arguments");
+  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_submit_copy(
+      checkpoint->state, out_snapshot));
+  if (out_frontier) {
+    *out_frontier =
+        loom_runtime_execution_frontier(checkpoint->model->execution);
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_model_import_cold_checkpoint(
+    loom_serve_text_model_t* model, uint32_t position,
+    uint32_t source_position, loom_runtime_snapshot_t* snapshot,
+    loom_serve_text_checkpoint_t** out_checkpoint) {
+  if (!out_checkpoint) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "out_checkpoint must be non-null");
+  }
+  *out_checkpoint = NULL;
+  if (!model) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "model must be non-null");
+  }
+  loom_serve_text_state_checkpoint_t* state = NULL;
+  IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_create_cold(
+      &model->state, position, source_position, snapshot, &state));
+  if (!state) {
+    return iree_ok_status();
+  }
+  const iree_host_size_t index =
+      (iree_host_size_t)(state - model->state.checkpoints.values);
+  loom_serve_text_checkpoint_t* checkpoint = &model->checkpoints[index];
+  *checkpoint = (loom_serve_text_checkpoint_t){
+      .model = model,
+      .references = 1,
+      .state = state,
+      .has_prediction = false,
+      .token = 0,
+  };
+  *out_checkpoint = checkpoint;
+  return iree_ok_status();
+}
+
+uint32_t loom_serve_text_checkpoint_position(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  return checkpoint && checkpoint->state ? checkpoint->state->position : 0;
+}
+
+uint32_t loom_serve_text_checkpoint_source_position(
+    const loom_serve_text_checkpoint_t* checkpoint) {
+  return checkpoint && checkpoint->state ? checkpoint->state->source_position
+                                         : 0;
+}
+
+iree_host_size_t loom_serve_text_model_snapshot_bytes(
+    const loom_serve_text_model_t* model, uint32_t position) {
+  return model ? loom_serve_text_state_snapshot_bytes(&model->state, position)
+               : 0;
+}
+
+void loom_serve_text_model_storage_fingerprint(
+    const loom_serve_text_model_t* model, uint8_t out_sha256[32]) {
+  loom_serve_text_storage_fingerprint(model ? &model->state.storage : NULL,
+                                      out_sha256);
+}
+
 iree_host_size_t loom_serve_text_checkpoint_suspended_bytes(
     const loom_serve_text_checkpoint_t* checkpoint) {
   return loom_runtime_snapshot_size(checkpoint->state->snapshot);

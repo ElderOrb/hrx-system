@@ -94,6 +94,34 @@ static iree_status_t loom_runtime_snapshot_transfer(
   return status;
 }
 
+iree_status_t loom_runtime_snapshot_allocate(
+    iree_host_size_t length, iree_allocator_t host_allocator,
+    loom_runtime_snapshot_t** out_snapshot, uint8_t** out_data) {
+  if (out_data) {
+    *out_data = NULL;
+  }
+  if (!out_snapshot) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "out_snapshot must be non-null");
+  }
+  *out_snapshot = NULL;
+  if (length > IREE_HOST_SIZE_MAX - sizeof(loom_runtime_snapshot_t)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "snapshot exceeds host address space");
+  }
+  loom_runtime_snapshot_t* snapshot = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_uninitialized(
+      host_allocator, sizeof(*snapshot) + length, (void**)&snapshot));
+  iree_atomic_ref_count_init(&snapshot->ref_count);
+  snapshot->host_allocator = host_allocator;
+  snapshot->length = length;
+  *out_snapshot = snapshot;
+  if (out_data) {
+    *out_data = length ? snapshot->data : NULL;
+  }
+  return iree_ok_status();
+}
+
 iree_status_t loom_runtime_snapshot_capture(
     loom_runtime_execution_t* execution, iree_host_size_t buffer_count,
     iree_hal_buffer_t* const* buffers, iree_host_size_t range_count,
@@ -110,11 +138,8 @@ iree_status_t loom_runtime_snapshot_capture(
     length += ranges[i].length;
   }
   loom_runtime_snapshot_t* snapshot = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc_uninitialized(
-      host_allocator, sizeof(*snapshot) + length, (void**)&snapshot));
-  iree_atomic_ref_count_init(&snapshot->ref_count);
-  snapshot->host_allocator = host_allocator;
-  snapshot->length = length;
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_snapshot_allocate(length, host_allocator, &snapshot, NULL));
   iree_status_t status = loom_runtime_snapshot_transfer(
       snapshot, execution, buffer_count, buffers, range_count, ranges,
       IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD);
@@ -138,6 +163,20 @@ iree_status_t loom_runtime_snapshot_restore(
 iree_host_size_t loom_runtime_snapshot_size(
     const loom_runtime_snapshot_t* snapshot) {
   return snapshot ? snapshot->length : 0;
+}
+
+iree_const_byte_span_t loom_runtime_snapshot_const_data(
+    const loom_runtime_snapshot_t* snapshot) {
+  if (!snapshot) {
+    return iree_make_const_byte_span(NULL, 0);
+  }
+  return iree_make_const_byte_span(snapshot->data, snapshot->length);
+}
+
+void loom_runtime_snapshot_retain(loom_runtime_snapshot_t* snapshot) {
+  if (snapshot) {
+    iree_atomic_ref_count_inc(&snapshot->ref_count);
+  }
 }
 
 void loom_runtime_snapshot_release(loom_runtime_snapshot_t* snapshot) {

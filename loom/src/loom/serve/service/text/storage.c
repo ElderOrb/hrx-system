@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include "loom/util/digest.h"
+
 void loom_serve_text_storage_release_payloads(
     loom_serve_text_storage_t* storage) {
   for (iree_host_size_t i = 0; i < LOOM_SERVE_TEXT_STORAGE_RESULT_COUNT; ++i) {
@@ -325,4 +327,67 @@ iree_status_t loom_serve_text_storage_plan_snapshot(
   *out_count = count;
   *out_ranges = ranges;
   return iree_ok_status();
+}
+
+iree_host_size_t loom_serve_text_storage_checkpoint_snapshot_bytes(
+    const loom_serve_text_storage_t* storage, uint32_t position) {
+  if (!storage) {
+    return 0;
+  }
+  uint64_t total = 0;
+  if (storage->recurrent.capacity > 0) {
+    total = storage->recurrent.length;
+  }
+  if (!iree_checked_add_u64(total, storage->carry_stride, &total)) {
+    return 0;
+  }
+  if (position > 0 && storage->block_size > 0) {
+    const uint64_t block_count =
+        ((uint64_t)position - 1) / storage->block_size + 1;
+    uint64_t cache_bytes = 0;
+    if (!iree_checked_mul_u64(block_count, storage->page_bytes, &cache_bytes) ||
+        !iree_checked_add_u64(total, cache_bytes, &total)) {
+      return 0;
+    }
+  }
+  return total <= IREE_HOST_SIZE_MAX ? (iree_host_size_t)total : 0;
+}
+
+static void loom_serve_text_storage_hash_u64(loom_sha256_state_t* hash,
+                                             uint64_t value) {
+  uint8_t encoded[8];
+  iree_unaligned_store_le_u64(encoded, value);
+  loom_sha256_update(hash, iree_make_const_byte_span(encoded, sizeof(encoded)));
+}
+
+void loom_serve_text_storage_fingerprint(
+    const loom_serve_text_storage_t* storage, uint8_t out_sha256[32]) {
+  if (!out_sha256) {
+    return;
+  }
+  loom_sha256_state_t hash;
+  loom_sha256_initialize(&hash);
+  const iree_string_view_t tag = IREE_SV("loom.text.storage.v1");
+  loom_sha256_update(&hash, iree_make_const_byte_span(tag.data, tag.size));
+  if (storage) {
+    loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->block_size);
+    loom_serve_text_storage_hash_u64(&hash, storage->page_bytes);
+    loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->carry_stride);
+    loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->feedback_split);
+    loom_serve_text_storage_hash_u64(
+        &hash, storage->recurrent.capacity > 0
+                   ? (uint64_t)storage->recurrent.length
+                   : 0);
+    loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->region_count);
+    for (iree_host_size_t r = 0; r < storage->region_count; ++r) {
+      const loom_serve_text_cache_region_t* region = &storage->regions[r];
+      loom_serve_text_storage_hash_u64(&hash, (uint64_t)region->allocation);
+      loom_serve_text_storage_hash_u64(&hash, (uint64_t)region->blocks.count);
+      loom_serve_text_storage_hash_u64(&hash,
+                                       (uint64_t)region->blocks.block_bytes);
+    }
+  }
+  loom_sha256_t digest;
+  loom_sha256_finalize(&hash, &digest);
+  memcpy(out_sha256, digest.bytes, sizeof(digest.bytes));
 }

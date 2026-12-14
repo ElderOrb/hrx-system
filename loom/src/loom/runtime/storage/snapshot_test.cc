@@ -677,4 +677,116 @@ INSTANTIATE_TEST_SUITE_P(DirectionAndReadiness, AsyncSnapshotTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));
 
+TEST(SnapshotApiTest, NullSafetyAndInvalidArguments) {
+  const iree_const_byte_span_t null_span =
+      loom_runtime_snapshot_const_data(nullptr);
+  EXPECT_EQ(null_span.data, nullptr);
+  EXPECT_EQ(null_span.data_length, 0u);
+  EXPECT_EQ(loom_runtime_snapshot_size(nullptr), 0u);
+  loom_runtime_snapshot_retain(nullptr);
+  loom_runtime_snapshot_release(nullptr);
+
+  uint8_t* data = reinterpret_cast<uint8_t*>(uintptr_t{0x1});
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_runtime_snapshot_allocate(16, iree_allocator_system(), nullptr,
+                                     &data));
+  EXPECT_EQ(data, nullptr);
+
+  loom_runtime_snapshot_t* overflow =
+      reinterpret_cast<loom_runtime_snapshot_t*>(uintptr_t{0x1});
+  data = reinterpret_cast<uint8_t*>(uintptr_t{0x1});
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_OUT_OF_RANGE,
+      loom_runtime_snapshot_allocate(IREE_HOST_SIZE_MAX,
+                                     iree_allocator_system(), &overflow,
+                                     &data));
+  EXPECT_EQ(overflow, nullptr);
+  EXPECT_EQ(data, nullptr);
+
+  loom_runtime_snapshot_t* empty = nullptr;
+  data = reinterpret_cast<uint8_t*>(uintptr_t{0x1});
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(0, iree_allocator_system(),
+                                                &empty, &data));
+  ASSERT_NE(empty, nullptr);
+  EXPECT_EQ(data, nullptr);
+  EXPECT_EQ(loom_runtime_snapshot_size(empty), 0u);
+  EXPECT_EQ(loom_runtime_snapshot_const_data(empty).data_length, 0u);
+  loom_runtime_snapshot_release(empty);
+}
+
+TEST(SnapshotApiTest, AllocateConstDataRetainAndRelease) {
+  constexpr size_t kLength = 64;
+  loom_runtime_snapshot_t* allocated = nullptr;
+  uint8_t* data = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      kLength, iree_allocator_system(), &allocated, &data));
+  ASSERT_NE(allocated, nullptr);
+  ASSERT_NE(data, nullptr);
+  for (size_t i = 0; i < kLength; ++i) {
+    data[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+  }
+  EXPECT_EQ(loom_runtime_snapshot_size(allocated), kLength);
+  const iree_const_byte_span_t span =
+      loom_runtime_snapshot_const_data(allocated);
+  EXPECT_EQ(span.data, data);
+  ASSERT_EQ(span.data_length, kLength);
+  for (size_t i = 0; i < kLength; ++i) {
+    EXPECT_EQ(span.data[i], static_cast<uint8_t>((i * 29 + 7) & 0xFFu));
+  }
+  loom_runtime_snapshot_retain(allocated);
+  loom_runtime_snapshot_retain(allocated);
+  loom_runtime_snapshot_release(allocated);
+  EXPECT_EQ(loom_runtime_snapshot_const_data(allocated).data[0], 7u);
+  loom_runtime_snapshot_release(allocated);
+  EXPECT_EQ(loom_runtime_snapshot_const_data(allocated).data[kLength - 1],
+            static_cast<uint8_t>(((kLength - 1) * 29 + 7) & 0xFFu));
+  loom_runtime_snapshot_release(allocated);
+}
+
+TEST_F(SnapshotTest, AllocatedHandPopulatedSnapshotRestoresToDevice) {
+  for (size_t i = 0; i < roots.size(); ++i) {
+    IREE_ASSERT_OK(loom_runtime_virtual_buffer_allocate(
+        pool, loom_runtime_pool_state_geometry(storage_owner), kSlabSize, 256,
+        &statistics, &reservations[i]));
+    roots[i] = loom_runtime_virtual_buffer_handle(reservations[i]);
+    iree_hal_buffer_retain(roots[i]);
+    IREE_ASSERT_OK(loom_runtime_retirement_track(&retirement, &roots[i],
+                                                 iree_allocator_system()));
+    IREE_ASSERT_OK(
+        loom_runtime_virtual_buffer_commit(reservations[i], 0, 4096));
+  }
+  const std::array<loom_runtime_snapshot_range_t, 3> ranges = {{
+      {0, 64, 16},
+      {1, 256, 32},
+      {0, 512, 16},
+  }};
+  constexpr size_t kTotalBytes = 64;
+  uint8_t* payload = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      kTotalBytes, iree_allocator_system(), &snapshot, &payload));
+  ASSERT_NE(snapshot, nullptr);
+  ASSERT_NE(payload, nullptr);
+  std::array<uint8_t, kTotalBytes> expected = {};
+  for (size_t i = 0; i < kTotalBytes; ++i) {
+    expected[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFFu);
+  }
+  std::memcpy(payload, expected.data(), expected.size());
+  IREE_ASSERT_OK(loom_runtime_snapshot_restore(snapshot, execution,
+                                               roots.size(), roots.data(),
+                                               ranges.size(), ranges.data()));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+
+  loom_runtime_snapshot_t* round_trip = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_capture(
+      execution, roots.size(), roots.data(), ranges.size(), ranges.data(),
+      iree_allocator_system(), &round_trip));
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  const iree_const_byte_span_t observed =
+      loom_runtime_snapshot_const_data(round_trip);
+  ASSERT_EQ(observed.data_length, expected.size());
+  EXPECT_EQ(std::memcmp(observed.data, expected.data(), expected.size()), 0);
+  loom_runtime_snapshot_release(round_trip);
+}
+
 }  // namespace

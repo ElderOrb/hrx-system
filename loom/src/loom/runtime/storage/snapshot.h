@@ -58,6 +58,22 @@ iree_status_t loom_runtime_snapshot_restore(
 iree_host_size_t loom_runtime_snapshot_size(
     const loom_runtime_snapshot_t* snapshot);
 
+// Borrowed immutable view of the packed host payload bytes. Returns an empty
+// span for NULL.
+iree_const_byte_span_t loom_runtime_snapshot_const_data(
+    const loom_runtime_snapshot_t* snapshot);
+
+// Allocates an uninitialized host snapshot of |length| bytes with an initial
+// reference count of one. Intended for loading externally persisted snapshot
+// payloads before restoring them to device memory. If |out_data| is non-NULL,
+// receives a writable pointer to the payload (or NULL when |length| is zero).
+iree_status_t loom_runtime_snapshot_allocate(
+    iree_host_size_t length, iree_allocator_t host_allocator,
+    loom_runtime_snapshot_t** out_snapshot, uint8_t** out_data);
+
+// Retains an additional caller reference to |snapshot|. Accepts NULL.
+void loom_runtime_snapshot_retain(loom_runtime_snapshot_t* snapshot);
+
 // Releases caller ownership without waiting for queued captures or restores.
 // The host payload is freed after its final queue/caller reference. Accepts
 // NULL.
