@@ -9,6 +9,7 @@
 // request-scoped rejection, auto-mode unhealthy GPU fallback, and unretirable
 // device loss fatal shutdown preserving parameter residency pins.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include "iree/testing/temp_file.h"
 #include "loom/runtime/npu/xdna_offload.h"
 #include "loom/runtime/parameter/residency.h"
+#include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/npu_driver.h"
 #include "loom/serve/service/text/service.h"
@@ -719,6 +721,387 @@ TEST_F(NpuAbortServiceTest,
       loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
           .pin_count,
       0u);
+}
+
+TEST_F(NpuAbortServiceTest,
+       RecoverableTimeoutDrainsBeforeUnmapAndRecoversCleanly) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  // Inject a genuine watchdog timeout (25 ms wait vs 200 ms worker stall) so
+  // loom_npu_wait() returns DEADLINE_EXCEEDED while the worker is still active.
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_AFTER_KV_APPEND,
+      LOOM_NPU_FAULT_KIND_RECOVERABLE_TIMEOUT, 0);
+
+  const int32_t tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(tokens),
+      .token_ids = tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(loom_serve_text_model_submit_epoch(
+      model_, 1, &span, nullptr, nullptr, nullptr, &frontier));
+
+  iree_hal_semaphore_list_t wait_list = {
+      .count = 1,
+      .semaphores = &frontier.semaphores[0],
+      .payload_values = &frontier.values[0],
+  };
+  IREE_ASSERT_OK(iree_hal_semaphore_list_wait(
+      wait_list, iree_make_timeout_ms(5000), IREE_ASYNC_WAIT_FLAG_NONE));
+  EXPECT_EQ(loom_serve_text_model_npu_epoch_outcome(model_),
+            LOOM_NPU_OUTCOME_RECOVERABLE_FAULT);
+  // drain_and_poison() returned true: buffers are NOT quarantined and NPU is
+  // cleanly poisoned for subsequent GPU fallback.
+  EXPECT_FALSE(loom_serve_text_model_npu_is_quarantined(model_));
+  EXPECT_FALSE(loom_serve_text_model_npu_is_healthy(model_));
+
+  bool retired = false;
+  IREE_ASSERT_OK(loom_serve_text_model_abort_epoch(model_, &retired));
+  EXPECT_TRUE(retired);
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 0)),
+            0u);
+
+  // Subsequent epoch on the exact same row falls back to GPU and succeeds.
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &span));
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 0)),
+            IREE_ARRAYSIZE(tokens));
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+}
+
+TEST_F(NpuAbortServiceTest,
+       UnretirableNpuLossQuarantinesBuffersAndAllowsRetirement) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_AFTER_KV_APPEND,
+      LOOM_NPU_FAULT_KIND_UNRETIRABLE_NPU, 0);
+
+  const int32_t tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(tokens),
+      .token_ids = tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(loom_serve_text_model_submit_epoch(
+      model_, 1, &span, nullptr, nullptr, nullptr, &frontier));
+
+  iree_hal_semaphore_list_t wait_list = {
+      .count = 1,
+      .semaphores = &frontier.semaphores[0],
+      .payload_values = &frontier.values[0],
+  };
+  iree_status_t wait_status = iree_hal_semaphore_list_wait(
+      wait_list, iree_make_timeout_ms(5000), IREE_ASYNC_WAIT_FLAG_NONE);
+  EXPECT_FALSE(iree_status_is_ok(wait_status));
+  iree_status_free(wait_status);
+
+  EXPECT_EQ(loom_serve_text_model_npu_epoch_outcome(model_),
+            LOOM_NPU_OUTCOME_FATAL_UNRETIRABLE);
+  EXPECT_TRUE(loom_serve_text_model_npu_is_quarantined(model_));
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      1u);
+
+  // Outer retirement must observe retired=true without freeing quarantined
+  // host/bridge buffers that a detached worker may still touch.
+  loom_serve_text_model_retire(model_, nullptr, nullptr);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!loom_serve_text_model_is_retired(model_) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(loom_serve_text_model_is_retired(model_));
+  EXPECT_TRUE(loom_serve_text_model_npu_is_quarantined(model_));
+}
+
+TEST_F(NpuAbortServiceTest, DefaultMinTokensMatchesTask6Contract512) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", nullptr);
+
+  static_assert(LOOM_NPU_DEFAULT_MIN_TOKENS == 512u,
+                "NPU driver default min tokens must match Task 6 contract");
+  static_assert(LOOM_SERVE_TEXT_NPU_DEFAULT_MIN_TOKENS == 512u,
+                "Service default min tokens must match Task 6 contract");
+
+  AllocateModel();
+  const loom_serve_text_npu_config_t svc_cfg =
+      loom_serve_text_npu_config_from_env();
+  EXPECT_EQ(svc_cfg.min_tokens, 512u);
+  EXPECT_EQ(loom_serve_text_model_npu_min_tokens(model_), 512u);
+
+  // A short prompt (< 512 tokens) must be bypassed by both service.c and
+  // model.c (zero NPU eligible epochs and zero NPU offloaded op tokens).
+  Start(/*chunk_size=*/8);
+  const std::string resp = Read(Send(Request(Message("user", "abxabbxaxa"), 2)));
+  EXPECT_EQ(Content(resp), Oracle::Complete("abxabbxaxa", 2));
+  const std::string metrics = Read(Send("", "", "/metrics", "GET"));
+  EXPECT_EQ(ParseMetricCounter(metrics, "npu_eligible_epochs"), 0u) << metrics;
+  EXPECT_EQ(ParseMetricCounter(metrics, "npu_offloaded_gdn_z_tokens"), 0u)
+      << metrics;
+  EXPECT_GE(ParseMetricCounter(metrics, "npu_bypass_below_min_tokens_epochs"),
+            1u)
+      << metrics;
+}
+
+TEST_F(NpuAbortServiceTest,
+       AutoModeWithForceSplitGpuFallsBackToGpuAfterFault) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv force_split("LOOM_NPU_FORCE_SPLIT_GPU", "1");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  ASSERT_TRUE(loom_serve_text_model_npu_is_healthy(model_));
+  ASSERT_TRUE(loom_serve_text_model_npu_can_offload(model_));
+
+  // Poison NPU post-startup: even with LOOM_NPU_FORCE_SPLIT_GPU=1, auto mode
+  // must disable offload and fall back transparently to monolithic GPU.
+  loom_npu_ctx_t* ctx = loom_serve_text_model_npu_ctx_for_test(model_);
+  ASSERT_NE(ctx, nullptr);
+  ASSERT_TRUE(loom_npu_drain_and_poison(ctx));
+  EXPECT_FALSE(loom_serve_text_model_npu_is_healthy(model_));
+  EXPECT_FALSE(loom_serve_text_model_npu_can_offload(model_));
+
+  Start(/*chunk_size=*/4);
+  const std::string prompt = "abxabbxaxa";
+  const std::string resp = Read(Send(Request(Message("user", prompt), 2)));
+  EXPECT_EQ(Content(resp), Oracle::Complete(prompt, 2));
+  const std::string metrics = Read(Send("", "", "/metrics", "GET"));
+  EXPECT_EQ(ParseMetricCounter(metrics, "npu_eligible_epochs"), 0u) << metrics;
+  EXPECT_GE(ParseMetricCounter(metrics, "npu_bypass_unhealthy_epochs"), 1u)
+      << metrics;
+}
+
+TEST_F(NpuAbortServiceTest, RetireAwaitsInFlightEpochBeforeObservingRetired) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  // Add a 120 ms delay on the worker thread so retire() runs while active.
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_NONE, LOOM_NPU_FAULT_KIND_NONE,
+      /*delay_ms=*/120);
+
+  const int32_t tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(tokens),
+      .token_ids = tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(loom_serve_text_model_submit_epoch(
+      model_, 1, &span, nullptr, nullptr, nullptr, &frontier));
+
+  std::atomic<int> wake_count{0};
+  auto wake_cb = [](void* ud) {
+    static_cast<std::atomic<int>*>(ud)->fetch_add(1, std::memory_order_release);
+  };
+  loom_serve_text_model_retire(model_, wake_cb, &wake_count);
+  EXPECT_FALSE(loom_serve_text_model_is_retired(model_));
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!loom_serve_text_model_is_retired(model_) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(loom_serve_text_model_is_retired(model_));
+  EXPECT_GE(wake_count.load(std::memory_order_acquire), 1);
+  // Detach observer cleanly before local wake_count goes out of scope.
+  loom_serve_text_model_retire(model_, nullptr, nullptr);
+}
+
+TEST_F(NpuAbortServiceTest,
+       SyncModelEpochAndRowPrefillReleasePinOnRecoverableFault) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  // Part 1: loom_serve_text_model_epoch() must abort cleanly and release pin.
+  AllocateModel();
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_AFTER_KV_APPEND,
+      LOOM_NPU_FAULT_KIND_RECOVERABLE_XRT, 0);
+  const int32_t tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(tokens),
+      .token_ids = tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  iree_status_t st = loom_serve_text_model_epoch(model_, 1, &span);
+  EXPECT_EQ(iree_status_code(st), IREE_STATUS_UNAVAILABLE);
+  iree_status_free(st);
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 0)),
+            0u);
+  // Retry falls back to GPU and succeeds cleanly.
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &span));
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 0)),
+            IREE_ARRAYSIZE(tokens));
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+
+  // Part 2: loom_serve_text_row_prefill() on a fresh model must also abort
+  // cleanly and release pin without leaking.
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  AllocateModel();
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_AFTER_GDN_MUTATION,
+      LOOM_NPU_FAULT_KIND_RECOVERABLE_XRT, 0);
+  loom_serve_text_row_t* row = loom_serve_text_model_row(model_, 0);
+  st = loom_serve_text_row_prefill(row, IREE_ARRAYSIZE(tokens), tokens);
+  EXPECT_EQ(iree_status_code(st), IREE_STATUS_UNAVAILABLE);
+  iree_status_free(st);
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+  EXPECT_EQ(loom_serve_text_row_position(row), 0u);
+  IREE_ASSERT_OK(
+      loom_serve_text_row_prefill(row, IREE_ARRAYSIZE(tokens), tokens));
+  EXPECT_EQ(loom_serve_text_row_position(row), IREE_ARRAYSIZE(tokens));
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+}
+
+TEST_F(NpuAbortServiceTest,
+       DirectSubmitEpochUnderRequiredModeRefusesUnhealthyNpuWithoutPin) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "required");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  loom_npu_ctx_t* ctx = loom_serve_text_model_npu_ctx_for_test(model_);
+  ASSERT_NE(ctx, nullptr);
+  ASSERT_TRUE(loom_npu_drain_and_poison(ctx));
+  ASSERT_FALSE(loom_serve_text_model_npu_is_healthy(model_));
+
+  // Direct submit_epoch() on an eligible prefill under required mode must
+  // return FAILED_PRECONDITION (NOT UNAVAILABLE, NOT OK) without acquiring pin.
+  const int32_t eligible_tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t eligible_span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(eligible_tokens),
+      .token_ids = eligible_tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  loom_runtime_execution_frontier_t frontier = {};
+  iree_status_t st = loom_serve_text_model_submit_epoch(
+      model_, 1, &eligible_span, nullptr, nullptr, nullptr, &frontier);
+  EXPECT_EQ(iree_status_code(st), IREE_STATUS_FAILED_PRECONDITION);
+  iree_status_free(st);
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+
+  // Short non-eligible span (< min_tokens) still succeeds on GPU.
+  const int32_t short_tokens[] = {1, 2};
+  const loom_serve_text_span_t short_span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(short_tokens),
+      .token_ids = short_tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &short_span));
+  EXPECT_EQ(loom_serve_text_row_position(loom_serve_text_model_row(model_, 0)),
+            IREE_ARRAYSIZE(short_tokens));
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      0u);
+}
+
+TEST_F(NpuAbortServiceTest,
+       GpuSubmissionErrorIsFatalAndDoesNotPoisonHealthyNpu) {
+  ScopedEnv offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnv backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv manifest("LOOM_NPU_MANIFEST", manifest_path_.c_str());
+  ScopedEnv min_tok("LOOM_NPU_MIN_TOKENS", "4");
+
+  AllocateModel();
+  ASSERT_TRUE(loom_serve_text_model_npu_is_healthy(model_));
+  loom_serve_text_model_npu_inject_fault_for_test(
+      model_, LOOM_NPU_FAULT_POINT_AFTER_KV_APPEND,
+      LOOM_NPU_FAULT_KIND_GPU_SUBMIT_ERROR, 0);
+
+  const int32_t tokens[] = {1, 2, 3, 4, 5, 6};
+  const loom_serve_text_span_t span = {
+      .row_index = 0,
+      .token_count = IREE_ARRAYSIZE(tokens),
+      .token_ids = tokens,
+      .flags = LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT,
+  };
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(loom_serve_text_model_submit_epoch(
+      model_, 1, &span, nullptr, nullptr, nullptr, &frontier));
+
+  // Non-NPU GPU submission error must fail completion frontier (NOT classified
+  // as a recoverable NPU fault), preserve pin, and NOT poison the healthy NPU.
+  iree_hal_semaphore_list_t wait_list = {
+      .count = 1,
+      .semaphores = &frontier.semaphores[0],
+      .payload_values = &frontier.values[0],
+  };
+  iree_status_t wait_status = iree_hal_semaphore_list_wait(
+      wait_list, iree_make_timeout_ms(5000), IREE_ASYNC_WAIT_FLAG_NONE);
+  EXPECT_FALSE(iree_status_is_ok(wait_status));
+  iree_status_free(wait_status);
+
+  EXPECT_EQ(loom_serve_text_model_npu_epoch_outcome(model_),
+            LOOM_NPU_OUTCOME_FATAL_UNRETIRABLE);
+  EXPECT_TRUE(loom_serve_text_model_npu_is_healthy(model_));
+  EXPECT_FALSE(loom_serve_text_model_npu_is_quarantined(model_));
+
+  bool retired = true;
+  iree_status_t abort_status =
+      loom_serve_text_model_abort_epoch(model_, &retired);
+  EXPECT_FALSE(iree_status_is_ok(abort_status));
+  iree_status_free(abort_status);
+  EXPECT_FALSE(retired);
+  EXPECT_EQ(
+      loom_runtime_residency_snapshot(loom_serve_text_model_residency(model_))
+          .pin_count,
+      1u);
 }
 
 }  // namespace

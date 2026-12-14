@@ -1495,6 +1495,21 @@ iree_status_t loom_serve_text_model_submit_epoch(
         model->execution, media.device_length,
         LOOM_SERVE_TEXT_MEDIA_PACKET_FEATURE_ALIGNMENT);
   }
+  const bool npu_shape_eligible =
+      model->npu_driver != NULL && !encodes && span_count == 1 &&
+      !continuation && !proposes && !has_media_input &&
+      !(output_limits && output_limits[0]) &&
+      token_count >= loom_npu_driver_min_tokens(model->npu_driver);
+  if (iree_status_is_ok(status) && npu_shape_eligible &&
+      loom_npu_driver_mode(model->npu_driver) == LOOM_NPU_MODE_REQUIRED &&
+      !loom_npu_driver_is_healthy(model->npu_driver)) {
+    // Direct submit_epoch() refusal under LOOM_NPU_OFFLOAD=required: refuse
+    // before acquiring an invocation pin, and return FAILED_PRECONDITION (never
+    // UNAVAILABLE, so service.c memory-wait retry cannot misclassify it).
+    status = iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "NPU prefill offload is required but the NPU is unhealthy");
+  }
   if (iree_status_is_ok(status)) {
     status = loom_serve_text_model_acquire_invocation(model);
   }
@@ -1649,11 +1664,7 @@ iree_status_t loom_serve_text_model_submit_epoch(
   }
   iree_vm_variant_t results[1] = {0};
   const bool npu_eligible =
-      model->npu_driver != NULL && !encodes && span_count == 1 &&
-      !continuation && !proposes && !has_media_input &&
-      !(output_limits && output_limits[0]) &&
-      token_count >= loom_npu_driver_min_tokens(model->npu_driver) &&
-      loom_npu_driver_can_offload(model->npu_driver);
+      npu_shape_eligible && loom_npu_driver_can_offload(model->npu_driver);
   bool npu_submitted = false;
   if (iree_status_is_ok(status)) {
     if (npu_eligible) {
@@ -1839,6 +1850,22 @@ bool loom_serve_text_model_npu_is_healthy(const loom_serve_text_model_t* model) 
   return model && loom_npu_driver_is_healthy(model->npu_driver);
 }
 
+bool loom_serve_text_model_npu_is_quarantined(
+    const loom_serve_text_model_t* model) {
+  return model && loom_npu_driver_is_quarantined(model->npu_driver);
+}
+
+uint32_t loom_serve_text_model_npu_min_tokens(
+    const loom_serve_text_model_t* model) {
+  return model ? loom_npu_driver_min_tokens(model->npu_driver)
+               : LOOM_NPU_DEFAULT_MIN_TOKENS;
+}
+
+bool loom_serve_text_model_npu_can_offload(
+    const loom_serve_text_model_t* model) {
+  return model && loom_npu_driver_can_offload(model->npu_driver);
+}
+
 bool loom_serve_text_model_npu_epoch_active(
     const loom_serve_text_model_t* model) {
   return model && loom_npu_driver_epoch_active(model->npu_driver);
@@ -1886,6 +1913,14 @@ static iree_status_t loom_serve_text_epoch(
         frontier.values[0]));
   }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(model->execution));
+  if (loom_serve_text_model_npu_epoch_outcome(model) ==
+      LOOM_NPU_OUTCOME_RECOVERABLE_FAULT) {
+    bool retired = false;
+    IREE_RETURN_IF_ERROR(loom_serve_text_model_abort_epoch(model, &retired));
+    return iree_make_status(
+        IREE_STATUS_UNAVAILABLE,
+        "NPU prefill fault aborted epoch cleanly; row retired and pin released");
+  }
   return loom_serve_text_model_complete_epoch(model, out_results);
 }
 
@@ -2075,6 +2110,16 @@ iree_status_t loom_serve_text_row_prefill(loom_serve_text_row_t* row,
         frontier.values[0]));
   }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(row->model->execution));
+  if (loom_serve_text_model_npu_epoch_outcome(row->model) ==
+      LOOM_NPU_OUTCOME_RECOVERABLE_FAULT) {
+    bool retired = false;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_model_abort_epoch(row->model, &retired));
+    return iree_make_status(
+        IREE_STATUS_UNAVAILABLE,
+        "NPU prefill fault aborted row prefill cleanly; row retired and pin "
+        "released");
+  }
   return loom_serve_text_row_complete_step(row);
 }
 
@@ -2082,5 +2127,15 @@ iree_status_t loom_serve_text_row_decode(loom_serve_text_row_t* row) {
   loom_runtime_execution_frontier_t frontier;
   IREE_RETURN_IF_ERROR(loom_serve_text_row_submit_decode(row, &frontier));
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(row->model->execution));
+  if (loom_serve_text_model_npu_epoch_outcome(row->model) ==
+      LOOM_NPU_OUTCOME_RECOVERABLE_FAULT) {
+    bool retired = false;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_model_abort_epoch(row->model, &retired));
+    return iree_make_status(
+        IREE_STATUS_UNAVAILABLE,
+        "NPU prefill fault aborted row prefill cleanly; row retired and pin "
+        "released");
+  }
   return loom_serve_text_row_complete_step(row);
 }

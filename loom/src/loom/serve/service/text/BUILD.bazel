@@ -1458,6 +1458,7 @@ loom_cc_test(
         "//loom/config/execute:x86_task_hal",
     ]) + _SOURCE_TEST_COMPATIBILITY,
     deps = [
+        ":epoch",
         ":model",
         ":service",
         ":source_service_fixture",

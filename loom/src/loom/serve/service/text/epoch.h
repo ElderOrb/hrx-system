@@ -19,7 +19,7 @@ extern "C" {
 
 // Default minimum token threshold for async NPU prefill eligibility and
 // lone-prefill continuation-pairing suppression.
-#define LOOM_SERVE_TEXT_NPU_DEFAULT_MIN_TOKENS 512u
+#define LOOM_SERVE_TEXT_NPU_DEFAULT_MIN_TOKENS LOOM_NPU_DEFAULT_MIN_TOKENS
 
 // Classification of a prepared text epoch for async NPU prefill offload.
 // Precedence order in loom_serve_text_classify_npu_epoch():

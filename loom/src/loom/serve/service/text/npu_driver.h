@@ -55,7 +55,12 @@ typedef enum loom_npu_driver_fault_kind_e {
   LOOM_NPU_FAULT_KIND_RECOVERABLE_TIMEOUT = 2,
   LOOM_NPU_FAULT_KIND_UNRETIRABLE_NPU = 3,
   LOOM_NPU_FAULT_KIND_UNRETIRABLE_GPU = 4,
+  LOOM_NPU_FAULT_KIND_GPU_SUBMIT_ERROR = 5,
 } loom_npu_driver_fault_kind_t;
+
+// Single-source-of-truth default minimum token count for async NPU prefill
+// eligibility and lone-prefill continuation-pairing suppression (Task 6).
+#define LOOM_NPU_DEFAULT_MIN_TOKENS 512u
 
 // Sync-point marker protocol embedded as 8-byte command.timestamp ops on
 // %npu_bridge[((layer * 8) + sync_point) * 8] inside
@@ -151,6 +156,7 @@ uint64_t loom_npu_driver_workspace_bytes(const loom_npu_driver_t* driver);
 loom_npu_mode_t loom_npu_driver_mode(const loom_npu_driver_t* driver);
 uint32_t loom_npu_driver_min_tokens(const loom_npu_driver_t* driver);
 bool loom_npu_driver_is_healthy(const loom_npu_driver_t* driver);
+bool loom_npu_driver_is_quarantined(const loom_npu_driver_t* driver);
 bool loom_npu_driver_force_split_gpu(const loom_npu_driver_t* driver);
 bool loom_npu_driver_can_offload(const loom_npu_driver_t* driver);
 bool loom_npu_driver_epoch_active(const loom_npu_driver_t* driver);

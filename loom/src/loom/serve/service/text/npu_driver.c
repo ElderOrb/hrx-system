@@ -89,6 +89,7 @@ typedef struct loom_npu_plan_op_t {
     struct {
       uint32_t stage_index;
       uint16_t binding_count;
+      iree_hal_command_buffer_t* command_buffer;
       iree_hal_buffer_t* buffers[LOOM_NPU_PLAN_MAX_BINDINGS];
     } execute;
     struct {
@@ -111,6 +112,19 @@ typedef struct loom_npu_plan_t {
   iree_host_size_t op_count;
   loom_npu_plan_op_t ops[LOOM_NPU_PLAN_MAX_OPS];
 } loom_npu_plan_t;
+
+typedef struct loom_npu_inflight_op_t {
+  bool active;
+  loom_npu_op_t op;
+  uint32_t layer;
+  uint32_t tokens;
+  loom_npu_ticket_t ticket;
+  uint32_t wait_override_ms;
+  iree_hal_buffer_mapping_t in_map;
+  iree_hal_buffer_mapping_t out_map;
+  bool mapped;
+  iree_time_t submit_time;
+} loom_npu_inflight_op_t;
 
 struct loom_npu_driver_t {
   iree_allocator_t host_allocator;
@@ -165,6 +179,13 @@ struct loom_npu_driver_t {
   bool shutdown;
   bool has_job;
   bool busy;
+  bool retiring_resources;
+  // Set when loom_npu_drain_and_poison() returns false (unretirable stuck
+  // DMA/worker): active inflight mappings, bridge_buffer, bridge_pool, and
+  // mock_{in,out}_buf are quarantined for process lifetime so a detached worker
+  // can never access unmapped or freed memory.
+  bool quarantined;
+  loom_npu_inflight_op_t inflight;
   loom_npu_plan_t active_job;
 
   // Terminal outcome and diagnostics of the most recent epoch (protected by
@@ -211,7 +232,7 @@ static uint32_t loom_npu_parse_min_tokens_env(void) {
       return (uint32_t)parsed;
     }
   }
-  return 256u;
+  return LOOM_NPU_DEFAULT_MIN_TOKENS;
 }
 
 static bool loom_npu_env_bool(const char* name, bool default_value) {
@@ -396,6 +417,8 @@ static void loom_npu_plan_clear(loom_npu_plan_t* plan) {
   for (iree_host_size_t i = 0; i < plan->op_count; ++i) {
     loom_npu_plan_op_t* op = &plan->ops[i];
     if (op->kind == LOOM_NPU_PLAN_OP_EXECUTE) {
+      iree_hal_command_buffer_release(op->u.execute.command_buffer);
+      op->u.execute.command_buffer = NULL;
       for (uint16_t b = 0; b < op->u.execute.binding_count; ++b) {
         iree_hal_buffer_release(op->u.execute.buffers[b]);
         op->u.execute.buffers[b] = NULL;
@@ -837,6 +860,10 @@ static iree_status_t loom_npu_arm_xdna_fault(
       if (driver->npu_ctx) {
         loom_npu_inject_fault_for_test(driver->npu_ctx, layer, op,
                                        LOOM_NPU_FAULT_TIMEOUT_RECOVERABLE);
+        // Use a shorter wait timeout than the worker's 200 ms synthetic stall
+        // so loom_npu_wait() returns genuine DEADLINE_EXCEEDED while the worker
+        // is still active, exercising deferred unmap after drain_and_poison().
+        *out_wait_override_ms = 25u;
       }
       return iree_ok_status();
     case LOOM_NPU_FAULT_KIND_UNRETIRABLE_NPU:
@@ -850,24 +877,14 @@ static iree_status_t loom_npu_arm_xdna_fault(
       *out_simulated_gpu_loss = true;
       return iree_make_status(IREE_STATUS_ABORTED,
                               "injected unretirable GPU fence failure");
+    case LOOM_NPU_FAULT_KIND_GPU_SUBMIT_ERROR:
+      return iree_make_status(IREE_STATUS_INTERNAL,
+                              "injected non-NPU GPU submission error");
     case LOOM_NPU_FAULT_KIND_NONE:
     default:
       return iree_ok_status();
   }
 }
-
-typedef struct loom_npu_inflight_op_t {
-  bool active;
-  loom_npu_op_t op;
-  uint32_t layer;
-  uint32_t tokens;
-  loom_npu_ticket_t ticket;
-  uint32_t wait_override_ms;
-  iree_hal_buffer_mapping_t in_map;
-  iree_hal_buffer_mapping_t out_map;
-  bool mapped;
-  iree_time_t submit_time;
-} loom_npu_inflight_op_t;
 
 static void loom_npu_inflight_unmap(loom_npu_inflight_op_t* inflight) {
   if (!inflight->mapped) return;
@@ -880,10 +897,11 @@ static iree_status_t loom_npu_launch_bridge_op(
     loom_npu_driver_t* driver, loom_npu_op_t op, uint32_t layer,
     uint32_t tokens, uint64_t in_off, uint64_t in_cols, uint64_t out_off,
     uint64_t out_cols, loom_npu_inflight_op_t* inflight,
-    bool* out_simulated_gpu_loss) {
+    bool* out_simulated_gpu_loss, bool* out_fault_from_npu) {
   memset(inflight, 0, sizeof(*inflight));
-  if (!driver->npu_ctx || driver->effective_widths[op] == 0 ||
-      layer < driver->begin_layer || layer >= driver->end_layer) {
+  if (!driver->npu_ctx || !loom_npu_is_healthy(driver->npu_ctx) ||
+      driver->effective_widths[op] == 0 || layer < driver->begin_layer ||
+      layer >= driver->end_layer) {
     return iree_ok_status();
   }
   loom_npu_driver_fault_kind_t injected = LOOM_NPU_FAULT_KIND_NONE;
@@ -916,6 +934,7 @@ static iree_status_t loom_npu_launch_bridge_op(
       (const uint16_t*)inflight->in_map.contents.data,
       (uint16_t*)inflight->out_map.contents.data, &inflight->ticket);
   if (!iree_status_is_ok(status)) {
+    *out_fault_from_npu = true;
     loom_npu_inflight_unmap(inflight);
     return status;
   }
@@ -925,7 +944,8 @@ static iree_status_t loom_npu_launch_bridge_op(
 
 static iree_status_t loom_npu_join_inflight_op(
     loom_npu_driver_t* driver, loom_npu_inflight_op_t* inflight,
-    uint64_t op_tokens[LOOM_NPU_OP_COUNT], int64_t* io_npu_wait_ns) {
+    uint64_t op_tokens[LOOM_NPU_OP_COUNT], int64_t* io_npu_wait_ns,
+    bool* out_fault_from_npu) {
   if (!inflight->active) return iree_ok_status();
   const iree_time_t w0 = iree_time_now();
   const uint32_t timeout = inflight->wait_override_ms
@@ -934,10 +954,18 @@ static iree_status_t loom_npu_join_inflight_op(
   iree_status_t status =
       loom_npu_wait(driver->npu_ctx, inflight->ticket, timeout);
   *io_npu_wait_ns += (iree_time_now() - w0);
-  loom_npu_inflight_unmap(inflight);
   inflight->active = false;
+  // Per xdna_offload.h: keep mapped pointers valid until either loom_npu_wait()
+  // completes (non-DEADLINE_EXCEEDED) or loom_npu_drain_and_poison() returns
+  // true. On timeout the XDNA2 worker may still be reading/writing the mapped
+  // bridge memory, so defer unmap to loom_npu_driver_run_job()'s fault handler.
+  if (iree_status_code(status) != IREE_STATUS_DEADLINE_EXCEEDED) {
+    loom_npu_inflight_unmap(inflight);
+  }
   if (iree_status_is_ok(status)) {
     op_tokens[inflight->op] += inflight->tokens;
+  } else {
+    *out_fault_from_npu = true;
   }
   return status;
 }
@@ -982,7 +1010,8 @@ static iree_status_t loom_npu_execute_split_stage(
     uint32_t token_count, uint16_t model_binding_count,
     iree_hal_buffer_t* const* model_buffers,
     uint64_t op_tokens[LOOM_NPU_OP_COUNT], int64_t* io_gpu_wait_ns,
-    int64_t* io_npu_wait_ns, bool* out_simulated_gpu_loss) {
+    int64_t* io_npu_wait_ns, loom_npu_inflight_op_t* inflight,
+    bool* out_simulated_gpu_loss, bool* out_fault_from_npu) {
   const bool has_ws = split->transient.required_byte_length != 0;
   const uint32_t total_bindings = split->user_binding_count + (has_ws ? 1u : 0u);
   if ((uint32_t)model_binding_count + 1u != split->user_binding_count ||
@@ -1021,7 +1050,7 @@ static iree_status_t loom_npu_execute_split_stage(
     }
   }
   const iree_hal_buffer_binding_table_t table = {total_bindings, bindings};
-  loom_npu_inflight_op_t inflight = {0};
+  memset(inflight, 0, sizeof(*inflight));
   uint64_t last_work = 0;
 
   for (iree_host_size_t s = 0;
@@ -1054,13 +1083,14 @@ static iree_status_t loom_npu_execute_split_stage(
           status = loom_npu_launch_bridge_op(
               driver, op, layer, token_count, driver->bridge_layout.off_attn_in,
               2048, driver->bridge_layout.off_attn_hi,
-              driver->effective_widths[op], &inflight, out_simulated_gpu_loss);
+              driver->effective_widths[op], inflight, out_simulated_gpu_loss,
+              out_fault_from_npu);
         }
         break;
       }
       case LOOM_NPU_SYNC_ATTN_HI_JOIN:
-        status = loom_npu_join_inflight_op(driver, &inflight, op_tokens,
-                                           io_npu_wait_ns);
+        status = loom_npu_join_inflight_op(driver, inflight, op_tokens,
+                                           io_npu_wait_ns, out_fault_from_npu);
         break;
       case LOOM_NPU_SYNC_GATED_IN_READY: {
         const loom_npu_op_t op =
@@ -1079,13 +1109,13 @@ static iree_status_t loom_npu_execute_split_stage(
               driver, op, layer, token_count,
               driver->bridge_layout.off_gated_in, 4096,
               driver->bridge_layout.off_out_hi, driver->effective_widths[op],
-              &inflight, out_simulated_gpu_loss);
+              inflight, out_simulated_gpu_loss, out_fault_from_npu);
         }
         break;
       }
       case LOOM_NPU_SYNC_OUT_HI_JOIN:
-        status = loom_npu_join_inflight_op(driver, &inflight, op_tokens,
-                                           io_npu_wait_ns);
+        status = loom_npu_join_inflight_op(driver, inflight, op_tokens,
+                                           io_npu_wait_ns, out_fault_from_npu);
         break;
       case LOOM_NPU_SYNC_FFN_IN_READY: {
         const loom_npu_op_t op = LOOM_NPU_OP_SHARED_FFN;
@@ -1101,35 +1131,25 @@ static iree_status_t loom_npu_execute_split_stage(
         if (iree_status_is_ok(status)) {
           status = loom_npu_launch_bridge_op(
               driver, op, layer, token_count, driver->bridge_layout.off_ffn_in,
-              2048, driver->bridge_layout.off_shared_out, 2048, &inflight,
-              out_simulated_gpu_loss);
+              2048, driver->bridge_layout.off_shared_out, 2048, inflight,
+              out_simulated_gpu_loss, out_fault_from_npu);
         }
         break;
       }
       case LOOM_NPU_SYNC_SHARED_OUT_JOIN:
-        status = loom_npu_join_inflight_op(driver, &inflight, op_tokens,
-                                           io_npu_wait_ns);
+        status = loom_npu_join_inflight_op(driver, inflight, op_tokens,
+                                           io_npu_wait_ns, out_fault_from_npu);
         break;
     }
   }
 
-  // Ensure any in-flight mapping is released if we broke out early on fault.
-  if (inflight.active) {
-    // Wait or let drain_and_poison handle retirement on outer error path.
-    if (iree_status_is_ok(status)) {
-      status = loom_npu_join_inflight_op(driver, &inflight, op_tokens,
-                                         io_npu_wait_ns);
-    } else {
-      // Unmap only AFTER drain_and_poison completes in caller; for safety,
-      // wait briefly if still mapped? No: caller will run drain_and_poison
-      // first, so we must wait or avoid unmapping while XRT worker reads.
-      // Here inflight is only active if a GPU execute failed mid-overlap;
-      // wait on NPU first so bridge_buffer is quiescent before unmap.
-      iree_status_ignore(
-          loom_npu_wait(driver->npu_ctx, inflight.ticket, driver->watchdog_ms));
-      loom_npu_inflight_unmap(&inflight);
-      inflight.active = false;
-    }
+  // On normal completion, join any trailing in-flight op. On error, leave
+  // inflight->active and inflight->mapped intact so loom_npu_driver_run_job()
+  // unmaps ONLY after proving the NPU worker has retired (or quarantines on
+  // unretirable device loss).
+  if (inflight->active && iree_status_is_ok(status)) {
+    status = loom_npu_join_inflight_op(driver, inflight, op_tokens,
+                                       io_npu_wait_ns, out_fault_from_npu);
   }
 
   if (workspace) {
@@ -1144,7 +1164,8 @@ static iree_status_t loom_npu_execute_split_stage(
 }
 
 static iree_status_t loom_npu_execute_stock_stage(
-    loom_npu_driver_t* driver, uint32_t stage_index, uint16_t binding_count,
+    loom_npu_driver_t* driver, uint32_t stage_index,
+    iree_hal_command_buffer_t* captured_cb, uint16_t binding_count,
     iree_hal_buffer_t* const* raw_buffers) {
   if (stage_index >= driver->stage_count) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
@@ -1187,7 +1208,8 @@ static iree_status_t loom_npu_execute_stock_stage(
                                            table, scratch, &work_val);
     } else {
       status = loom_runtime_execution_execute(
-          driver->execution, stage->command_buffer, table, &work_val);
+          driver->execution,
+          captured_cb ? captured_cb : stage->command_buffer, table, &work_val);
     }
   }
   if (workspace) {
@@ -1206,8 +1228,11 @@ static iree_status_t loom_npu_execute_stock_stage(
 // xdna_offload + recoverable/unretirable abort state machine.
 static iree_status_t loom_npu_execute_mock_layers(
     loom_npu_driver_t* driver, uint32_t token_count,
-    uint64_t op_tokens[LOOM_NPU_OP_COUNT], bool* out_simulated_gpu_loss) {
-  if (!driver->npu_ctx) return iree_ok_status();
+    uint64_t op_tokens[LOOM_NPU_OP_COUNT], bool* out_simulated_gpu_loss,
+    bool* out_fault_from_npu) {
+  if (!driver->npu_ctx || !loom_npu_is_healthy(driver->npu_ctx)) {
+    return iree_ok_status();
+  }
   // Wait for the device stage to complete (simulating GPU state/KV mutation
   // already committed before NPU join).
   IREE_RETURN_IF_ERROR(
@@ -1245,12 +1270,20 @@ static iree_status_t loom_npu_execute_mock_layers(
             out_simulated_gpu_loss));
       }
       loom_npu_ticket_t ticket = 0;
-      IREE_RETURN_IF_ERROR(loom_npu_submit(driver->npu_ctx, op, layer,
-                                           run_tokens, driver->mock_in_buf,
-                                           driver->mock_out_buf, &ticket));
+      iree_status_t st = loom_npu_submit(driver->npu_ctx, op, layer, run_tokens,
+                                         driver->mock_in_buf,
+                                         driver->mock_out_buf, &ticket);
+      if (!iree_status_is_ok(st)) {
+        *out_fault_from_npu = true;
+        return st;
+      }
       const uint32_t timeout =
           wait_override_ms ? wait_override_ms : driver->watchdog_ms;
-      IREE_RETURN_IF_ERROR(loom_npu_wait(driver->npu_ctx, ticket, timeout));
+      st = loom_npu_wait(driver->npu_ctx, ticket, timeout);
+      if (!iree_status_is_ok(st)) {
+        *out_fault_from_npu = true;
+        return st;
+      }
       op_tokens[op] += token_count;
     }
   }
@@ -1264,11 +1297,13 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
   int64_t gpu_wait_ns = 0;
   int64_t npu_wait_ns = 0;
   bool simulated_gpu_loss = false;
+  bool fault_from_npu = false;
   iree_status_t status = iree_ok_status();
   bool mock_ran = false;
-  iree_host_size_t op_idx = 0;
+  memset(&driver->inflight, 0, sizeof(driver->inflight));
 
-  for (; op_idx < job->op_count && iree_status_is_ok(status); ++op_idx) {
+  for (iree_host_size_t op_idx = 0;
+       op_idx < job->op_count && iree_status_is_ok(status); ++op_idx) {
     loom_npu_plan_op_t* op = &job->ops[op_idx];
     switch (op->kind) {
       case LOOM_NPU_PLAN_OP_EXECUTE:
@@ -1278,23 +1313,26 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
           status = loom_npu_execute_split_stage(
               driver, &driver->prefix_stage, job->token_count,
               op->u.execute.binding_count, op->u.execute.buffers, op_tokens,
-              &gpu_wait_ns, &npu_wait_ns, &simulated_gpu_loss);
+              &gpu_wait_ns, &npu_wait_ns, &driver->inflight,
+              &simulated_gpu_loss, &fault_from_npu);
         } else if (driver->has_split_stages && driver->suffix_stage.valid &&
                    op->u.execute.stage_index ==
                        driver->suffix_stage.target_stage_index) {
           status = loom_npu_execute_split_stage(
               driver, &driver->suffix_stage, job->token_count,
               op->u.execute.binding_count, op->u.execute.buffers, op_tokens,
-              &gpu_wait_ns, &npu_wait_ns, &simulated_gpu_loss);
+              &gpu_wait_ns, &npu_wait_ns, &driver->inflight,
+              &simulated_gpu_loss, &fault_from_npu);
         } else {
           status = loom_npu_execute_stock_stage(
-              driver, op->u.execute.stage_index, op->u.execute.binding_count,
-              op->u.execute.buffers);
+              driver, op->u.execute.stage_index, op->u.execute.command_buffer,
+              op->u.execute.binding_count, op->u.execute.buffers);
           if (iree_status_is_ok(status) && !driver->has_split_stages &&
               !mock_ran) {
             mock_ran = true;
             status = loom_npu_execute_mock_layers(
-                driver, job->token_count, op_tokens, &simulated_gpu_loss);
+                driver, job->token_count, op_tokens, &simulated_gpu_loss,
+                &fault_from_npu);
           }
         }
         break;
@@ -1364,11 +1402,12 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
     return;
   }
 
-  // Fault path: prove BOTH GPU queue + any unjoined external fences AND NPU
-  // worker have retired before classifying recoverable vs fatal unretirable.
+  // Fault path: prove BOTH GPU queue + ALL external join fences (including any
+  // join op that itself failed submission) AND any active NPU work have retired
+  // before classifying recoverable vs fatal unretirable.
   iree_status_t gpu_drain =
       loom_npu_wait_execution_all(driver, iree_make_timeout_ms(5000));
-  for (iree_host_size_t k = op_idx; k < job->op_count; ++k) {
+  for (iree_host_size_t k = 0; k < job->op_count; ++k) {
     if (job->ops[k].kind == LOOM_NPU_PLAN_OP_JOIN &&
         job->ops[k].u.join.fence) {
       iree_status_t fw = iree_hal_fence_wait(job->ops[k].u.join.fence,
@@ -1377,10 +1416,52 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
       gpu_drain = iree_status_join(gpu_drain, fw);
     }
   }
-  const bool npu_retired =
-      driver->npu_ctx ? loom_npu_drain_and_poison(driver->npu_ctx) : true;
-  const bool recoverable =
-      iree_status_is_ok(gpu_drain) && !simulated_gpu_loss && npu_retired;
+  bool npu_retired = true;
+  if (fault_from_npu) {
+    // NPU-sourced fault (XRT error or watchdog timeout): drain and poison NPU
+    // FIRST, and unmap any deferred inflight bridge mapping ONLY if
+    // drain_and_poison() proved the worker has stopped accessing host memory.
+    npu_retired =
+        driver->npu_ctx ? loom_npu_drain_and_poison(driver->npu_ctx) : true;
+    if (npu_retired) {
+      loom_npu_inflight_unmap(&driver->inflight);
+      driver->inflight.active = false;
+    }
+  } else if (driver->inflight.active || driver->inflight.mapped) {
+    // Non-NPU (GPU) fault while an NPU op was overlapped in flight: wait
+    // cleanly for the in-flight op without poisoning a healthy NPU; only call
+    // drain_and_poison() if that wait itself times out.
+    if (driver->inflight.active && driver->npu_ctx) {
+      iree_status_t nw = loom_npu_wait(driver->npu_ctx, driver->inflight.ticket,
+                                       driver->watchdog_ms);
+      driver->inflight.active = false;
+      if (iree_status_code(nw) == IREE_STATUS_DEADLINE_EXCEEDED) {
+        iree_status_ignore(nw);
+        npu_retired = loom_npu_drain_and_poison(driver->npu_ctx);
+        if (npu_retired) {
+          loom_npu_inflight_unmap(&driver->inflight);
+        }
+      } else {
+        iree_status_ignore(nw);
+        loom_npu_inflight_unmap(&driver->inflight);
+      }
+    } else {
+      loom_npu_inflight_unmap(&driver->inflight);
+      driver->inflight.active = false;
+    }
+  }
+  if (!npu_retired) {
+    // Unretirable stuck NPU worker/DMA: quarantine active inflight mappings,
+    // bridge_buffer, bridge_pool, and mock_{in,out}_buf so retirement and
+    // destruction never unmap or free memory a detached worker may access.
+    pthread_mutex_lock(&driver->mutex);
+    driver->quarantined = true;
+    pthread_mutex_unlock(&driver->mutex);
+  }
+  // Only genuine NPU faults where BOTH GPU and NPU retired cleanly may use the
+  // request-scoped recoverable abort path; non-NPU GPU errors remain fatal.
+  const bool recoverable = fault_from_npu && iree_status_is_ok(gpu_drain) &&
+                           !simulated_gpu_loss && npu_retired;
   const uint64_t seq = job->sequence;
   loom_npu_plan_clear(job);
 
@@ -1430,30 +1511,46 @@ static void* loom_npu_driver_thread_main(void* arg) {
 
     loom_npu_driver_run_job(driver, &job);
 
+    // Release split CBs (and unquarantined bridge_buffer) BEFORE clearing
+    // busy/retiring_resources so is_retired() / await_retirement() never
+    // return while fixed_buffers[0] or bridge_buffer is still held.
     pthread_mutex_lock(&driver->mutex);
-    driver->busy = false;
     iree_hal_buffer_t* retire_bridge = NULL;
     loom_npu_split_stage_t retire_prefix = {0};
     loom_npu_split_stage_t retire_suffix = {0};
-    if (driver->retiring && !driver->has_job) {
-      retire_bridge = driver->bridge_buffer;
-      driver->bridge_buffer = NULL;
+    const bool do_retire = driver->retiring && !driver->has_job;
+    if (do_retire) {
+      driver->retiring_resources = true;
+      if (!driver->quarantined) {
+        retire_bridge = driver->bridge_buffer;
+        driver->bridge_buffer = NULL;
+      }
       retire_prefix = driver->prefix_stage;
       memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
       retire_suffix = driver->suffix_stage;
       memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
       driver->has_split_stages = false;
     }
-    void (*wake)(void*) = driver->retire_wake;
-    void* wake_data = driver->retire_user_data;
+    pthread_mutex_unlock(&driver->mutex);
+
+    if (do_retire) {
+      loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
+      loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
+      iree_hal_buffer_release(retire_bridge);
+    }
+
+    pthread_mutex_lock(&driver->mutex);
+    driver->retiring_resources = false;
+    driver->busy = false;
+    // Invoke wake under driver->mutex (matching loom_runtime_retirement_release
+    // in retirement.c:26-29) before broadcasting cond, so detaching via
+    // retire(NULL) or await_retirement() joins any in-flight wake callback
+    // before wake_data can be torn down.
+    if (driver->retire_wake && !driver->has_job) {
+      driver->retire_wake(driver->retire_user_data);
+    }
     pthread_cond_broadcast(&driver->cond);
     pthread_mutex_unlock(&driver->mutex);
-    loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
-    loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
-    iree_hal_buffer_release(retire_bridge);
-    if (wake) {
-      wake(wake_data);
-    }
   }
   return NULL;
 }
@@ -1490,6 +1587,13 @@ static iree_status_t loom_npu_capture_on_execute(
   op->kind = LOOM_NPU_PLAN_OP_EXECUTE;
   op->u.execute.stage_index = stage_index;
   op->u.execute.binding_count = binding_count;
+  op->u.execute.command_buffer = NULL;
+  if (stage_index < driver->stage_count &&
+      driver->stage_bindings[stage_index].command_buffer) {
+    op->u.execute.command_buffer =
+        driver->stage_bindings[stage_index].command_buffer;
+    iree_hal_command_buffer_retain(op->u.execute.command_buffer);
+  }
   for (uint16_t i = 0; i < binding_count; ++i) {
     op->u.execute.buffers[i] = buffers[i];
     iree_hal_buffer_retain(buffers[i]);
@@ -1769,9 +1873,14 @@ void loom_npu_driver_retire(loom_npu_driver_t* driver,
   iree_hal_buffer_t* retire_bridge = NULL;
   loom_npu_split_stage_t retire_prefix = {0};
   loom_npu_split_stage_t retire_suffix = {0};
-  if (!driver->busy && !driver->has_job) {
-    retire_bridge = driver->bridge_buffer;
-    driver->bridge_buffer = NULL;
+  const bool do_retire =
+      !driver->busy && !driver->has_job && !driver->retiring_resources;
+  if (do_retire) {
+    driver->retiring_resources = true;
+    if (!driver->quarantined) {
+      retire_bridge = driver->bridge_buffer;
+      driver->bridge_buffer = NULL;
+    }
     retire_prefix = driver->prefix_stage;
     memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
     retire_suffix = driver->suffix_stage;
@@ -1779,36 +1888,53 @@ void loom_npu_driver_retire(loom_npu_driver_t* driver,
     driver->has_split_stages = false;
   }
   pthread_mutex_unlock(&driver->mutex);
-  loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
-  loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
-  iree_hal_buffer_release(retire_bridge);
+  if (do_retire) {
+    loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
+    loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
+    iree_hal_buffer_release(retire_bridge);
+    pthread_mutex_lock(&driver->mutex);
+    driver->retiring_resources = false;
+    pthread_cond_broadcast(&driver->cond);
+    pthread_mutex_unlock(&driver->mutex);
+  }
 }
 
 void loom_npu_driver_await_retirement(loom_npu_driver_t* driver) {
   if (!driver) return;
   pthread_mutex_lock(&driver->mutex);
   driver->retiring = true;
-  while (driver->busy || driver->has_job) {
+  driver->retire_wake = NULL;
+  driver->retire_user_data = NULL;
+  while (driver->busy || driver->has_job || driver->retiring_resources) {
     pthread_cond_wait(&driver->cond, &driver->mutex);
   }
-  iree_hal_buffer_t* retire_bridge = driver->bridge_buffer;
-  driver->bridge_buffer = NULL;
+  iree_hal_buffer_t* retire_bridge = NULL;
+  if (!driver->quarantined) {
+    retire_bridge = driver->bridge_buffer;
+    driver->bridge_buffer = NULL;
+  }
   loom_npu_split_stage_t retire_prefix = driver->prefix_stage;
   memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
   loom_npu_split_stage_t retire_suffix = driver->suffix_stage;
   memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
   driver->has_split_stages = false;
+  driver->retiring_resources = true;
   pthread_mutex_unlock(&driver->mutex);
   loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
   loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
   iree_hal_buffer_release(retire_bridge);
+  pthread_mutex_lock(&driver->mutex);
+  driver->retiring_resources = false;
+  pthread_cond_broadcast(&driver->cond);
+  pthread_mutex_unlock(&driver->mutex);
 }
 
 bool loom_npu_driver_is_retired(loom_npu_driver_t* driver) {
   if (!driver) return true;
   pthread_mutex_lock(&driver->mutex);
   const bool retired = !driver->busy && !driver->has_job &&
-                       driver->bridge_buffer == NULL &&
+                       !driver->retiring_resources &&
+                       (driver->quarantined || driver->bridge_buffer == NULL) &&
                        !driver->prefix_stage.valid &&
                        !driver->suffix_stage.valid;
   pthread_mutex_unlock(&driver->mutex);
@@ -1820,6 +1946,8 @@ void loom_npu_driver_destroy(loom_npu_driver_t* driver) {
   if (driver->thread_started) {
     pthread_mutex_lock(&driver->mutex);
     driver->shutdown = true;
+    driver->retire_wake = NULL;
+    driver->retire_user_data = NULL;
     pthread_cond_broadcast(&driver->cond);
     pthread_mutex_unlock(&driver->mutex);
     pthread_join(driver->thread, NULL);
@@ -1829,15 +1957,18 @@ void loom_npu_driver_destroy(loom_npu_driver_t* driver) {
   loom_npu_plan_clear(&driver->active_job);
   loom_npu_split_stage_free(&driver->prefix_stage, driver->host_allocator);
   loom_npu_split_stage_free(&driver->suffix_stage, driver->host_allocator);
-  iree_hal_buffer_release(driver->bridge_buffer);
-  iree_hal_pool_release(driver->bridge_pool);
   iree_hal_semaphore_release(driver->semaphore);
   if (driver->npu_ctx) {
     loom_npu_shutdown(driver->npu_ctx);
     driver->npu_ctx = NULL;
   }
-  free(driver->mock_in_buf);
-  free(driver->mock_out_buf);
+  if (!driver->quarantined) {
+    loom_npu_inflight_unmap(&driver->inflight);
+    iree_hal_buffer_release(driver->bridge_buffer);
+    iree_hal_pool_release(driver->bridge_pool);
+    free(driver->mock_in_buf);
+    free(driver->mock_out_buf);
+  }
   iree_status_ignore(driver->last_status);
   pthread_cond_destroy(&driver->cond);
   pthread_mutex_destroy(&driver->mutex);
@@ -1863,12 +1994,20 @@ loom_npu_mode_t loom_npu_driver_mode(const loom_npu_driver_t* driver) {
 }
 
 uint32_t loom_npu_driver_min_tokens(const loom_npu_driver_t* driver) {
-  return driver ? driver->min_tokens : 256u;
+  return driver ? driver->min_tokens : LOOM_NPU_DEFAULT_MIN_TOKENS;
 }
 
 bool loom_npu_driver_is_healthy(const loom_npu_driver_t* driver) {
   if (!driver || !driver->npu_ctx) return false;
   return loom_npu_is_healthy(driver->npu_ctx);
+}
+
+bool loom_npu_driver_is_quarantined(const loom_npu_driver_t* driver) {
+  if (!driver) return false;
+  pthread_mutex_lock((pthread_mutex_t*)&driver->mutex);
+  const bool q = driver->quarantined;
+  pthread_mutex_unlock((pthread_mutex_t*)&driver->mutex);
+  return q;
 }
 
 bool loom_npu_driver_force_split_gpu(const loom_npu_driver_t* driver) {
@@ -1877,9 +2016,17 @@ bool loom_npu_driver_force_split_gpu(const loom_npu_driver_t* driver) {
 
 bool loom_npu_driver_can_offload(const loom_npu_driver_t* driver) {
   if (!driver) return false;
-  if (driver->force_split_gpu && driver->has_split_stages) return true;
-  if (driver->mode == LOOM_NPU_MODE_OFF) return false;
-  return loom_npu_driver_is_healthy(driver);
+  // When an NPU context is active, require live NPU health so post-fault
+  // auto-mode requests always fall back cleanly to the monolithic GPU stage
+  // even when LOOM_NPU_FORCE_SPLIT_GPU=1 is also set.
+  if (driver->npu_ctx) {
+    return driver->mode != LOOM_NPU_MODE_OFF &&
+           loom_npu_driver_is_healthy(driver);
+  }
+  // Pure GPU split-CB benchmarking (Gate 2B Step 3): only allow force_split_gpu
+  // when NPU offload is OFF (all compiled split widths are 0).
+  return driver->mode == LOOM_NPU_MODE_OFF && driver->force_split_gpu &&
+         driver->has_split_stages;
 }
 
 bool loom_npu_driver_epoch_active(const loom_npu_driver_t* driver) {

@@ -671,6 +671,12 @@ iree_status_t loom_serve_text_model_abort_epoch(loom_serve_text_model_t* model,
 
 // Async XDNA2 NPU prefill driver state & telemetry queries.
 bool loom_serve_text_model_npu_is_healthy(const loom_serve_text_model_t* model);
+bool loom_serve_text_model_npu_is_quarantined(
+    const loom_serve_text_model_t* model);
+uint32_t loom_serve_text_model_npu_min_tokens(
+    const loom_serve_text_model_t* model);
+bool loom_serve_text_model_npu_can_offload(
+    const loom_serve_text_model_t* model);
 bool loom_serve_text_model_npu_epoch_active(
     const loom_serve_text_model_t* model);
 loom_npu_epoch_outcome_t loom_serve_text_model_npu_epoch_outcome(
