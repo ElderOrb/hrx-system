@@ -1005,18 +1005,31 @@ TEST(PrefixDiskStoreTest,
       &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
 
   const size_t large_payload = 1024u * 1024u;  // 1 MiB
+  // Pre-allocate snapshots and token buffers before enqueueing so the enqueue
+  // loop exercises pure queue backpressure without per-iteration fill latency.
+  constexpr int kBurstWrites = 16;
+  std::vector<std::vector<int32_t>> burst_tokens;
+  std::vector<loom_runtime_snapshot_t*> burst_snaps;
+  burst_tokens.reserve(kBurstWrites);
+  burst_snaps.reserve(kBurstWrites);
+  for (int i = 0; i < kBurstWrites; ++i) {
+    burst_tokens.push_back(MakeTokens(4, 10000 + i * 10));
+    burst_snaps.push_back(
+        MakeSnapshot(large_payload, static_cast<uint8_t>(i + 1)));
+  }
+
   uint64_t accepted = 0;
   uint64_t dropped = 0;
-  for (int i = 0; i < 16; ++i) {
-    std::vector<int32_t> tokens = MakeTokens(4, 10000 + i * 10);
-    loom_runtime_snapshot_t* snap =
-        MakeSnapshot(large_payload, static_cast<uint8_t>(i + 1));
+  for (int i = 0; i < kBurstWrites; ++i) {
     if (loom_serve_text_prefix_disk_store_enqueue_write(
-            store, 4, 4, false, 0, 0, nullptr, tokens.data(), snap)) {
+            store, 4, 4, false, 0, 0, nullptr, burst_tokens[i].data(),
+            burst_snaps[i])) {
       ++accepted;
     } else {
       ++dropped;
     }
+  }
+  for (auto* snap : burst_snaps) {
     loom_runtime_snapshot_release(snap);
   }
   EXPECT_GT(accepted, 0u);
@@ -1050,31 +1063,56 @@ TEST(PrefixDiskStoreTest,
   ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(
       store, 0, nullptr, target_tokens.size(), target_tokens.data(), &match));
 
-  // Queue 6 large writes (2 MiB each) then immediately queue a read of target.
+  // Pre-allocate 6 heavy snapshots (2 MiB each), enqueue them rapidly, then
+  // immediately enqueue a priority read and sample store stats synchronously
+  // inside wake_fn (before the worker can pop subsequent queued writes).
   const size_t heavy_payload = 2u * 1024u * 1024u;
+  constexpr int kHeavyWrites = 6;
+  std::vector<std::vector<int32_t>> heavy_tokens;
+  std::vector<loom_runtime_snapshot_t*> heavy_snaps;
+  heavy_tokens.reserve(kHeavyWrites);
+  heavy_snaps.reserve(kHeavyWrites);
+  for (int i = 0; i < kHeavyWrites; ++i) {
+    heavy_tokens.push_back(MakeTokens(4, 50000 + i * 10));
+    heavy_snaps.push_back(
+        MakeSnapshot(heavy_payload, static_cast<uint8_t>(i + 10)));
+  }
+
   uint64_t heavy_accepted = 0;
-  for (int i = 0; i < 6; ++i) {
-    std::vector<int32_t> tokens = MakeTokens(4, 50000 + i * 10);
-    loom_runtime_snapshot_t* snap =
-        MakeSnapshot(heavy_payload, static_cast<uint8_t>(i + 10));
+  for (int i = 0; i < kHeavyWrites; ++i) {
     if (loom_serve_text_prefix_disk_store_enqueue_write(
-            store, 4, 4, false, 0, 0, nullptr, tokens.data(), snap)) {
+            store, 4, 4, false, 0, 0, nullptr, heavy_tokens[i].data(),
+            heavy_snaps[i])) {
       ++heavy_accepted;
     }
-    loom_runtime_snapshot_release(snap);
   }
-  ASSERT_EQ(heavy_accepted, 6u);
+  ASSERT_EQ(heavy_accepted, static_cast<uint64_t>(kHeavyWrites));
 
-  WakeLatch read_latch;
+  struct StatsWake {
+    loom_serve_text_prefix_disk_store_t* store;
+    loom_serve_text_prefix_disk_stats_t mid_stats{};
+    WakeLatch latch;
+
+    static void Notify(void* user_data) {
+      auto* self = static_cast<StatsWake*>(user_data);
+      loom_serve_text_prefix_disk_store_stats(self->store, &self->mid_stats);
+      WakeLatch::Notify(&self->latch);
+    }
+  } stats_wake{store};
+
   loom_serve_text_prefix_disk_read_t* read = nullptr;
   IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
-      store, match.entry_id, WakeLatch::Notify, &read_latch, &read));
-  read_latch.WaitForCount(1);
+      store, match.entry_id, StatsWake::Notify, &stats_wake, &read));
+  for (auto* snap : heavy_snaps) {
+    loom_runtime_snapshot_release(snap);
+  }
+  stats_wake.latch.WaitForCount(1);
 
-  loom_serve_text_prefix_disk_stats_t mid_stats = {};
-  loom_serve_text_prefix_disk_store_stats(store, &mid_stats);
-  // Read must have preempted at least some of the queued heavy writes.
-  EXPECT_LT(mid_stats.writes, 1u + heavy_accepted);
+  // Read must have preempted pending heavy writes (sampled synchronously in
+  // wake_fn before the worker pops any remaining write jobs).
+  EXPECT_LT(stats_wake.mid_stats.writes, 1u + heavy_accepted);
+  EXPECT_EQ(stats_wake.mid_stats.hits, 1u);
+  EXPECT_EQ(stats_wake.mid_stats.read_bytes, small_payload);
 
   loom_runtime_snapshot_t* loaded = nullptr;
   IREE_ASSERT_OK(loom_serve_text_prefix_disk_read_take_snapshot(
@@ -1186,8 +1224,22 @@ TEST(PrefixDiskStoreTest, CancelMidReadAndDestroyUnderConcurrencyAreSafe) {
   loom_serve_text_prefix_disk_store_destroy(nullptr);
   loom_serve_text_prefix_disk_read_cancel_and_release(nullptr);
 
-  // Release survivor reads AFTER store destruction.
-  for (auto* r : survivor_reads) {
+  // Inspect and release survivor reads AFTER store destruction: every handle
+  // must already be completed and take_snapshot must return either OK (with
+  // valid payload) or CANCELLED without touching freed store memory.
+  for (size_t i = 0; i < survivor_reads.size(); ++i) {
+    auto* r = survivor_reads[i];
+    EXPECT_TRUE(loom_serve_text_prefix_disk_read_is_complete(r));
+    loom_runtime_snapshot_t* snap = nullptr;
+    iree_status_t st = loom_serve_text_prefix_disk_read_take_snapshot(
+        r, &snap, nullptr, nullptr, nullptr);
+    if (iree_status_is_ok(st)) {
+      VerifySnapshot(snap, payload_bytes, static_cast<uint8_t>(i + 1));
+      loom_runtime_snapshot_release(snap);
+    } else {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_CANCELLED, st);
+      EXPECT_EQ(snap, nullptr);
+    }
     loom_serve_text_prefix_disk_read_cancel_and_release(r);
   }
   survivor_guard.cancelled.store(true, std::memory_order_release);
@@ -1260,7 +1312,406 @@ TEST(PrefixDiskStoreTest, ReadOnlyOrInvalidDirectoryFailsGracefully) {
 
     chmod(model_dir.c_str(), 0755);
     loom_serve_text_prefix_disk_store_destroy(store);
+
+    // 5. Existing read-only ancestor directory with a writable leaf directory
+    // succeeds cleanly in mkdir_p (mirrors read-only container root mounts).
+    const std::string ro_ancestor = base.path() + "/ro_ancestor";
+    const std::string writable_leaf = ro_ancestor + "/writable_cache";
+    ASSERT_EQ(mkdir(ro_ancestor.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(writable_leaf.c_str(), 0755), 0);
+    ASSERT_EQ(chmod(ro_ancestor.c_str(), 0555), 0);
+    options.directory =
+        iree_make_string_view(writable_leaf.data(), writable_leaf.size());
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+        &options, fp.data(), nullptr, nullptr, iree_allocator_system(),
+        &store));
+    ASSERT_NE(store, nullptr);
+    loom_serve_text_prefix_disk_store_destroy(store);
+    chmod(ro_ancestor.c_str(), 0755);
   }
+}
+
+TEST(PrefixDiskStoreTest, UntrustedFilesystemEntriesHandledSafely) {
+  TempDir dir("prefix_disk_untrusted");
+  const Digest fp = MakeDigest(9);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+  ASSERT_EQ(mkdir(model_dir.c_str(), 0755), 0);
+
+  // Plant a benign target outside model_dir, a symlink pointing to it, a
+  // subdirectory named 0000000000000001.loomkv, and a named pipe (FIFO) named
+  // 0000000000000002.loomkv.
+  const std::string external_target = dir.path() + "/external_file";
+  const uint8_t marker = 0xab;
+  WriteWholeFile(external_target, &marker, 1);
+
+  const std::string dir_obstacle = model_dir + "/0000000000000001.loomkv";
+  const std::string fifo_obstacle = model_dir + "/0000000000000002.loomkv";
+  const std::string symlink_obstacle = model_dir + "/0000000000000003.loomkv";
+  ASSERT_EQ(mkdir(dir_obstacle.c_str(), 0755), 0);
+  ASSERT_EQ(mkfifo(fifo_obstacle.c_str(), 0644), 0);
+  ASSERT_EQ(symlink(external_target.c_str(), symlink_obstacle.c_str()), 0);
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+
+  // Startup must not block on the FIFO, must unlink FIFO & symlink (leaving
+  // external_target intact), leave dir_obstacle intact, and advance
+  // next_entry_id past dir_obstacle so subsequent writes succeed!
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 0u);
+  EXPECT_EQ(stats.errors, 3u);
+  struct stat st {};
+  EXPECT_EQ(stat(external_target.c_str(), &st), 0);
+  EXPECT_NE(lstat(fifo_obstacle.c_str(), &st), 0);
+  EXPECT_NE(lstat(symlink_obstacle.c_str(), &st), 0);
+  EXPECT_EQ(lstat(dir_obstacle.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISDIR(st.st_mode));
+
+  // Write two new entries -> must allocate IDs >= 2 and succeed without EISDIR.
+  const std::vector<int32_t> t1 = MakeTokens(5, 100);
+  const std::vector<int32_t> t2 = MakeTokens(5, 200);
+  loom_runtime_snapshot_t* s1 = MakeSnapshot(128, 1);
+  loom_runtime_snapshot_t* s2 = MakeSnapshot(128, 2);
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t1.data(), s1));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t2.data(), s2));
+  loom_runtime_snapshot_release(s1);
+  loom_runtime_snapshot_release(s2);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.writes, 2u);
+  EXPECT_EQ(stats.entry_count, 2u);
+  EXPECT_EQ(stats.errors, 3u);
+
+  // Runtime hostile replacement: swap entry 1 with a FIFO and entry 2 with a
+  // symlink, then enqueue async reads -> neither blocks, both fail DATA_LOSS
+  // and unlink the hostile entries cleanly.
+  loom_serve_text_prefix_disk_match_t m1 = {};
+  loom_serve_text_prefix_disk_match_t m2 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t1.data(), &m1));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t2.data(), &m2));
+  EXPECT_GE(m1.entry_id, 2u);
+  EXPECT_GE(m2.entry_id, 2u);
+
+  char path1[64], path2[64];
+  snprintf(path1, sizeof(path1), "%016llx.loomkv",
+           static_cast<unsigned long long>(m1.entry_id));
+  snprintf(path2, sizeof(path2), "%016llx.loomkv",
+           static_cast<unsigned long long>(m2.entry_id));
+  const std::string full1 = model_dir + "/" + path1;
+  const std::string full2 = model_dir + "/" + path2;
+  ASSERT_EQ(unlink(full1.c_str()), 0);
+  ASSERT_EQ(mkfifo(full1.c_str(), 0644), 0);
+  ASSERT_EQ(unlink(full2.c_str()), 0);
+  ASSERT_EQ(symlink(external_target.c_str(), full2.c_str()), 0);
+
+  WakeLatch latch;
+  loom_serve_text_prefix_disk_read_t* r1 = nullptr;
+  loom_serve_text_prefix_disk_read_t* r2 = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+      store, m1.entry_id, WakeLatch::Notify, &latch, &r1));
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+      store, m2.entry_id, WakeLatch::Notify, &latch, &r2));
+  latch.WaitForCount(2);
+
+  loom_runtime_snapshot_t* dummy = nullptr;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS,
+                        loom_serve_text_prefix_disk_read_take_snapshot(
+                            r1, &dummy, nullptr, nullptr, nullptr));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS,
+                        loom_serve_text_prefix_disk_read_take_snapshot(
+                            r2, &dummy, nullptr, nullptr, nullptr));
+  loom_serve_text_prefix_disk_read_cancel_and_release(r1);
+  loom_serve_text_prefix_disk_read_cancel_and_release(r2);
+
+  EXPECT_NE(lstat(full1.c_str(), &st), 0);
+  EXPECT_NE(lstat(full2.c_str(), &st), 0);
+  EXPECT_EQ(stat(external_target.c_str(), &st), 0);
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 0u);
+  EXPECT_EQ(stats.errors, 5u);
+
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
+TEST(PrefixDiskStoreTest, EntryIdBoundariesAndWrapAroundAreSafe) {
+  TempDir dir("prefix_disk_id_wrap");
+  const Digest fp = MakeDigest(10);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+
+  // Create one valid template file, then rename it to fffffffffffffffe.loomkv
+  // (UINT64_MAX - 1) and also plant invalid boundary filenames 0 and UINT64_MAX.
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  const std::vector<int32_t> t_max = MakeTokens(5, 10);
+  loom_runtime_snapshot_t* s_max = MakeSnapshot(128, 10);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t_max.data(), s_max));
+  loom_runtime_snapshot_release(s_max);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  auto files = ListDirectoryEntries(model_dir);
+  ASSERT_EQ(files.size(), 1u);
+  const std::vector<uint8_t> template_bytes =
+      ReadWholeFile(model_dir + "/" + files[0]);
+  ASSERT_EQ(unlink((model_dir + "/" + files[0]).c_str()), 0);
+
+  WriteWholeFile(model_dir + "/fffffffffffffffe.loomkv", template_bytes.data(),
+                 template_bytes.size());
+  WriteWholeFile(model_dir + "/0000000000000000.loomkv", template_bytes.data(),
+                 template_bytes.size());
+  WriteWholeFile(model_dir + "/ffffffffffffffff.loomkv", template_bytes.data(),
+                 template_bytes.size());
+
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 1u);
+  EXPECT_EQ(stats.errors, 2u);
+
+  loom_serve_text_prefix_disk_match_t m_max = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t_max.data(), &m_max));
+  EXPECT_EQ(m_max.entry_id, UINT64_MAX - 1u);
+
+  // Enqueue two new entries -> must safely wrap to valid IDs (1 and 2), never
+  // emitting 0 or UINT64_MAX and never colliding with UINT64_MAX - 1.
+  const std::vector<int32_t> t1 = MakeTokens(5, 100);
+  const std::vector<int32_t> t2 = MakeTokens(5, 200);
+  loom_runtime_snapshot_t* s1 = MakeSnapshot(128, 1);
+  loom_runtime_snapshot_t* s2 = MakeSnapshot(128, 2);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t1.data(), s1));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t2.data(), s2));
+  loom_runtime_snapshot_release(s1);
+  loom_runtime_snapshot_release(s2);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  loom_serve_text_prefix_disk_match_t m1 = {};
+  loom_serve_text_prefix_disk_match_t m2 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t1.data(), &m1));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t2.data(), &m2));
+  EXPECT_NE(m1.entry_id, 0u);
+  EXPECT_NE(m1.entry_id, UINT64_MAX);
+  EXPECT_NE(m2.entry_id, 0u);
+  EXPECT_NE(m2.entry_id, UINT64_MAX);
+  EXPECT_NE(m1.entry_id, m_max.entry_id);
+  EXPECT_NE(m2.entry_id, m_max.entry_id);
+  EXPECT_NE(m1.entry_id, m2.entry_id);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  // Restart -> all 3 entries reload with zero errors!
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 3u);
+  EXPECT_EQ(stats.errors, 0u);
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
+TEST(PrefixDiskStoreTest, StartupOversizedFileDoesNotDisplaceValidSmallerEntries) {
+  TempDir dir("prefix_disk_startup_oversize");
+  const Digest fp = MakeDigest(11);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+
+  const size_t small_payload = 1024;
+  const size_t huge_payload = 4096;
+  const uint64_t small_file_bytes =
+      kHeaderBytes + 4u * sizeof(int32_t) + small_payload;
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+  options.max_bytes = 1024u * 1024u;
+
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  const std::vector<int32_t> t1 = MakeTokens(5, 1000);
+  const std::vector<int32_t> t2 = MakeTokens(5, 2000);
+  const std::vector<int32_t> t_huge = MakeTokens(5, 3000);
+
+  // Write two older small entries first, then one newer oversized entry.
+  loom_runtime_snapshot_t* s1 = MakeSnapshot(small_payload, 1);
+  loom_runtime_snapshot_t* s2 = MakeSnapshot(small_payload, 2);
+  loom_runtime_snapshot_t* s_huge = MakeSnapshot(huge_payload, 3);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t1.data(), s1));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t2.data(), s2));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t_huge.data(), s_huge));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  loom_runtime_snapshot_release(s1);
+  loom_runtime_snapshot_release(s2);
+  loom_runtime_snapshot_release(s_huge);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  // Reopen with max_bytes fitting both small entries (2400) but NOT huge
+  // (4176): the oversized entry must be evicted immediately without displacing
+  // either older smaller entry.
+  options.max_bytes = small_file_bytes * 2 + 64;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 2u);
+  EXPECT_EQ(stats.stored_bytes, small_file_bytes * 2);
+  EXPECT_EQ(stats.evictions, 1u);
+  EXPECT_EQ(stats.errors, 0u);
+  EXPECT_EQ(ListDirectoryEntries(model_dir).size(), 2u);
+
+  loom_serve_text_prefix_disk_match_t match = {};
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t1.data(), &match));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t2.data(), &match));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                      t_huge.data(), &match));
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
+TEST(PrefixDiskStoreTest, ZeroThresholdsInvalidArgsAndSupersedeEdgeCases) {
+  TempDir dir("prefix_disk_edges");
+  const Digest fp = MakeDigest(12);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+
+  // Null-store accessors are safe.
+  EXPECT_EQ(loom_serve_text_prefix_disk_store_min_tokens(nullptr), 0u);
+  EXPECT_EQ(loom_serve_text_prefix_disk_store_min_delta_tokens(nullptr), 0u);
+  loom_serve_text_prefix_disk_store_record_miss(nullptr);
+  loom_serve_text_prefix_disk_store_flush_for_test(nullptr);
+  loom_serve_text_prefix_disk_stats_t null_stats = {};
+  null_stats.hits = 99;
+  loom_serve_text_prefix_disk_store_stats(nullptr, &null_stats);
+  EXPECT_EQ(null_stats.hits, 0u);
+  EXPECT_FALSE(loom_serve_text_prefix_disk_read_is_complete(nullptr));
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 0;
+  options.min_delta_tokens = 0;
+
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  EXPECT_EQ(loom_serve_text_prefix_disk_store_min_tokens(store), 0u);
+  EXPECT_EQ(loom_serve_text_prefix_disk_store_min_delta_tokens(store), 0u);
+
+  const std::vector<int32_t> tokens = MakeTokens(8, 1);
+  loom_runtime_snapshot_t* snap = MakeSnapshot(256, 1);
+
+  // Invalid argument boundaries.
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_should_persist(
+      store, 0, nullptr, 0, tokens.data(), false, nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_should_persist(
+      store, 0, nullptr, 4, nullptr, false, nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_should_persist(
+      store, 1, nullptr, 4, tokens.data(), false, nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 0,
+                                                      tokens.data(), nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 4,
+                                                      nullptr, nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 1, nullptr, 4,
+                                                      tokens.data(), nullptr));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 0, 0, false, 0, 0, nullptr, tokens.data(), snap));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, nullptr, snap));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 1, nullptr, tokens.data(), snap));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, tokens.data(), nullptr));
+
+  loom_serve_text_prefix_disk_read_t* bad_read = nullptr;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_prefix_disk_store_enqueue_read(
+                            store, 0, nullptr, nullptr, &bad_read));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_prefix_disk_read_take_snapshot(
+                            nullptr, nullptr, nullptr, nullptr, nullptr));
+
+  // With min_tokens=0 and min_delta_tokens=0, length 1 and length 2 both
+  // persist cleanly (and out_supersede_id/out_match may be NULL).
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_should_persist(
+      store, 0, nullptr, 1, tokens.data(), /*tail=*/true, nullptr));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 1, 1, /*tail=*/true, /*supersede_id=*/999999u, 0, nullptr,
+      tokens.data(), snap));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 2,
+                                                     tokens.data(), nullptr));
+  uint64_t sup_id = 0;
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_should_persist(
+      store, 0, nullptr, 2, tokens.data(), /*tail=*/true, &sup_id));
+  EXPECT_NE(sup_id, 0u);
+
+  // Supersede an entry while concurrently reading it (pinned active_reads).
+  const size_t large_bytes = 256u * 1024u;
+  loom_runtime_snapshot_t* snap2 = MakeSnapshot(large_bytes, 2);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 2, 2, /*tail=*/true, sup_id, 0, nullptr, tokens.data(), snap2));
+  loom_runtime_snapshot_release(snap2);
+
+  WakeLatch latch;
+  loom_serve_text_prefix_disk_read_t* read_old = nullptr;
+  iree_status_t st = loom_serve_text_prefix_disk_store_enqueue_read(
+      store, sup_id, WakeLatch::Notify, &latch, &read_old);
+  if (iree_status_is_ok(st)) {
+    latch.WaitForCount(1);
+    loom_runtime_snapshot_t* got = nullptr;
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_read_take_snapshot(
+        read_old, &got, nullptr, nullptr, nullptr));
+    VerifySnapshot(got, 256, 1);
+    loom_runtime_snapshot_release(got);
+    loom_serve_text_prefix_disk_read_cancel_and_release(read_old);
+  } else {
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_NOT_FOUND, st);
+  }
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Only the superseding entry (length 2) must remain on disk.
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 1u);
+  EXPECT_EQ(stats.errors, 0u);
+  EXPECT_EQ(ListDirectoryEntries(model_dir).size(), 1u);
+
+  loom_runtime_snapshot_release(snap);
+  loom_serve_text_prefix_disk_store_destroy(store);
 }
 
 }  // namespace

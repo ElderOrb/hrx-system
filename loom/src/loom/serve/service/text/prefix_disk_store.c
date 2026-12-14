@@ -134,6 +134,8 @@ struct loom_serve_text_prefix_disk_store_t {
   // Protected by |mutex|:
   bool stopping;
   bool worker_busy;
+  bool stored_bytes_saturated;
+  bool max_entry_id_blocked;
   uint64_t next_entry_id;
   uint64_t tmp_seq;
   uint64_t last_created_ns;
@@ -196,17 +198,86 @@ static bool loom_prefix_disk_parse_entry_filename(const char* name,
   return true;
 }
 
+static uint64_t loom_prefix_disk_next_valid_id(uint64_t id) {
+  return (id == 0 || id >= UINT64_MAX - 1u) ? 1u : (id + 1u);
+}
+
+static bool loom_prefix_disk_entry_id_in_use_locked(
+    const loom_serve_text_prefix_disk_store_t* store, uint64_t entry_id) {
+  if (entry_id == UINT64_MAX - 1u && store->max_entry_id_blocked) {
+    return true;
+  }
+  for (const loom_prefix_disk_entry_t* e = store->entries_head; e;
+       e = e->next) {
+    if (e->entry_id == entry_id) return true;
+  }
+  for (const loom_prefix_disk_entry_t* e = store->retired_head; e;
+       e = e->next) {
+    if (e->entry_id == entry_id) return true;
+  }
+  if (store->active_write && store->active_write->entry_id == entry_id) {
+    return true;
+  }
+  return false;
+}
+
+static uint64_t loom_prefix_disk_allocate_entry_id_locked(
+    loom_serve_text_prefix_disk_store_t* store) {
+  uint64_t candidate = store->next_entry_id;
+  if (candidate == 0 || candidate >= UINT64_MAX) {
+    candidate = 1u;
+  }
+  while (loom_prefix_disk_entry_id_in_use_locked(store, candidate)) {
+    candidate = loom_prefix_disk_next_valid_id(candidate);
+  }
+  store->next_entry_id = loom_prefix_disk_next_valid_id(candidate);
+  return candidate;
+}
+
+static void loom_prefix_disk_note_seen_entry_id(
+    loom_serve_text_prefix_disk_store_t* store, uint64_t entry_id,
+    bool unremovable) {
+  if (entry_id == 0 || entry_id >= UINT64_MAX) {
+    return;
+  }
+  if (entry_id == UINT64_MAX - 1u) {
+    if (unremovable) {
+      store->max_entry_id_blocked = true;
+    }
+    return;
+  }
+  if (entry_id >= store->next_entry_id) {
+    store->next_entry_id = entry_id + 1u;
+  }
+}
+
 static uint64_t loom_prefix_disk_now_ns(uint64_t* last_ns) {
   struct timespec ts;
   uint64_t ns = 0;
   if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0) {
-    ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    const uint64_t sec = (uint64_t)ts.tv_sec;
+    const uint64_t nsec = ts.tv_nsec >= 0 ? (uint64_t)ts.tv_nsec : 0u;
+    if (sec <= (UINT64_MAX - nsec) / 1000000000ull) {
+      ns = sec * 1000000000ull + nsec;
+    } else {
+      ns = UINT64_MAX;
+    }
   }
   if (ns <= *last_ns) {
-    ns = *last_ns + 1;
+    ns = (*last_ns < UINT64_MAX) ? (*last_ns + 1u) : UINT64_MAX;
   }
   *last_ns = ns;
   return ns;
+}
+
+static int loom_prefix_disk_open_retry(const char* path, int flags,
+                                       mode_t mode) {
+  for (;;) {
+    int fd = open(path, flags, mode);
+    if (fd >= 0 || errno != EINTR) {
+      return fd;
+    }
+  }
 }
 
 static iree_status_t loom_prefix_disk_alloc_path(
@@ -215,8 +286,13 @@ static iree_status_t loom_prefix_disk_alloc_path(
   *out_path = NULL;
   const iree_host_size_t leaf_length = strlen(leaf);
   const bool need_slash = dir_length > 0 && dir[dir_length - 1] != '/';
-  const iree_host_size_t total =
-      dir_length + (need_slash ? 1u : 0u) + leaf_length + 1u;
+  const iree_host_size_t extra = (need_slash ? 1u : 0u) + 1u;
+  if (leaf_length > IREE_HOST_SIZE_MAX - extra ||
+      dir_length > IREE_HOST_SIZE_MAX - leaf_length - extra) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "prefix cache path length overflow");
+  }
+  const iree_host_size_t total = dir_length + leaf_length + extra;
   char* path = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(allocator, total, (void**)&path));
   memcpy(path, dir, dir_length);
@@ -234,8 +310,12 @@ static iree_status_t loom_prefix_disk_alloc_entry_path(
     const loom_serve_text_prefix_disk_store_t* store, uint64_t entry_id,
     char** out_path) {
   char leaf[32];
-  snprintf(leaf, sizeof(leaf), "%016" PRIx64 "%s", entry_id,
-           LOOM_PREFIX_DISK_SUFFIX);
+  int written = snprintf(leaf, sizeof(leaf), "%016" PRIx64 "%s", entry_id,
+                         LOOM_PREFIX_DISK_SUFFIX);
+  if (written < 0 || (size_t)written >= sizeof(leaf)) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "failed to format prefix cache entry filename");
+  }
   return loom_prefix_disk_alloc_path(store->host_allocator, store->model_dir,
                                      store->model_dir_length, leaf, out_path);
 }
@@ -244,9 +324,13 @@ static iree_status_t loom_prefix_disk_alloc_tmp_path(
     const loom_serve_text_prefix_disk_store_t* store, uint64_t seq,
     char** out_path) {
   char leaf[64];
-  snprintf(leaf, sizeof(leaf), "%s%lu-%" PRIu64 "%s",
-           LOOM_PREFIX_DISK_TMP_PREFIX, (unsigned long)getpid(), seq,
-           LOOM_PREFIX_DISK_SUFFIX);
+  int written = snprintf(leaf, sizeof(leaf), "%s%lu-%" PRIu64 "%s",
+                         LOOM_PREFIX_DISK_TMP_PREFIX, (unsigned long)getpid(),
+                         seq, LOOM_PREFIX_DISK_SUFFIX);
+  if (written < 0 || (size_t)written >= sizeof(leaf)) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "failed to format prefix cache temp filename");
+  }
   return loom_prefix_disk_alloc_path(store->host_allocator, store->model_dir,
                                      store->model_dir_length, leaf, out_path);
 }
@@ -326,13 +410,8 @@ static iree_status_t loom_prefix_disk_mkdir_p(const char* path,
     mutable_path[i] = '\0';
     if (mkdir(mutable_path, 0755) != 0) {
       int err = errno;
-      if (err == EEXIST) {
-        struct stat st;
-        if (stat(mutable_path, &st) != 0) {
-          status = iree_make_status(iree_status_code_from_errno(errno),
-                                    "failed to stat prefix cache directory");
-          break;
-        }
+      struct stat st;
+      if (stat(mutable_path, &st) == 0) {
         if (!S_ISDIR(st.st_mode)) {
           status = iree_make_status(
               IREE_STATUS_FAILED_PRECONDITION,
@@ -455,6 +534,41 @@ static void loom_prefix_disk_list_remove(loom_prefix_disk_entry_t** head,
   entry->next = NULL;
 }
 
+static void loom_prefix_disk_add_stored_bytes_locked(
+    loom_serve_text_prefix_disk_store_t* store, uint64_t bytes) {
+  if (store->stored_bytes_saturated ||
+      bytes > UINT64_MAX - store->stats.stored_bytes) {
+    store->stats.stored_bytes = UINT64_MAX;
+    store->stored_bytes_saturated = true;
+  } else {
+    store->stats.stored_bytes += bytes;
+  }
+}
+
+static void loom_prefix_disk_sub_stored_bytes_locked(
+    loom_serve_text_prefix_disk_store_t* store, uint64_t bytes) {
+  if (store->stored_bytes_saturated) {
+    uint64_t total = 0;
+    bool saturated = false;
+    for (const loom_prefix_disk_entry_t* e = store->entries_head; e;
+         e = e->next) {
+      if (e->removed) continue;
+      if (e->file_bytes > UINT64_MAX - total) {
+        total = UINT64_MAX;
+        saturated = true;
+        break;
+      }
+      total += e->file_bytes;
+    }
+    store->stats.stored_bytes = total;
+    store->stored_bytes_saturated = saturated;
+  } else if (store->stats.stored_bytes >= bytes) {
+    store->stats.stored_bytes -= bytes;
+  } else {
+    store->stats.stored_bytes = 0;
+  }
+}
+
 // Removes |entry| from the live index, updates stats immediately, and either
 // appends it to |retired| (if active_reads > 0) or pushes it onto
 // |*to_unlink_head| for immediate unlinking & freeing outside the lock.
@@ -468,11 +582,7 @@ static void loom_prefix_disk_retire_live_entry_locked(
   if (store->stats.entry_count > 0) {
     --store->stats.entry_count;
   }
-  if (store->stats.stored_bytes >= entry->file_bytes) {
-    store->stats.stored_bytes -= entry->file_bytes;
-  } else {
-    store->stats.stored_bytes = 0;
-  }
+  loom_prefix_disk_sub_stored_bytes_locked(store, entry->file_bytes);
   if (entry->active_reads > 0) {
     loom_prefix_disk_list_append(&store->retired_head, &store->retired_tail,
                                  entry);
@@ -490,7 +600,8 @@ static void loom_prefix_disk_evict_locked(
     loom_serve_text_prefix_disk_store_t* store,
     const loom_prefix_disk_entry_t* protected_entry,
     loom_prefix_disk_entry_t** to_unlink_head) {
-  while (store->stats.stored_bytes > store->max_bytes) {
+  while (store->stored_bytes_saturated ||
+         store->stats.stored_bytes > store->max_bytes) {
     loom_prefix_disk_entry_t* victim = NULL;
     // Pass 1: oldest unpinned live entry.
     for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
@@ -584,25 +695,40 @@ static int loom_prefix_disk_compare_entries_created(const void* lhs,
 
 static iree_status_t loom_prefix_disk_probe_writable(
     const loom_serve_text_prefix_disk_store_t* store) {
-  char leaf[64];
-  snprintf(leaf, sizeof(leaf), "%s%lu-%" PRIxPTR "-probe",
-           LOOM_PREFIX_DISK_TMP_PREFIX, (unsigned long)getpid(),
-           (uintptr_t)store);
-  char* probe_path = NULL;
-  IREE_RETURN_IF_ERROR(loom_prefix_disk_alloc_path(
-      store->host_allocator, store->model_dir, store->model_dir_length, leaf,
-      &probe_path));
-  int fd = open(probe_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (fd < 0) {
+  static iree_atomic_int64_t g_probe_seq = IREE_ATOMIC_VAR_INIT(0);
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const int64_t seq =
+        iree_atomic_fetch_add(&g_probe_seq, 1, iree_memory_order_relaxed);
+    char leaf[80];
+    int written = snprintf(leaf, sizeof(leaf), "%s%lu-%" PRIxPTR "-%" PRId64 "-probe",
+                           LOOM_PREFIX_DISK_TMP_PREFIX, (unsigned long)getpid(),
+                           (uintptr_t)store, seq);
+    if (written < 0 || (size_t)written >= sizeof(leaf)) {
+      return iree_make_status(IREE_STATUS_INTERNAL,
+                              "failed to format prefix cache probe filename");
+    }
+    char* probe_path = NULL;
+    IREE_RETURN_IF_ERROR(loom_prefix_disk_alloc_path(
+        store->host_allocator, store->model_dir, store->model_dir_length, leaf,
+        &probe_path));
+    int fd = loom_prefix_disk_open_retry(
+        probe_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+      (void)close(fd);
+      (void)unlink(probe_path);
+      iree_allocator_free(store->host_allocator, probe_path);
+      return iree_ok_status();
+    }
     int err = errno;
     iree_allocator_free(store->host_allocator, probe_path);
+    if (err == EEXIST) {
+      continue;
+    }
     return iree_make_status(iree_status_code_from_errno(err),
                             "prefix cache directory is not writable");
   }
-  (void)close(fd);
-  (void)unlink(probe_path);
-  iree_allocator_free(store->host_allocator, probe_path);
-  return iree_ok_status();
+  return iree_make_status(IREE_STATUS_ALREADY_EXISTS,
+                          "failed to allocate unique prefix cache probe file");
 }
 
 static iree_status_t loom_prefix_disk_scan_directory(
@@ -660,9 +786,13 @@ static iree_status_t loom_prefix_disk_scan_directory(
       continue;
     }
 
-    int fd = open(full_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = loom_prefix_disk_open_retry(
+        full_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
     if (fd < 0) {
-      (void)unlink(full_path);
+      if (unlink(full_path) != 0 && errno != ENOENT) {
+        loom_prefix_disk_note_seen_entry_id(store, entry_id,
+                                            /*unremovable=*/true);
+      }
       ++store->stats.errors;
       iree_allocator_free(store->host_allocator, full_path);
       continue;
@@ -767,10 +897,30 @@ static iree_status_t loom_prefix_disk_scan_directory(
 
     if (!valid) {
       iree_allocator_free(store->host_allocator, meta_buf);
-      if (!fstat_ok || !S_ISDIR(st.st_mode)) {
-        (void)unlink(full_path);
+      bool unremovable = (fstat_ok && S_ISDIR(st.st_mode));
+      if (!unremovable) {
+        if (unlink(full_path) != 0 && errno != ENOENT) {
+          unremovable = true;
+        }
+      }
+      if (unremovable) {
+        loom_prefix_disk_note_seen_entry_id(store, entry_id,
+                                            /*unremovable=*/true);
       }
       ++store->stats.errors;
+      iree_allocator_free(store->host_allocator, full_path);
+      continue;
+    }
+
+    // Immediately evict valid entries that individually exceed max_bytes so
+    // they cannot displace smaller valid entries or overflow stored_bytes.
+    if (file_bytes > store->max_bytes) {
+      iree_allocator_free(store->host_allocator, meta_buf);
+      if (unlink(full_path) != 0 && errno != ENOENT) {
+        loom_prefix_disk_note_seen_entry_id(store, entry_id,
+                                            /*unremovable=*/true);
+      }
+      ++store->stats.evictions;
       iree_allocator_free(store->host_allocator, full_path);
       continue;
     }
@@ -819,9 +969,7 @@ static iree_status_t loom_prefix_disk_scan_directory(
     entry->token_count = token_count;
     entry->media_digest_count = media_digest_count;
 
-    if (entry_id >= store->next_entry_id) {
-      store->next_entry_id = entry_id + 1;
-    }
+    loom_prefix_disk_note_seen_entry_id(store, entry_id, /*unremovable=*/false);
     if (created_ns > store->last_created_ns) {
       store->last_created_ns = created_ns;
     }
@@ -850,14 +998,14 @@ static iree_status_t loom_prefix_disk_scan_directory(
         loom_prefix_disk_list_remove(&store->entries_head, &store->entries_tail,
                                      existing);
         --store->stats.entry_count;
-        store->stats.stored_bytes -= existing->file_bytes;
+        loom_prefix_disk_sub_stored_bytes_locked(store, existing->file_bytes);
         loom_prefix_disk_unlink_entry_file(store, existing->entry_id);
         loom_prefix_disk_entry_free(store->host_allocator, existing);
 
         loom_prefix_disk_list_append(&store->entries_head, &store->entries_tail,
                                      entry);
         ++store->stats.entry_count;
-        store->stats.stored_bytes += entry->file_bytes;
+        loom_prefix_disk_add_stored_bytes_locked(store, entry->file_bytes);
       } else {
         (void)unlink(full_path);
         loom_prefix_disk_entry_free(store->host_allocator, entry);
@@ -866,7 +1014,7 @@ static iree_status_t loom_prefix_disk_scan_directory(
       loom_prefix_disk_list_append(&store->entries_head, &store->entries_tail,
                                    entry);
       ++store->stats.entry_count;
-      store->stats.stored_bytes += entry->file_bytes;
+      loom_prefix_disk_add_stored_bytes_locked(store, entry->file_bytes);
     }
 
     iree_allocator_free(store->host_allocator, full_path);
@@ -961,19 +1109,34 @@ static void loom_prefix_disk_execute_read(
     char* path = NULL;
     io_status = loom_prefix_disk_alloc_entry_path(store, entry_id, &path);
     if (iree_status_is_ok(io_status)) {
-      int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      int fd = loom_prefix_disk_open_retry(
+          path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
       if (fd < 0) {
-        corrupt_file = true;
-        io_status = iree_make_status(IREE_STATUS_DATA_LOSS,
-                                     "failed to open prefix cache file (%d)",
-                                     errno);
-      } else {
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-            (uint64_t)st.st_size != file_bytes) {
+        int err = errno;
+        if (err == ENOENT || err == ELOOP || err == EISDIR || err == ENOTDIR ||
+            err == ENXIO) {
           corrupt_file = true;
           io_status = iree_make_status(IREE_STATUS_DATA_LOSS,
-                                       "prefix cache file size changed");
+                                       "failed to open prefix cache file (%d)",
+                                       err);
+        } else {
+          corrupt_file = false;
+          io_status = iree_make_status(
+              iree_status_code_from_errno(err),
+              "transient error opening prefix cache file (%d)", err);
+        }
+      } else {
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+          int err = errno;
+          corrupt_file = false;
+          io_status = iree_make_status(
+              iree_status_code_from_errno(err),
+              "failed to stat prefix cache file (%d)", err);
+        } else if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size != file_bytes) {
+          corrupt_file = true;
+          io_status = iree_make_status(IREE_STATUS_DATA_LOSS,
+                                       "prefix cache file size or type changed");
         } else {
           uint8_t* data = NULL;
           io_status = loom_runtime_snapshot_allocate(
@@ -1011,11 +1174,48 @@ static void loom_prefix_disk_execute_read(
     }
   }
 
+  // If disk I/O succeeded, check for mid-I/O cancellation before recording a
+  // hit so discarded reads never inflate stats.hits or stats.read_bytes.
+  if (iree_status_is_ok(io_status)) {
+    pthread_mutex_lock(&read->mutex);
+    if (read->cancelled) {
+      loom_runtime_snapshot_release(snapshot);
+      snapshot = NULL;
+      iree_status_ignore(read->status);
+      read->status = iree_make_status(IREE_STATUS_CANCELLED,
+                                      "prefix disk read cancelled");
+      iree_atomic_store(&read->completed, 1, iree_memory_order_release);
+      bool free_read = (--read->ref_count == 0);
+      pthread_mutex_unlock(&read->mutex);
+      if (free_read) {
+        loom_prefix_disk_read_free(read);
+      }
+
+      loom_prefix_disk_entry_t* to_unlink = NULL;
+      pthread_mutex_lock(&store->mutex);
+      if (entry->active_reads > 0) {
+        --entry->active_reads;
+      }
+      if (entry->removed && entry->active_reads == 0) {
+        loom_prefix_disk_list_remove(&store->retired_head, &store->retired_tail,
+                                     entry);
+        entry->next = NULL;
+        to_unlink = entry;
+      }
+      pthread_mutex_unlock(&store->mutex);
+      loom_prefix_disk_unlink_and_free_list(store, to_unlink);
+      iree_allocator_free(store->host_allocator, rjob);
+      return;
+    }
+    pthread_mutex_unlock(&read->mutex);
+  }
+
   // Update index/stats and unpin entry BEFORE waking caller so stats and
   // unlinked corrupt files are immediately observable when wake_fn fires.
+  const bool recorded_hit = iree_status_is_ok(io_status);
   loom_prefix_disk_entry_t* to_unlink = NULL;
   pthread_mutex_lock(&store->mutex);
-  if (iree_status_is_ok(io_status)) {
+  if (recorded_hit) {
     if (!entry->removed) {
       entry->last_used_serial = ++store->lru_serial;
     }
@@ -1043,8 +1243,10 @@ static void loom_prefix_disk_execute_read(
   loom_prefix_disk_unlink_and_free_list(store, to_unlink);
 
   // Deliver result to read handle and notify wake callback under read->mutex.
+  bool undo_hit = false;
   pthread_mutex_lock(&read->mutex);
   if (read->cancelled) {
+    undo_hit = recorded_hit;
     loom_runtime_snapshot_release(snapshot);
     iree_status_ignore(io_status);
     iree_status_ignore(read->status);
@@ -1065,6 +1267,18 @@ static void loom_prefix_disk_execute_read(
   }
   bool free_read = (--read->ref_count == 0);
   pthread_mutex_unlock(&read->mutex);
+  if (undo_hit) {
+    pthread_mutex_lock(&store->mutex);
+    if (store->stats.hits > 0) {
+      --store->stats.hits;
+    }
+    if (store->stats.read_bytes >= payload_bytes) {
+      store->stats.read_bytes -= payload_bytes;
+    } else {
+      store->stats.read_bytes = 0;
+    }
+    pthread_mutex_unlock(&store->mutex);
+  }
   if (free_read) {
     loom_prefix_disk_read_free(read);
   }
@@ -1154,7 +1368,8 @@ static void loom_prefix_disk_execute_write(
     loom_sha256_compute(payload, &payload_sha);
     memcpy(header + 128, payload_sha.bytes, 32);
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = loom_prefix_disk_open_retry(
+        tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
       write_ok = false;
     } else {
@@ -1233,7 +1448,7 @@ static void loom_prefix_disk_execute_write(
     loom_prefix_disk_list_append(&store->entries_head, &store->entries_tail,
                                  new_entry);
     ++store->stats.entry_count;
-    store->stats.stored_bytes += new_entry->file_bytes;
+    loom_prefix_disk_add_stored_bytes_locked(store, new_entry->file_bytes);
     ++store->stats.writes;
     store->stats.write_bytes += new_entry->payload_bytes;
 
@@ -1311,7 +1526,7 @@ static void* loom_prefix_disk_worker_main(void* arg) {
       if (!store->write_head) store->write_tail = NULL;
       wjob->next = NULL;
 
-      wjob->entry_id = store->next_entry_id++;
+      wjob->entry_id = loom_prefix_disk_allocate_entry_id_locked(store);
       store->active_write = wjob;
       const uint64_t created_ns =
           loom_prefix_disk_now_ns(&store->last_created_ns);
@@ -1580,9 +1795,16 @@ bool loom_serve_text_prefix_disk_store_should_persist(
       (media_digest_count > 0 && !media_digests)) {
     return false;
   }
+  const uint64_t token_bytes = (uint64_t)token_count * 4ull;
+  const uint64_t media_bytes =
+      (uint64_t)media_digest_count * LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES;
+  if (token_bytes > LOOM_PREFIX_DISK_MAX_META_BYTES ||
+      media_bytes > LOOM_PREFIX_DISK_MAX_META_BYTES - token_bytes) {
+    return false;
+  }
 
   pthread_mutex_lock(&store->mutex);
-  if (token_count < store->min_tokens ||
+  if (store->stopping || token_count < store->min_tokens ||
       store->pending_writes >= store->max_pending_writes) {
     pthread_mutex_unlock(&store->mutex);
     return false;
