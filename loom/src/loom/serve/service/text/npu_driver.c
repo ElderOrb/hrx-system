@@ -942,6 +942,41 @@ static iree_status_t loom_npu_join_inflight_op(
   return status;
 }
 
+// Direct HAL semaphore waits for the background NPU driver thread.
+// NEVER call loom_runtime_execution_wait() or loom_runtime_execution_drain()
+// from the background driver thread: on elastic virtual_pool backing, those
+// call loom_runtime_virtual_pool_wait/await(), which require exclusive physical
+// owner serialization and would race with the service owner thread's
+// loom_runtime_device_group_advance() and overwrite its wake observers.
+static iree_status_t loom_npu_wait_execution_work(loom_npu_driver_t* driver,
+                                                  uint64_t value) {
+  if (!value) return iree_ok_status();
+  const loom_runtime_execution_frontier_t frontier =
+      loom_runtime_execution_frontier(driver->execution);
+  if (!frontier.semaphores[0]) return iree_ok_status();
+  return iree_hal_semaphore_wait(frontier.semaphores[0], value,
+                                 iree_infinite_timeout(),
+                                 IREE_ASYNC_WAIT_FLAG_NONE);
+}
+
+static iree_status_t loom_npu_wait_execution_all(loom_npu_driver_t* driver,
+                                                 iree_timeout_t timeout) {
+  const loom_runtime_execution_frontier_t frontier =
+      loom_runtime_execution_frontier(driver->execution);
+  iree_status_t status = iree_ok_status();
+  if (frontier.values[0] > 0 && frontier.semaphores[0]) {
+    status = iree_hal_semaphore_wait(frontier.semaphores[0], frontier.values[0],
+                                     timeout, IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+  if (frontier.values[1] > 0 && frontier.semaphores[1]) {
+    status = iree_status_join(
+        status, iree_hal_semaphore_wait(frontier.semaphores[1],
+                                        frontier.values[1], timeout,
+                                        IREE_ASYNC_WAIT_FLAG_NONE));
+  }
+  return status;
+}
+
 static iree_status_t loom_npu_execute_split_stage(
     loom_npu_driver_t* driver, const loom_npu_split_stage_t* split,
     uint32_t token_count, uint16_t model_binding_count,
@@ -1012,7 +1047,7 @@ static iree_status_t loom_npu_execute_split_stage(
              layer >= driver->begin_layer && layer < driver->end_layer);
         if (need_sync && last_work > 0) {
           const iree_time_t g0 = iree_time_now();
-          status = loom_runtime_execution_wait(driver->execution, last_work);
+          status = loom_npu_wait_execution_work(driver, last_work);
           *io_gpu_wait_ns += (iree_time_now() - g0);
         }
         if (iree_status_is_ok(status)) {
@@ -1036,7 +1071,7 @@ static iree_status_t loom_npu_execute_split_stage(
              layer >= driver->begin_layer && layer < driver->end_layer);
         if (need_sync && last_work > 0) {
           const iree_time_t g0 = iree_time_now();
-          status = loom_runtime_execution_wait(driver->execution, last_work);
+          status = loom_npu_wait_execution_work(driver, last_work);
           *io_gpu_wait_ns += (iree_time_now() - g0);
         }
         if (iree_status_is_ok(status)) {
@@ -1060,7 +1095,7 @@ static iree_status_t loom_npu_execute_split_stage(
              layer >= driver->begin_layer && layer < driver->end_layer);
         if (need_sync && last_work > 0) {
           const iree_time_t g0 = iree_time_now();
-          status = loom_runtime_execution_wait(driver->execution, last_work);
+          status = loom_npu_wait_execution_work(driver, last_work);
           *io_gpu_wait_ns += (iree_time_now() - g0);
         }
         if (iree_status_is_ok(status)) {
@@ -1175,7 +1210,8 @@ static iree_status_t loom_npu_execute_mock_layers(
   if (!driver->npu_ctx) return iree_ok_status();
   // Wait for the device stage to complete (simulating GPU state/KV mutation
   // already committed before NPU join).
-  IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(driver->execution));
+  IREE_RETURN_IF_ERROR(
+      loom_npu_wait_execution_all(driver, iree_infinite_timeout()));
 
   uint32_t delay_ms = 0;
   pthread_mutex_lock(&driver->mutex);
@@ -1292,7 +1328,7 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
 
   if (iree_status_is_ok(status)) {
     // Wait for all GPU work + feedback download to finish before signaling OK.
-    status = loom_runtime_execution_drain(driver->execution);
+    status = loom_npu_wait_execution_all(driver, iree_infinite_timeout());
   }
 
   if (iree_status_is_ok(status)) {
@@ -1330,7 +1366,8 @@ static void loom_npu_driver_run_job(loom_npu_driver_t* driver,
 
   // Fault path: prove BOTH GPU queue + any unjoined external fences AND NPU
   // worker have retired before classifying recoverable vs fatal unretirable.
-  iree_status_t gpu_drain = loom_runtime_execution_drain(driver->execution);
+  iree_status_t gpu_drain =
+      loom_npu_wait_execution_all(driver, iree_make_timeout_ms(5000));
   for (iree_host_size_t k = op_idx; k < job->op_count; ++k) {
     if (job->ops[k].kind == LOOM_NPU_PLAN_OP_JOIN &&
         job->ops[k].u.join.fence) {

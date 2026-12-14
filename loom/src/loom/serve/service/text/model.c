@@ -1881,13 +1881,9 @@ static iree_status_t loom_serve_text_epoch(
   IREE_RETURN_IF_ERROR(loom_serve_text_model_submit_epoch(
       model, span_count, spans, output_limits, continuation, NULL, &frontier));
   if (loom_serve_text_model_npu_epoch_active(model) && frontier.semaphores[0]) {
-    iree_hal_semaphore_list_t wait_list = {
-        .count = 1,
-        .semaphores = &frontier.semaphores[0],
-        .payload_values = &frontier.values[0],
-    };
-    IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_wait(
-        wait_list, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+    IREE_RETURN_IF_ERROR(loom_runtime_workspace_wait(
+        loom_runtime_pool_workspace(model->pool), frontier.semaphores[0],
+        frontier.values[0]));
   }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(model->execution));
   return loom_serve_text_model_complete_epoch(model, out_results);
@@ -2074,13 +2070,9 @@ iree_status_t loom_serve_text_row_prefill(loom_serve_text_row_t* row,
       loom_serve_text_row_submit_prefill(row, count, token_ids, &frontier));
   if (loom_serve_text_model_npu_epoch_active(row->model) &&
       frontier.semaphores[0]) {
-    iree_hal_semaphore_list_t wait_list = {
-        .count = 1,
-        .semaphores = &frontier.semaphores[0],
-        .payload_values = &frontier.values[0],
-    };
-    IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_wait(
-        wait_list, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+    IREE_RETURN_IF_ERROR(loom_runtime_workspace_wait(
+        loom_runtime_pool_workspace(row->model->pool), frontier.semaphores[0],
+        frontier.values[0]));
   }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(row->model->execution));
   return loom_serve_text_row_complete_step(row);
