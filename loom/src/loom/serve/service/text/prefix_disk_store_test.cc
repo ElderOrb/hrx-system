@@ -1714,4 +1714,192 @@ TEST(PrefixDiskStoreTest, ZeroThresholdsInvalidArgsAndSupersedeEdgeCases) {
   loom_serve_text_prefix_disk_store_destroy(store);
 }
 
+TEST(PrefixDiskStoreTest, TransientPermissionErrorPreservesHealthyCacheFile) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "EACCES permission test requires non-root euid";
+  }
+
+  TempDir dir("prefix_disk_eacces");
+  const Digest fp = MakeDigest(13);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  const std::vector<int32_t> t1 = MakeTokens(6, 100);
+  loom_runtime_snapshot_t* s1 = MakeSnapshot(256, 33);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t1.data(), s1));
+  loom_runtime_snapshot_release(s1);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  loom_serve_text_prefix_disk_match_t m1 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 6,
+                                                     t1.data(), &m1));
+  auto files = ListDirectoryEntries(model_dir);
+  ASSERT_EQ(files.size(), 1u);
+  const std::string entry_path = model_dir + "/" + files[0];
+
+  // Runtime read EACCES: must return PERMISSION_DENIED, increment errors, and
+  // preserve both the index entry and healthy on-disk file!
+  ASSERT_EQ(chmod(entry_path.c_str(), 0000), 0);
+  {
+    WakeLatch latch;
+    loom_serve_text_prefix_disk_read_t* r = nullptr;
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+        store, m1.entry_id, WakeLatch::Notify, &latch, &r));
+    latch.WaitForCount(1);
+    loom_runtime_snapshot_t* dummy = nullptr;
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_PERMISSION_DENIED,
+                          loom_serve_text_prefix_disk_read_take_snapshot(
+                              r, &dummy, nullptr, nullptr, nullptr));
+    EXPECT_EQ(dummy, nullptr);
+    loom_serve_text_prefix_disk_read_cancel_and_release(r);
+  }
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 1u);
+  EXPECT_EQ(stats.errors, 1u);
+  struct stat st {};
+  EXPECT_EQ(lstat(entry_path.c_str(), &st), 0);
+
+  // Restoring permissions allows the preserved entry to be read cleanly.
+  ASSERT_EQ(chmod(entry_path.c_str(), 0644), 0);
+  {
+    WakeLatch latch;
+    loom_serve_text_prefix_disk_read_t* r = nullptr;
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+        store, m1.entry_id, WakeLatch::Notify, &latch, &r));
+    latch.WaitForCount(1);
+    loom_runtime_snapshot_t* got = nullptr;
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_read_take_snapshot(
+        r, &got, nullptr, nullptr, nullptr));
+    VerifySnapshot(got, 256, 33);
+    loom_runtime_snapshot_release(got);
+    loom_serve_text_prefix_disk_read_cancel_and_release(r);
+  }
+
+  // Startup scan EACCES: must preserve the healthy file on disk, increment
+  // errors, and record its entry_id as blocked so new writes do not clobber it.
+  ASSERT_EQ(chmod(entry_path.c_str(), 0000), 0);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 0u);
+  EXPECT_EQ(stats.errors, 1u);
+  EXPECT_EQ(lstat(entry_path.c_str(), &st), 0);
+
+  // Write a second entry -> must receive a different entry_id and leave
+  // entry_path untouched.
+  const std::vector<int32_t> t2 = MakeTokens(6, 200);
+  loom_runtime_snapshot_t* s2 = MakeSnapshot(256, 44);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t2.data(), s2));
+  loom_runtime_snapshot_release(s2);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  loom_serve_text_prefix_disk_match_t m2 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 6,
+                                                     t2.data(), &m2));
+  EXPECT_NE(m2.entry_id, m1.entry_id);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  // Restore permissions and reopen -> both entries reload cleanly!
+  ASSERT_EQ(chmod(entry_path.c_str(), 0644), 0);
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 2u);
+  EXPECT_EQ(stats.errors, 0u);
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 6,
+                                                     t1.data(), &m1));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 6,
+                                                     t2.data(), &m2));
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
+TEST(PrefixDiskStoreTest, WrapAroundSkipsBlockedDirectoryObstacle) {
+  TempDir dir("prefix_disk_wrap_blocked");
+  const Digest fp = MakeDigest(14);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+
+  // Generate two valid distinct template files.
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+  const std::vector<int32_t> t_d = MakeTokens(5, 100);
+  const std::vector<int32_t> t_e = MakeTokens(5, 200);
+  loom_runtime_snapshot_t* s_d = MakeSnapshot(128, 1);
+  loom_runtime_snapshot_t* s_e = MakeSnapshot(128, 2);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t_d.data(), s_d));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t_e.data(), s_e));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  loom_runtime_snapshot_release(s_d);
+  loom_runtime_snapshot_release(s_e);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  auto files = ListDirectoryEntries(model_dir);
+  ASSERT_EQ(files.size(), 2u);
+  const std::vector<uint8_t> bytes_d =
+      ReadWholeFile(model_dir + "/" + files[0]);
+  const std::vector<uint8_t> bytes_e =
+      ReadWholeFile(model_dir + "/" + files[1]);
+  ASSERT_EQ(unlink((model_dir + "/" + files[0]).c_str()), 0);
+  ASSERT_EQ(unlink((model_dir + "/" + files[1]).c_str()), 0);
+
+  // Plant an unremovable directory at ID 1 plus valid entries at UINT64_MAX - 2
+  // and UINT64_MAX - 1 so next_entry_id lands at UINT64_MAX - 1 and must wrap
+  // past both UINT64_MAX - 1 (live) and 1 (blocked directory) to allocate ID 2.
+  const std::string dir_1 = model_dir + "/0000000000000001.loomkv";
+  ASSERT_EQ(mkdir(dir_1.c_str(), 0755), 0);
+  WriteWholeFile(model_dir + "/fffffffffffffffd.loomkv", bytes_d.data(),
+                 bytes_d.size());
+  WriteWholeFile(model_dir + "/fffffffffffffffe.loomkv", bytes_e.data(),
+                 bytes_e.size());
+
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 2u);
+  EXPECT_EQ(stats.errors, 1u);
+
+  const std::vector<int32_t> t_new = MakeTokens(5, 300);
+  loom_runtime_snapshot_t* s_new = MakeSnapshot(128, 3);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, t_new.data(), s_new));
+  loom_runtime_snapshot_release(s_new);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  loom_serve_text_prefix_disk_match_t m_new = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t_new.data(), &m_new));
+  EXPECT_EQ(m_new.entry_id, 2u);
+
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.writes, 1u);
+  EXPECT_EQ(stats.entry_count, 3u);
+  EXPECT_EQ(stats.errors, 1u);
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
 }  // namespace
