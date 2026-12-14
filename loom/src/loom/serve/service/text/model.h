@@ -20,6 +20,7 @@
 #include "loom/serve/service/text/capture.h"
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/media_input.h"
+#include "loom/serve/service/text/npu_driver.h"
 #include "loom/serve/service/text/warmup.h"
 #include "loom/service/text/schedule.h"
 #include "loomc/sanitizer.h"
@@ -657,6 +658,32 @@ iree_status_t loom_serve_text_model_submit_epoch(
 // also ends the run and preserves ownership for outer model destruction.
 iree_status_t loom_serve_text_model_complete_epoch(
     loom_serve_text_model_t* model, loom_serve_text_result_t* out_results);
+
+// Dedicated recoverable abort path for an async NPU prefill epoch that failed
+// with LOOM_NPU_OUTCOME_RECOVERABLE_FAULT (GPU queue healthy AND
+// loom_npu_drain_and_poison() returned true). Resets affected rows, clears
+// invocation state, and releases the invocation parameter pin exactly once
+// (setting *out_retired = true). On unretirable device loss (GPU fence failure
+// or drain_and_poison() == false), preserves the pin and sets *out_retired =
+// false so outer model destruction handles teardown.
+iree_status_t loom_serve_text_model_abort_epoch(loom_serve_text_model_t* model,
+                                                bool* out_retired);
+
+// Async XDNA2 NPU prefill driver state & telemetry queries.
+bool loom_serve_text_model_npu_is_healthy(const loom_serve_text_model_t* model);
+bool loom_serve_text_model_npu_epoch_active(
+    const loom_serve_text_model_t* model);
+loom_npu_epoch_outcome_t loom_serve_text_model_npu_epoch_outcome(
+    const loom_serve_text_model_t* model);
+void loom_serve_text_model_npu_take_op_tokens(
+    loom_serve_text_model_t* model, uint64_t out_op_tokens[LOOM_NPU_OP_COUNT]);
+
+// Test hooks for deterministic fault injection and NPU context inspection.
+void loom_serve_text_model_npu_inject_fault_for_test(
+    loom_serve_text_model_t* model, loom_npu_fault_point_t point,
+    loom_npu_driver_fault_kind_t kind, uint32_t delay_ms);
+loom_npu_ctx_t* loom_serve_text_model_npu_ctx_for_test(
+    loom_serve_text_model_t* model);
 
 // Synchronous outer-thread joins over submit_epoch and complete_epoch. Epoch
 // selects ordinary input; verify requires drafting and returns semantic

@@ -42,10 +42,23 @@ typedef struct loom_runtime_module_t {
   iree_vm_module_callable_type_declaration_t* callables;
   // Stage index followed by reference fields shared by execute_N signatures.
   iree_vm_module_signature_type_t* arguments;
+  // Optional serialized-owner plan-capture interceptor (NULL when inactive).
+  loom_runtime_module_interceptor_t interceptor;
 } loom_runtime_module_t;
 
 static const iree_vm_module_signature_type_t loom_runtime_module_result = {
     IREE_VM_SCALAR_TYPE_I64, 0};
+
+void loom_runtime_module_set_interceptor(
+    iree_vm_module_t* base,
+    const loom_runtime_module_interceptor_t* interceptor) {
+  loom_runtime_module_t* module = (loom_runtime_module_t*)base;
+  if (interceptor) {
+    module->interceptor = *interceptor;
+  } else {
+    memset(&module->interceptor, 0, sizeof(module->interceptor));
+  }
+}
 
 void loom_runtime_module_bind_feedback(iree_vm_module_t* base,
                                        iree_host_size_t slot,
@@ -97,6 +110,30 @@ static iree_status_t loom_runtime_module_execute(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "runner stage %u expects %u buffers", index,
                             stage->binding_count);
+  }
+  if (module->interceptor.on_execute) {
+    iree_hal_buffer_t* raw_buffers[16];
+    if (stage->binding_count > IREE_ARRAYSIZE(raw_buffers)) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "runner stage %u exceeds interceptor arity",
+                              index);
+    }
+    for (uint16_t i = 0; i < stage->binding_count; ++i) {
+      iree_vm_ref_t ref = iree_vm_ref_null();
+      iree_vm_call_ref_argument_load_borrow(&params->call, i, &ref);
+      raw_buffers[i] = (iree_hal_buffer_t*)ref.object;
+      if (!raw_buffers[i]) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "runner stage buffer %u is null", i);
+      }
+    }
+    bool captured = false;
+    IREE_RETURN_IF_ERROR(module->interceptor.on_execute(
+        module->interceptor.user_data, index, stage->binding_count, raw_buffers,
+        &captured, out_value));
+    if (captured) {
+      return iree_ok_status();
+    }
   }
   iree_hal_buffer_binding_t* bindings =
       (iree_hal_buffer_binding_t*)params->execution.process_storage;
@@ -177,6 +214,15 @@ static iree_status_t loom_runtime_module_feedback(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "runner feedback source is null");
   }
+  if (module->interceptor.on_feedback) {
+    bool captured = false;
+    IREE_RETURN_IF_ERROR(module->interceptor.on_feedback(
+        module->interceptor.user_data, slot, (iree_hal_buffer_t*)ref.object,
+        offset, length, module->feedback[slot], &captured, out_value));
+    if (captured) {
+      return iree_ok_status();
+    }
+  }
   const iree_hal_transfer_region_t operation_region = {
       .row_length = length,
       .row_count = 1,
@@ -222,9 +268,17 @@ static iree_status_t loom_runtime_module_start(
   } else if (params->function_ordinal == module->binding_capacity + 3) {
     iree_vm_ref_t fence = iree_vm_ref_null();
     iree_vm_call_ref_argument_load_borrow(&params->call, 0, &fence);
-    IREE_RETURN_IF_ERROR(loom_runtime_execution_barrier(
-        module->execution,
-        iree_hal_fence_semaphore_list((iree_hal_fence_t*)fence.object)));
+    bool captured = false;
+    if (module->interceptor.on_join) {
+      IREE_RETURN_IF_ERROR(module->interceptor.on_join(
+          module->interceptor.user_data, (iree_hal_fence_t*)fence.object,
+          &captured));
+    }
+    if (!captured) {
+      IREE_RETURN_IF_ERROR(loom_runtime_execution_barrier(
+          module->execution,
+          iree_hal_fence_semaphore_list((iree_hal_fence_t*)fence.object)));
+    }
   } else if (params->function_ordinal == module->binding_capacity + 4) {
     iree_vm_ref_t target = iree_vm_ref_null();
     iree_vm_call_ref_argument_load_borrow(&params->call, 0, &target);

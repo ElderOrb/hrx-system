@@ -10,6 +10,7 @@
 #include "loom/serve/service/text/control.h"
 #include "loom/serve/service/text/media_epoch.h"
 #include "loom/serve/service/text/model.h"
+#include "loom/serve/service/text/npu_driver.h"
 #include "loom/serve/service/text/source.h"
 #include "loom/serve/service/text/stages.h"
 #include "loom/serve/service/text/state.h"
@@ -89,6 +90,9 @@ struct loom_serve_text_model_t {
   loom_serve_text_state_t state;
   // Shared VM invocation, native roots, and retained host transfer payloads.
   loom_serve_text_control_t control;
+  // Optional model-owned async XDNA2 NPU prefill driver (NULL when offload is
+  // off and LOOM_NPU_FORCE_SPLIT_GPU is unset).
+  loom_npu_driver_t* npu_driver;
   // Publication facts retained independently of the submitting caller's plan.
   // One invocation owns the reusable host buffers and a residency pin until
   // successful completion; terminal failure retains them for destruction.

@@ -531,6 +531,53 @@ static bool loom_serve_text_shed_newest(
   return true;
 }
 
+// Fails a single already-admitted session at request scope without stopping
+// the service or affecting peer sessions. Non-streaming HTTP requests receive
+// an explicit HTTP 503 JSON error via consumer->reject(); streaming requests
+// receive an SSE error chunk via consumer->fail() and finish cleanly.
+// Caller must have already retired/reset session->row (or release it here if
+// reset_row is true).
+static void loom_serve_text_fail_admitted_session(
+    loom_serve_text_service_t* service, loom_serve_text_session_t* session,
+    iree_status_t reason, bool reset_row) {
+  if (!session->request.consumer.self) {
+    iree_status_ignore(reason);
+    if (reset_row) {
+      loom_serve_text_row_reset_retired(session->row);
+    }
+    return;
+  }
+  loom_service_telemetry_diagnostic_capture(reason,
+                                            &session->request.diagnostic);
+  loom_serve_text_telemetry_diagnose(&service->telemetry,
+                                     session->lifetime.serial,
+                                     iree_status_clone(reason));
+  if (reset_row) {
+    loom_serve_text_row_reset_retired(session->row);
+  }
+  loom_serve_text_chat_completion_deinitialize(&session->completion);
+  const bool streaming = iree_any_bit_set(session->request.chat.flags,
+                                          LOOM_SERVE_TEXT_CHAT_FLAG_STREAM);
+  if (!streaming) {
+    loom_serve_text_telemetry_request_end(&service->telemetry, session,
+                                          LOOM_SERVICE_TELEMETRY_FAILED);
+    const loom_serve_text_consumer_t consumer = session->request.consumer;
+    loom_serve_text_request_release(service, session);
+    iree_status_ignore(consumer.vtable->reject(consumer.self, reason));
+  } else {
+    iree_status_t fail_status = session->request.consumer.vtable->fail(
+        session->request.consumer.self, session->request.chat.flags, reason);
+    if (iree_status_is_ok(fail_status)) {
+      session->request.finish_reason = "error";
+      session->request.phase = LOOM_SERVE_TEXT_REQUEST_FINISHING;
+      service->pool.trim.pending = true;
+    } else {
+      iree_status_free(fail_status);
+      loom_serve_text_request_cancel(service, session);
+    }
+  }
+}
+
 static iree_status_t loom_serve_text_submit_epoch(
     loom_serve_text_service_t* service, const loom_serve_packing_plan_t* plan,
     const loom_serve_packed_span_t* scheduled, bool* out_progress) {
@@ -574,6 +621,7 @@ static iree_status_t loom_serve_text_submit_epoch(
   service->cursor = loom_serve_text_epoch_prepare(
       &service->scheduling, rows, service->row_count, plan, scheduled,
       &service->epoch, &continuation);
+  service->npu.healthy = loom_serve_text_model_npu_is_healthy(service->model);
   const loom_npu_mode_t npu_mode =
       (service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED &&
        service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_GENERATE)
@@ -586,6 +634,30 @@ static iree_status_t loom_serve_text_submit_epoch(
   const uint64_t npu_scheduled_tokens =
       (uint64_t)service->epoch.input_count +
       (uint64_t)service->epoch.continuation_token_count;
+  if (npu_mode == LOOM_NPU_MODE_REQUIRED &&
+      npu_eligibility == LOOM_NPU_BYPASS_UNHEALTHY) {
+    // LOOM_NPU_OFFLOAD=required with post-startup unhealthy NPU: reject ONLY
+    // the eligible request(s) at request scope with HTTP 503 without setting
+    // service->stopping = true or entering memory-wait retry!
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    loom_serve_text_npu_record_epoch(&service->heartbeat.snapshot.npu,
+                                     npu_eligibility, npu_scheduled_tokens);
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+      loom_serve_text_session_t* session =
+          service->sessions[service->epoch.spans[i].row_index];
+      loom_serve_text_fail_admitted_session(
+          service, session,
+          iree_make_status(
+              IREE_STATUS_UNAVAILABLE,
+              "NPU prefill offload is required but the NPU is unhealthy"),
+          /*reset_row=*/true);
+    }
+    service->epoch.count = 0;
+    *out_progress = true;
+    IREE_TRACE_ZONE_END(z0);
+    return iree_ok_status();
+  }
   loom_serve_text_observe(service, "execute");
   const iree_time_t start = iree_time_now();
   iree_slim_mutex_lock(&service->heartbeat.mutex);
@@ -649,8 +721,10 @@ static iree_status_t loom_serve_text_submit_epoch(
     loom_serve_text_capture_release(capture);
   }
   if (iree_status_is_ok(status)) {
+    const bool npu_active =
+        loom_serve_text_model_npu_epoch_active(service->model);
     status = loom_serve_text_await_work(
-        service, service->pool.trim.pending &&
+        service, !npu_active && service->pool.trim.pending &&
                          !loom_serve_text_model_is_reclaiming(service->model)
                      ? TEXT_WORK_EPOCH_ALLOCATIONS
                      : TEXT_WORK_EPOCH);
@@ -825,6 +899,55 @@ static iree_status_t loom_serve_text_complete_epoch(
       z0, loom_runtime_telemetry_stream_identity(service->telemetry.stream)
               .ordinal);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, service->epoch.start.serial);
+  const loom_npu_epoch_outcome_t npu_outcome =
+      loom_serve_text_model_npu_epoch_outcome(service->model);
+  if (npu_outcome == LOOM_NPU_OUTCOME_RECOVERABLE_FAULT) {
+    // Dedicated recoverable NPU abort path: NEVER call complete_epoch(),
+    // publish_epoch(), or capture_prefix()! Abort resets affected row(s),
+    // discards uncommitted partial prefix state, and releases the invocation
+    // parameter pin exactly once. Only the affected request fails (HTTP 503);
+    // service->stopping stays false and peer/future requests proceed cleanly.
+    bool retired = false;
+    iree_status_t abort_status =
+        loom_serve_text_model_abort_epoch(service->model, &retired);
+    if (!iree_status_is_ok(abort_status) || !retired) {
+      if (iree_status_is_ok(abort_status)) {
+        abort_status = iree_make_status(
+            IREE_STATUS_ABORTED,
+            "NPU recoverable abort failed to prove device retirement");
+      }
+      IREE_RETURN_AND_END_ZONE(z0, abort_status);
+    }
+    service->npu.healthy = loom_serve_text_model_npu_is_healthy(service->model);
+    for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+      loom_serve_text_session_t* session =
+          service->sessions[service->epoch.spans[i].row_index];
+      // abort_epoch() already called loom_serve_text_row_reset_retired() on
+      // every affected row (releasing its reservation pin once).
+      loom_serve_text_fail_admitted_session(
+          service, session,
+          iree_make_status(
+              IREE_STATUS_UNAVAILABLE,
+              "NPU prefill fault aborted this request safely; please retry"),
+          /*reset_row=*/false);
+    }
+    service->epoch.count = 0;
+    service->pool.trim.pending = true;
+    IREE_TRACE_ZONE_END(z0);
+    return iree_ok_status();
+  }
+  if (npu_outcome == LOOM_NPU_OUTCOME_OK) {
+    uint64_t op_tokens[LOOM_NPU_OP_COUNT] = {0};
+    loom_serve_text_model_npu_take_op_tokens(service->model, op_tokens);
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    for (int op = 0; op < LOOM_NPU_OP_COUNT; ++op) {
+      if (op_tokens[op] > 0) {
+        loom_serve_text_npu_record_op_tokens(&service->heartbeat.snapshot.npu,
+                                             (loom_npu_op_t)op, op_tokens[op]);
+      }
+    }
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
+  }
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0,
       loom_serve_text_epoch_complete(
@@ -1091,7 +1214,7 @@ iree_status_t loom_serve_text_service_allocate(
           .npu_suppress_prefill_pairing = npu_config.suppress_prefill_pairing,
           .npu_min_tokens = npu_config.min_tokens},
       .npu = {.mode = npu_config.mode,
-              .healthy = npu_config.mode != LOOM_NPU_MODE_OFF}};
+              .healthy = loom_serve_text_model_npu_is_healthy(model)}};
   loom_serve_text_heartbeat_initialize(&service->heartbeat);
   loom_runtime_readiness_initialize(loom_runtime_host_executor(host), proactor,
                                     &service->readiness);

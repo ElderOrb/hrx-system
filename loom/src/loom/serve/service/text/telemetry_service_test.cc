@@ -331,10 +331,70 @@ class ScopedEnvVar {
   std::string old_value_;
 };
 
-TEST_F(SourceTextServiceTest, NpuEligibilityCountersReachMetricsEndpoint) {
+class SourceTextNpuMetricsTest : public SourceTextServiceTest {
+ protected:
+  bool NeedsStandaloneModel() const override { return false; }
+
+  void TearDown() override {
+    SourceTextServiceTest::TearDown();
+    if (!sidecar_dir_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(sidecar_dir_, ec);
+    }
+  }
+
+  std::string WriteZeroOpMockManifest() {
+    sidecar_dir_ =
+        std::string(iree::testing::MakeTempFilePath("npu_metrics", "")) +
+        "_dir";
+    std::filesystem::create_directories(sidecar_dir_);
+    const std::string weights_path = sidecar_dir_ + "/npu-prefill-bfp16.bin";
+    const std::string manifest_path =
+        sidecar_dir_ + "/npu-prefill-manifest.json";
+    // Empty file SHA-256 = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    { std::ofstream wf(weights_path, std::ios::binary); }
+    {
+      std::ofstream mf(manifest_path);
+      mf << "{\n"
+         << "  \"schema_version\": 1,\n"
+         << "  \"model_format\": \"qwen4-35b-a3b-masterclass-v6.1\",\n"
+         << "  \"weights_file\": \"npu-prefill-bfp16.bin\",\n"
+         << "  \"weights_byte_len\": 0,\n"
+         << "  \"source_gguf\": \"mock.gguf\",\n"
+         << "  \"source_gguf_sha256\": \"" << std::string(64, '0') << "\",\n"
+         << "  \"weights_sha256\": "
+            "\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\""
+            ",\n"
+         << "  \"bfp_rounding\": \"conv_even\",\n"
+         << "  \"weight_layout\": \"row_major_nk\",\n"
+         << "  \"num_layers\": 1,\n"
+         << "  \"split_config\": {\n"
+         << "    \"gdn_z\": 0, \"gdn_out_hi\": 0, \"qsa_q_hi\": 0,\n"
+         << "    \"qsa_out_hi\": 0, \"shared_ffn\": 0,\n"
+         << "    \"dtypes\": {\"gdn_z\": \"bfp16ebs8\", \"gdn_out_hi\": "
+            "\"bfp16ebs8\", \"qsa_q_hi\": \"bfp16ebs8\", \"qsa_out_hi\": "
+            "\"bf16\", \"shared_ffn\": \"bfp16ebs8\"}\n"
+         << "  },\n"
+         << "  \"entries\": []\n"
+         << "}\n";
+    }
+    return manifest_path;
+  }
+
+  std::string sidecar_dir_;
+};
+
+TEST_F(SourceTextNpuMetricsTest, NpuEligibilityCountersReachMetricsEndpoint) {
+  const std::string manifest_path = WriteZeroOpMockManifest();
   ScopedEnvVar offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnvVar backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnvVar manifest("LOOM_NPU_MANIFEST", manifest_path.c_str());
   ScopedEnvVar min_tok("LOOM_NPU_MIN_TOKENS", "4");
   ScopedEnvVar suppress("LOOM_NPU_SUPPRESS_PAIRING", nullptr);
+
+  const auto opts = ModelOptions();
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &opts, host_allocator_, &model_));
 
   // 10-token prompt with chunk_size=4 runs as 4 + 4 + 2 prefill chunks
   // (2 eligible epochs / 8 eligible tokens + 1 below_min_tokens epoch / 2

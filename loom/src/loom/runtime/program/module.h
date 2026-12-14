@@ -131,6 +131,29 @@ iree_status_t loom_runtime_module_bind_stages(
 // every stage until the owner binds a new table; VM declarations remain linked.
 void loom_runtime_module_clear_stages(iree_vm_module_t* module);
 
+// Optional serialized-owner interception of runner execute/join/feedback
+// operations during a synchronous VM invocation. Used by the async NPU prefill
+// driver to capture stage plans without host waits or concurrent VM access.
+typedef struct loom_runtime_module_interceptor_t {
+  void* user_data;
+  iree_status_t (*on_execute)(void* user_data, uint32_t stage_index,
+                              uint16_t binding_count,
+                              iree_hal_buffer_t* const* buffers,
+                              bool* out_captured, uint64_t* out_value);
+  iree_status_t (*on_join)(void* user_data, iree_hal_fence_t* fence,
+                           bool* out_captured);
+  iree_status_t (*on_feedback)(void* user_data, uint32_t slot,
+                               iree_hal_buffer_t* source, uint64_t offset,
+                               uint64_t length, iree_byte_span_t destination,
+                               bool* out_captured, uint64_t* out_value);
+} loom_runtime_module_interceptor_t;
+
+// Installs or clears (when interceptor is NULL) the active invocation
+// interceptor on the serialized model owner.
+void loom_runtime_module_set_interceptor(
+    iree_vm_module_t* module,
+    const loom_runtime_module_interceptor_t* interceptor);
+
 // Maximum private allocation among the bound stages. Calls on the module's
 // work timeline are ordered, so private storage is a peak, not a sum over
 // stages or invocations. Model-owned inputs, outputs, and state are additional

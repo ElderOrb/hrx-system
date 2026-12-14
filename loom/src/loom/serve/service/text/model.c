@@ -341,9 +341,31 @@ static iree_status_t loom_serve_text_load_link(loom_serve_text_load_t* load) {
       &model->source, model->execution, model->transfer, &model->state,
       model->token_capacity, model->span_capacity, model->stage_count,
       model->stage_bindings, model->host_allocator, &model->control));
+  const loom_npu_driver_create_params_t npu_params = {
+      .device = model->device,
+      .group = model->group,
+      .dispatch = model->dispatch,
+      .execution = model->execution,
+      .command_mode = model->command_mode,
+      .jit = model->jit,
+      .preparation = model->source.preparation,
+      .stage_count = model->stage_count,
+      .stages = model->stages,
+      .stage_bindings = model->stage_bindings,
+      .model_directory = load->options.sources.base_directory,
+      .token_capacity = model->token_capacity,
+      .host_allocator = model->host_allocator,
+  };
+  IREE_RETURN_IF_ERROR(
+      loom_npu_driver_create(&npu_params, &model->npu_driver));
   model->stage_workspace_bytes =
       loom_runtime_module_workspace_requirement(model->control.native_module)
           .allocation_size;
+  const uint64_t npu_workspace =
+      loom_npu_driver_workspace_bytes(model->npu_driver);
+  if (npu_workspace > model->stage_workspace_bytes) {
+    model->stage_workspace_bytes = npu_workspace;
+  }
   IREE_RETURN_IF_ERROR(loom_runtime_residency_prepare_working_set(
       model->residency, model->stage_workspace_bytes, 0));
   iree_async_proactor_t* proactor = NULL;
@@ -719,6 +741,7 @@ iree_status_t loom_serve_text_model_allocate(
 void loom_serve_text_model_retire(loom_serve_text_model_t* model,
                                   void (*wake)(void* user_data),
                                   void* user_data) {
+  loom_npu_driver_retire(model->npu_driver, wake, user_data);
   loom_serve_text_warmup_set_observer(model->warmup, wake, user_data);
   if (model->execution) {
     loom_runtime_execution_set_retirement_observer(model->execution, wake,
@@ -745,7 +768,8 @@ bool loom_serve_text_model_is_retired(loom_serve_text_model_t* model) {
     return true;
   }
   loom_serve_text_warmup_poll(model->warmup);
-  bool retired = !loom_serve_text_warmup_is_pending(model->warmup) &&
+  bool retired = loom_npu_driver_is_retired(model->npu_driver) &&
+                 !loom_serve_text_warmup_is_pending(model->warmup) &&
                  (!model->execution ||
                   loom_runtime_execution_is_retired(model->execution));
   for (iree_host_size_t i = 0; i < model->parameters.count; ++i) {
@@ -760,6 +784,8 @@ iree_status_t loom_serve_text_model_free_retired(
     return iree_ok_status();
   }
   IREE_ASSERT(loom_serve_text_model_is_retired(model));
+  loom_npu_driver_destroy(model->npu_driver);
+  model->npu_driver = NULL;
   loom_serve_text_warmup_free(model->warmup);
   model->warmup = NULL;
   loom_runtime_residency_free(model->residency);
@@ -806,6 +832,7 @@ iree_status_t loom_serve_text_model_free(loom_serve_text_model_t* model) {
     return iree_ok_status();
   }
   loom_serve_text_model_retire(model, NULL, NULL);
+  loom_npu_driver_await_retirement(model->npu_driver);
   loom_serve_text_warmup_await(model->warmup);
   iree_status_t warmup_status = loom_serve_text_warmup_status(model->warmup);
   iree_status_t status = model->execution
@@ -1621,10 +1648,38 @@ iree_status_t loom_serve_text_model_submit_epoch(
         &model->source.types, buffers[i]);
   }
   iree_vm_variant_t results[1] = {0};
+  const bool npu_eligible =
+      model->npu_driver != NULL && !encodes && span_count == 1 &&
+      !continuation && !proposes && !has_media_input &&
+      !(output_limits && output_limits[0]) &&
+      token_count >= loom_npu_driver_min_tokens(model->npu_driver) &&
+      loom_npu_driver_can_offload(model->npu_driver);
+  bool npu_submitted = false;
   if (iree_status_is_ok(status)) {
-    status = loom_serve_text_invoke(model, model->control.epoch_step,
-                                    iree_vm_variant_span_from_array(arguments),
-                                    iree_vm_variant_span_from_array(results));
+    if (npu_eligible) {
+      loom_runtime_module_interceptor_t interceptor;
+      loom_npu_driver_begin_capture(model->npu_driver, (uint32_t)token_count,
+                                    &interceptor);
+      loom_runtime_module_set_interceptor(model->control.native_module,
+                                          &interceptor);
+      status = loom_serve_text_invoke(
+          model, model->control.epoch_step,
+          iree_vm_variant_span_from_array(arguments),
+          iree_vm_variant_span_from_array(results));
+      loom_runtime_module_set_interceptor(model->control.native_module, NULL);
+      if (iree_status_is_ok(status)) {
+        status =
+            loom_npu_driver_submit_captured(model->npu_driver, out_frontier);
+        npu_submitted = iree_status_is_ok(status);
+      } else {
+        loom_npu_driver_cancel_capture(model->npu_driver);
+      }
+    } else {
+      status = loom_serve_text_invoke(
+          model, model->control.epoch_step,
+          iree_vm_variant_span_from_array(arguments),
+          iree_vm_variant_span_from_array(results));
+    }
   }
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(results));
   if (iree_status_is_ok(status) && capture) {
@@ -1641,7 +1696,9 @@ iree_status_t loom_serve_text_model_submit_epoch(
       *out_capture = capture;
       capture = NULL;
     }
-    *out_frontier = loom_runtime_execution_frontier(model->execution);
+    if (!npu_submitted) {
+      *out_frontier = loom_runtime_execution_frontier(model->execution);
+    }
   }
   loom_serve_text_capture_release(capture);
   return status;
@@ -1649,6 +1706,22 @@ iree_status_t loom_serve_text_model_submit_epoch(
 
 iree_status_t loom_serve_text_model_complete_epoch(
     loom_serve_text_model_t* model, loom_serve_text_result_t* out_results) {
+  if (model->npu_driver) {
+    const loom_npu_epoch_outcome_t npu_outcome =
+        loom_npu_driver_epoch_outcome(model->npu_driver);
+    if (npu_outcome == LOOM_NPU_OUTCOME_RECOVERABLE_FAULT ||
+        npu_outcome == LOOM_NPU_OUTCOME_FATAL_UNRETIRABLE) {
+      return iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "complete_epoch must not be called after an NPU fault; call "
+          "abort_epoch instead");
+    }
+    if (npu_outcome == LOOM_NPU_OUTCOME_OK) {
+      loom_npu_epoch_outcome_t consumed = LOOM_NPU_OUTCOME_NONE;
+      iree_status_ignore(
+          loom_npu_driver_consume_outcome(model->npu_driver, &consumed));
+    }
+  }
   const loom_serve_text_media_epoch_t* media = &model->invocation.media;
   iree_vm_buffer_t* media_plan =
       media->plan ? media->plan : model->control.host.buffers[TEXT_HOST_INPUT];
@@ -1729,6 +1802,76 @@ iree_status_t loom_serve_text_model_complete_epoch(
   return iree_ok_status();
 }
 
+iree_status_t loom_serve_text_model_abort_epoch(loom_serve_text_model_t* model,
+                                                bool* out_retired) {
+  if (out_retired) *out_retired = false;
+  if (!model || !model->npu_driver) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "no async NPU driver active on model");
+  }
+  loom_npu_epoch_outcome_t outcome = LOOM_NPU_OUTCOME_NONE;
+  iree_status_t fault_status =
+      loom_npu_driver_consume_outcome(model->npu_driver, &outcome);
+  if (outcome != LOOM_NPU_OUTCOME_RECOVERABLE_FAULT) {
+    // Unretirable device loss (or invalid state): preserve parameter pin and
+    // row buffers for outer model destruction.
+    if (iree_status_is_ok(fault_status)) {
+      fault_status = iree_make_status(
+          IREE_STATUS_ABORTED,
+          "NPU epoch is not safely retired; entering fatal shutdown");
+    }
+    return fault_status;
+  }
+  iree_status_ignore(fault_status);
+  for (iree_host_size_t i = 0; i < model->invocation.span_count; ++i) {
+    loom_serve_text_row_t* row =
+        model->rows[model->invocation.grants[i].row_index];
+    loom_serve_text_row_reset_retired(row);
+  }
+  model->invocation.span_count = 0;
+  loom_serve_text_media_epoch_deinitialize(&model->invocation.media);
+  loom_runtime_residency_release(model->residency);
+  if (out_retired) *out_retired = true;
+  return iree_ok_status();
+}
+
+bool loom_serve_text_model_npu_is_healthy(const loom_serve_text_model_t* model) {
+  return model && loom_npu_driver_is_healthy(model->npu_driver);
+}
+
+bool loom_serve_text_model_npu_epoch_active(
+    const loom_serve_text_model_t* model) {
+  return model && loom_npu_driver_epoch_active(model->npu_driver);
+}
+
+loom_npu_epoch_outcome_t loom_serve_text_model_npu_epoch_outcome(
+    const loom_serve_text_model_t* model) {
+  return model ? loom_npu_driver_epoch_outcome(model->npu_driver)
+               : LOOM_NPU_OUTCOME_NONE;
+}
+
+void loom_serve_text_model_npu_take_op_tokens(
+    loom_serve_text_model_t* model, uint64_t out_op_tokens[LOOM_NPU_OP_COUNT]) {
+  if (!model || !model->npu_driver) {
+    memset(out_op_tokens, 0, sizeof(uint64_t) * LOOM_NPU_OP_COUNT);
+    return;
+  }
+  loom_npu_driver_take_op_tokens(model->npu_driver, out_op_tokens);
+}
+
+void loom_serve_text_model_npu_inject_fault_for_test(
+    loom_serve_text_model_t* model, loom_npu_fault_point_t point,
+    loom_npu_driver_fault_kind_t kind, uint32_t delay_ms) {
+  if (!model || !model->npu_driver) return;
+  loom_npu_driver_inject_fault_for_test(model->npu_driver, point, kind,
+                                        delay_ms);
+}
+
+loom_npu_ctx_t* loom_serve_text_model_npu_ctx_for_test(
+    loom_serve_text_model_t* model) {
+  return model ? loom_npu_driver_ctx_for_test(model->npu_driver) : NULL;
+}
+
 static iree_status_t loom_serve_text_epoch(
     loom_serve_text_model_t* model, iree_host_size_t span_count,
     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
@@ -1737,6 +1880,15 @@ static iree_status_t loom_serve_text_epoch(
   loom_runtime_execution_frontier_t frontier;
   IREE_RETURN_IF_ERROR(loom_serve_text_model_submit_epoch(
       model, span_count, spans, output_limits, continuation, NULL, &frontier));
+  if (loom_serve_text_model_npu_epoch_active(model) && frontier.semaphores[0]) {
+    iree_hal_semaphore_list_t wait_list = {
+        .count = 1,
+        .semaphores = &frontier.semaphores[0],
+        .payload_values = &frontier.values[0],
+    };
+    IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_wait(
+        wait_list, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+  }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(model->execution));
   return loom_serve_text_model_complete_epoch(model, out_results);
 }
@@ -1920,6 +2072,16 @@ iree_status_t loom_serve_text_row_prefill(loom_serve_text_row_t* row,
   loom_runtime_execution_frontier_t frontier;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_row_submit_prefill(row, count, token_ids, &frontier));
+  if (loom_serve_text_model_npu_epoch_active(row->model) &&
+      frontier.semaphores[0]) {
+    iree_hal_semaphore_list_t wait_list = {
+        .count = 1,
+        .semaphores = &frontier.semaphores[0],
+        .payload_values = &frontier.values[0],
+    };
+    IREE_RETURN_IF_ERROR(iree_hal_semaphore_list_wait(
+        wait_list, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE));
+  }
   IREE_RETURN_IF_ERROR(loom_runtime_execution_drain(row->model->execution));
   return loom_serve_text_row_complete_step(row);
 }

@@ -143,6 +143,7 @@ loom_cc_library(
     target_compatible_with = loom_config_compatible_with([
         "//loom/config/emit:x86_elf",
     ]),
+    visibility = ["//loom/src/loom/serve:implementation"],
     deps = [
         "//loom/binding/c/target/cpu:iree_hal",
         "//loom/binding/c/target/x86",
@@ -158,6 +159,7 @@ loom_cc_library(
     target_compatible_with = loom_config_compatible_with([
         "//runtime/config/hal:driver_task",
     ]),
+    visibility = ["//loom/src/loom/serve:implementation"],
     deps = [
         "//loom/src/loom/runtime/testing:device",
     ],
