@@ -6,7 +6,12 @@
 
 #include "loom/serve/service/text/epoch.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+static uint32_t loom_serve_text_npu_effective_min_tokens(uint32_t min_tokens) {
+  return min_tokens ? min_tokens : LOOM_SERVE_TEXT_NPU_DEFAULT_MIN_TOKENS;
+}
 
 iree_status_t loom_serve_text_epoch_initialize(
     iree_host_size_t span_capacity, iree_allocator_t host_allocator,
@@ -75,6 +80,17 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
     return plan->next_row;
   }
   const uint32_t* output_limits = epoch->output_limits;
+  const uint32_t min_tokens =
+      loom_serve_text_npu_effective_min_tokens(options->npu_min_tokens);
+  // Suppress device-fed continuation pairing strictly for an eligible lone text
+  // prefill chunk with remaining prompt input so each chunk executes unpaired
+  // for async NPU offload. Decode, speculative, multi-span, media, and short
+  // (< min_tokens) spans retain continuation pairing.
+  if (options->npu_suppress_prefill_pairing && count == 1 && !spans[0].media &&
+      output_limits[0] == 0 && spans[0].token_count >= min_tokens &&
+      rows[0].input_count > spans[0].token_count) {
+    return plan->next_row;
+  }
   loom_serve_text_span_t* next_spans = epoch->planning.spans;
   uint32_t* next_limits = epoch->planning.output_limits;
   const iree_host_size_t width = options->draft_depth + 1;
@@ -295,4 +311,177 @@ iree_status_t loom_serve_text_epoch_complete(
   }
   ++epoch->cursor;
   return iree_ok_status();
+}
+
+loom_serve_text_npu_config_t loom_serve_text_npu_config_from_env(void) {
+  loom_npu_mode_t mode = LOOM_NPU_MODE_OFF;
+  const char* mode_env = getenv("LOOM_NPU_OFFLOAD");
+  if (mode_env && *mode_env) {
+    const iree_string_view_t view = iree_make_cstring_view(mode_env);
+    if (iree_string_view_equal_case(view, IREE_SV("auto"))) {
+      mode = LOOM_NPU_MODE_AUTO;
+    } else if (iree_string_view_equal_case(view, IREE_SV("required"))) {
+      mode = LOOM_NPU_MODE_REQUIRED;
+    } else if (iree_string_view_equal_case(view, IREE_SV("off"))) {
+      mode = LOOM_NPU_MODE_OFF;
+    }
+  }
+  uint32_t min_tokens = LOOM_SERVE_TEXT_NPU_DEFAULT_MIN_TOKENS;
+  const char* min_env = getenv("LOOM_NPU_MIN_TOKENS");
+  if (min_env && *min_env && min_env[0] != '-') {
+    char* end = NULL;
+    const unsigned long long parsed = strtoull(min_env, &end, 10);
+    if (end != min_env && *end == '\0' && parsed > 0 && parsed <= INT32_MAX) {
+      min_tokens = (uint32_t)parsed;
+    }
+  }
+  bool suppress = (mode != LOOM_NPU_MODE_OFF);
+  const char* suppress_env = getenv("LOOM_NPU_SUPPRESS_PAIRING");
+  if (suppress_env && *suppress_env) {
+    const iree_string_view_t view = iree_make_cstring_view(suppress_env);
+    if (iree_string_view_equal_case(view, IREE_SV("1")) ||
+        iree_string_view_equal_case(view, IREE_SV("true"))) {
+      suppress = true;
+    } else if (iree_string_view_equal_case(view, IREE_SV("0")) ||
+               iree_string_view_equal_case(view, IREE_SV("false"))) {
+      suppress = false;
+    }
+  }
+  return (loom_serve_text_npu_config_t){
+      .mode = mode,
+      .suppress_prefill_pairing = suppress,
+      .min_tokens = min_tokens,
+  };
+}
+
+loom_serve_text_npu_eligibility_t loom_serve_text_classify_npu_epoch(
+    loom_npu_mode_t mode, bool npu_healthy,
+    const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_continuation_t* continuation, uint32_t min_tokens) {
+  if (mode == LOOM_NPU_MODE_OFF) {
+    return LOOM_NPU_BYPASS_MODE_OFF;
+  }
+  if (!epoch || epoch->count == 0 || !epoch->spans || !epoch->prefill) {
+    return LOOM_NPU_BYPASS_BELOW_MIN_TOKENS;
+  }
+  if (epoch->count > 1) {
+    return LOOM_NPU_BYPASS_MULTI_SPAN;
+  }
+  const loom_serve_text_span_t* span = &epoch->spans[0];
+  if (epoch->proposal_count > 0 ||
+      iree_any_bit_set(span->flags, LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE) ||
+      (epoch->output_limits && epoch->output_limits[0] != 0)) {
+    return LOOM_NPU_BYPASS_SPECULATIVE;
+  }
+  if (!epoch->prefill[0] || span->media != NULL) {
+    return LOOM_NPU_BYPASS_MIXED;
+  }
+  if ((continuation && continuation->span_count > 0) ||
+      epoch->device_epochs > 1 || epoch->continuation_token_count > 0) {
+    return LOOM_NPU_BYPASS_CONTINUATION;
+  }
+  const uint32_t effective_min =
+      loom_serve_text_npu_effective_min_tokens(min_tokens);
+  if (span->token_count < effective_min) {
+    return LOOM_NPU_BYPASS_BELOW_MIN_TOKENS;
+  }
+  if (!npu_healthy) {
+    return LOOM_NPU_BYPASS_UNHEALTHY;
+  }
+  return LOOM_NPU_ELIGIBLE;
+}
+
+const char* loom_serve_text_npu_eligibility_name(
+    loom_serve_text_npu_eligibility_t eligibility) {
+  switch (eligibility) {
+    case LOOM_NPU_ELIGIBLE:
+      return "eligible";
+    case LOOM_NPU_BYPASS_MODE_OFF:
+      return "bypass_mode_off";
+    case LOOM_NPU_BYPASS_MIXED:
+      return "bypass_mixed";
+    case LOOM_NPU_BYPASS_MULTI_SPAN:
+      return "bypass_multi_span";
+    case LOOM_NPU_BYPASS_SPECULATIVE:
+      return "bypass_speculative";
+    case LOOM_NPU_BYPASS_CONTINUATION:
+      return "bypass_continuation";
+    case LOOM_NPU_BYPASS_BELOW_MIN_TOKENS:
+      return "bypass_below_min_tokens";
+    case LOOM_NPU_BYPASS_UNHEALTHY:
+      return "bypass_unhealthy";
+    default:
+      return "unknown";
+  }
+}
+
+void loom_serve_text_npu_record_epoch(
+    loom_service_text_npu_statistics_t* stats,
+    loom_serve_text_npu_eligibility_t eligibility, uint64_t tokens) {
+  if (!stats) {
+    return;
+  }
+  switch (eligibility) {
+    case LOOM_NPU_ELIGIBLE:
+      ++stats->eligible_epochs;
+      stats->eligible_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_MODE_OFF:
+      ++stats->bypass_mode_off_epochs;
+      stats->bypass_mode_off_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_MIXED:
+      ++stats->bypass_mixed_epochs;
+      stats->bypass_mixed_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_MULTI_SPAN:
+      ++stats->bypass_multi_span_epochs;
+      stats->bypass_multi_span_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_SPECULATIVE:
+      ++stats->bypass_speculative_epochs;
+      stats->bypass_speculative_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_CONTINUATION:
+      ++stats->bypass_continuation_epochs;
+      stats->bypass_continuation_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_BELOW_MIN_TOKENS:
+      ++stats->bypass_below_min_tokens_epochs;
+      stats->bypass_below_min_tokens_tokens += tokens;
+      break;
+    case LOOM_NPU_BYPASS_UNHEALTHY:
+      ++stats->bypass_unhealthy_epochs;
+      stats->bypass_unhealthy_tokens += tokens;
+      break;
+    default:
+      break;
+  }
+}
+
+void loom_serve_text_npu_record_op_tokens(
+    loom_service_text_npu_statistics_t* stats, loom_npu_op_t op,
+    uint64_t tokens) {
+  if (!stats) {
+    return;
+  }
+  switch (op) {
+    case LOOM_NPU_OP_GDN_Z:
+      stats->offloaded_gdn_z_tokens += tokens;
+      break;
+    case LOOM_NPU_OP_GDN_OUT_HI:
+      stats->offloaded_gdn_out_hi_tokens += tokens;
+      break;
+    case LOOM_NPU_OP_QSA_Q_HI:
+      stats->offloaded_qsa_q_hi_tokens += tokens;
+      break;
+    case LOOM_NPU_OP_QSA_OUT_HI:
+      stats->offloaded_qsa_out_hi_tokens += tokens;
+      break;
+    case LOOM_NPU_OP_SHARED_FFN:
+      stats->offloaded_shared_ffn_tokens += tokens;
+      break;
+    default:
+      break;
+  }
 }

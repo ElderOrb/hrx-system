@@ -72,6 +72,11 @@ struct loom_serve_text_service_t {
   iree_host_size_t default_max_tokens;
   // Immutable model epoch geometry and execution choices.
   loom_serve_text_epoch_options_t scheduling;
+  // Async NPU prefill offload policy and current health state.
+  struct {
+    loom_npu_mode_t mode;
+    bool healthy;
+  } npu;
   // Rotating admission priority, independent of row or request identity.
   iree_host_size_t cursor;
   // Irreversible admission seal after stop or a terminal service failure.

@@ -1043,7 +1043,9 @@ loom_cc_library(
         ":model",
         ":packing",
         "//loom/src/loom/runtime/execution",
+        "//loom/src/loom/runtime/npu:xdna_offload",
         "//loom/src/loom/service/text:schedule",
+        "//loom/src/loom/service/text:statistics",
         "//runtime/src/iree/base",
     ],
 )
@@ -1058,6 +1060,21 @@ loom_cc_test(
         ":epoch",
         ":model",
         ":packing",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_test(
+    name = "npu_scheduler_test",
+    srcs = ["npu_scheduler_test.cc"],
+    deps = [
+        ":epoch",
+        ":heartbeat",
+        ":packing",
+        "//loom/src/loom/runtime/npu:xdna_offload",
+        "//loom/src/loom/service/text:statistics",
         "//runtime/src/iree/base",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
@@ -1369,6 +1386,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/host",
         "//loom/src/loom/runtime/host:readiness",
         "//loom/src/loom/runtime/host:timer",
+        "//loom/src/loom/runtime/npu:xdna_offload",
         "//loom/src/loom/runtime/telemetry:sample",
         "//loom/src/loom/runtime/telemetry:stream",
         "//loom/src/loom/serve/media:image_codec",

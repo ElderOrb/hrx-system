@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <cstdlib>
 #include <cstring>
 
 #include "iree/base/internal/json.h"
@@ -301,6 +302,126 @@ TEST_F(SourceTextServiceTest, CopiedTelemetryOutlivesOwnersAndNameReuse) {
   }
   EXPECT_GE(epochs, 3u);
   EXPECT_EQ(ends, 9u);
+}
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, const char* value) : name_(name) {
+    if (const char* current = std::getenv(name)) {
+      had_old_ = true;
+      old_value_ = current;
+    }
+    if (value != nullptr) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had_old_) {
+      setenv(name_.c_str(), old_value_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  bool had_old_ = false;
+  std::string old_value_;
+};
+
+TEST_F(SourceTextServiceTest, NpuEligibilityCountersReachMetricsEndpoint) {
+  ScopedEnvVar offload("LOOM_NPU_OFFLOAD", "auto");
+  ScopedEnvVar min_tok("LOOM_NPU_MIN_TOKENS", "4");
+  ScopedEnvVar suppress("LOOM_NPU_SUPPRESS_PAIRING", nullptr);
+
+  // 10-token prompt with chunk_size=4 runs as 4 + 4 + 2 prefill chunks
+  // (2 eligible epochs / 8 eligible tokens + 1 below_min_tokens epoch / 2
+  // tokens) followed by 1 decode step (1 mixed/non-prefill epoch / 1 token).
+  Start(/*chunk_size=*/4);
+  const std::string prompt = "abxabbxaxa";
+  const auto response = Read(Send(Request(Message("user", prompt), 2)));
+  EXPECT_EQ(Content(response), Oracle::Complete(prompt, 2));
+  const auto metrics = Read(Send("", "", "/metrics", "GET"));
+  const std::string prefix =
+      "loom_serve_model_observation_total{model=\"fixture-text\","
+      "kind=\"text\",topic=\"text\",schema=\"1\",";
+  EXPECT_NE(metrics.find(prefix +
+                         "field=\"npu_eligible_epochs\",unit=\"epochs\"} 2\n"),
+            std::string::npos)
+      << metrics;
+  EXPECT_NE(metrics.find(prefix +
+                         "field=\"npu_eligible_tokens\",unit=\"tokens\"} 8\n"),
+            std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(
+          prefix +
+          "field=\"npu_bypass_below_min_tokens_epochs\",unit=\"epochs\"} 1\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(
+          prefix +
+          "field=\"npu_bypass_below_min_tokens_tokens\",unit=\"tokens\"} 2\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(prefix +
+                   "field=\"npu_bypass_mixed_epochs\",unit=\"epochs\"} 1\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(prefix +
+                   "field=\"npu_bypass_mixed_tokens\",unit=\"tokens\"} 1\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(prefix +
+                   "field=\"npu_offloaded_gdn_z_tokens\",unit=\"tokens\"} 0\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(
+          prefix +
+          "field=\"npu_offloaded_shared_ffn_tokens\",unit=\"tokens\"} 0\n"),
+      std::string::npos)
+      << metrics;
+}
+
+TEST_F(SourceTextServiceTest, NpuModeOffReportsBypassModeOffOnMetrics) {
+  ScopedEnvVar offload("LOOM_NPU_OFFLOAD", nullptr);
+  ScopedEnvVar min_tok("LOOM_NPU_MIN_TOKENS", nullptr);
+  ScopedEnvVar suppress("LOOM_NPU_SUPPRESS_PAIRING", nullptr);
+
+  Start(/*chunk_size=*/4);
+  const std::string prompt = "abxabbxaxa";
+  const auto response = Read(Send(Request(Message("user", prompt), 2)));
+  EXPECT_EQ(Content(response), Oracle::Complete(prompt, 2));
+  const auto metrics = Read(Send("", "", "/metrics", "GET"));
+  const std::string prefix =
+      "loom_serve_model_observation_total{model=\"fixture-text\","
+      "kind=\"text\",topic=\"text\",schema=\"1\",";
+  EXPECT_NE(metrics.find(prefix +
+                         "field=\"npu_eligible_epochs\",unit=\"epochs\"} 0\n"),
+            std::string::npos)
+      << metrics;
+  EXPECT_NE(metrics.find(prefix +
+                         "field=\"npu_eligible_tokens\",unit=\"tokens\"} 0\n"),
+            std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(prefix +
+                   "field=\"npu_bypass_mode_off_epochs\",unit=\"epochs\"} 4\n"),
+      std::string::npos)
+      << metrics;
+  EXPECT_NE(
+      metrics.find(
+          prefix +
+          "field=\"npu_bypass_mode_off_tokens\",unit=\"tokens\"} 11\n"),
+      std::string::npos)
+      << metrics;
 }
 
 }  // namespace

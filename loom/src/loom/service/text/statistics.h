@@ -15,6 +15,34 @@
 extern "C" {
 #endif
 
+typedef struct loom_service_text_npu_statistics_t {
+  // Cohorts and scheduled tokens classified as eligible for async NPU prefill.
+  uint64_t eligible_epochs;
+  uint64_t eligible_tokens;
+  // Per-bypass-reason cohort counts.
+  uint64_t bypass_mode_off_epochs;
+  uint64_t bypass_mixed_epochs;
+  uint64_t bypass_multi_span_epochs;
+  uint64_t bypass_speculative_epochs;
+  uint64_t bypass_continuation_epochs;
+  uint64_t bypass_below_min_tokens_epochs;
+  uint64_t bypass_unhealthy_epochs;
+  // Per-bypass-reason scheduled token counts.
+  uint64_t bypass_mode_off_tokens;
+  uint64_t bypass_mixed_tokens;
+  uint64_t bypass_multi_span_tokens;
+  uint64_t bypass_speculative_tokens;
+  uint64_t bypass_continuation_tokens;
+  uint64_t bypass_below_min_tokens_tokens;
+  uint64_t bypass_unhealthy_tokens;
+  // Executed offloaded token counts per NPU GEMM op.
+  uint64_t offloaded_gdn_z_tokens;
+  uint64_t offloaded_gdn_out_hi_tokens;
+  uint64_t offloaded_qsa_q_hi_tokens;
+  uint64_t offloaded_qsa_out_hi_tokens;
+  uint64_t offloaded_shared_ffn_tokens;
+} loom_service_text_npu_statistics_t;
+
 typedef struct loom_service_text_statistics_t {
   // Current application activity; literals outlive the reporter.
   const char* phase;
@@ -105,6 +133,8 @@ typedef struct loom_service_text_statistics_t {
   iree_host_size_t epoch_spans;
   // Input count of the most recently issued epoch, including proposed inputs.
   iree_host_size_t epoch_tokens;
+  // Async NPU prefill eligibility, bypass-reason, and per-op token counters.
+  loom_service_text_npu_statistics_t npu;
 } loom_service_text_statistics_t;
 
 // Projects owner-published facts without traversing live model state.

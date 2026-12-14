@@ -574,6 +574,18 @@ static iree_status_t loom_serve_text_submit_epoch(
   service->cursor = loom_serve_text_epoch_prepare(
       &service->scheduling, rows, service->row_count, plan, scheduled,
       &service->epoch, &continuation);
+  const loom_npu_mode_t npu_mode =
+      (service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED &&
+       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_GENERATE)
+          ? service->npu.mode
+          : LOOM_NPU_MODE_OFF;
+  const loom_serve_text_npu_eligibility_t npu_eligibility =
+      loom_serve_text_classify_npu_epoch(
+          npu_mode, service->npu.healthy, &service->epoch, &continuation,
+          service->scheduling.npu_min_tokens);
+  const uint64_t npu_scheduled_tokens =
+      (uint64_t)service->epoch.input_count +
+      (uint64_t)service->epoch.continuation_token_count;
   loom_serve_text_observe(service, "execute");
   const iree_time_t start = iree_time_now();
   iree_slim_mutex_lock(&service->heartbeat.mutex);
@@ -624,6 +636,10 @@ static iree_status_t loom_serve_text_submit_epoch(
     return iree_ok_status();
   }
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, submitted);
+  iree_slim_mutex_lock(&service->heartbeat.mutex);
+  loom_serve_text_npu_record_epoch(&service->heartbeat.snapshot.npu,
+                                   npu_eligibility, npu_scheduled_tokens);
+  iree_slim_mutex_unlock(&service->heartbeat.mutex);
   service->pool.wait.count = 0;
   *out_progress = true;
   iree_status_t status = iree_ok_status();
@@ -1040,6 +1056,8 @@ iree_status_t loom_serve_text_service_allocate(
   iree_async_proactor_t* proactor = NULL;
   IREE_RETURN_IF_ERROR(iree_async_proactor_pool_get(
       loom_runtime_host_proactor_pool(host), 0, &proactor));
+  const loom_serve_text_npu_config_t npu_config =
+      loom_serve_text_npu_config_from_env();
   loom_serve_text_service_t* service = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned(
       host_allocator, sizeof(*service), iree_alignof(loom_serve_text_service_t),
@@ -1069,7 +1087,11 @@ iree_status_t loom_serve_text_service_allocate(
           .continuation_epochs = options->continuation_epochs,
           .draft_depth = draft_depth,
           .token_capacity = token_capacity,
-          .span_capacity = span_capacity ? span_capacity : options->row_count}};
+          .span_capacity = span_capacity ? span_capacity : options->row_count,
+          .npu_suppress_prefill_pairing = npu_config.suppress_prefill_pairing,
+          .npu_min_tokens = npu_config.min_tokens},
+      .npu = {.mode = npu_config.mode,
+              .healthy = npu_config.mode != LOOM_NPU_MODE_OFF}};
   loom_serve_text_heartbeat_initialize(&service->heartbeat);
   loom_runtime_readiness_initialize(loom_runtime_host_executor(host), proactor,
                                     &service->readiness);

@@ -31,6 +31,39 @@ iree_status_t loom_service_text_sample_statistics(
       {"model_duration", "nanoseconds", LOOM_RUNTIME_TELEMETRY_COUNTER},
       {"draft_proposed_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
       {"draft_accepted_inputs", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_eligible_epochs", "epochs", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_eligible_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_mode_off_epochs", "epochs", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_mode_off_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_mixed_epochs", "epochs", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_mixed_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_multi_span_epochs", "epochs",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_multi_span_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_speculative_epochs", "epochs",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_speculative_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_continuation_epochs", "epochs",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_continuation_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_below_min_tokens_epochs", "epochs",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_below_min_tokens_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_unhealthy_epochs", "epochs", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_bypass_unhealthy_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_offloaded_gdn_z_tokens", "tokens", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_offloaded_gdn_out_hi_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_offloaded_qsa_q_hi_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_offloaded_qsa_out_hi_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"npu_offloaded_shared_ffn_tokens", "tokens",
+       LOOM_RUNTIME_TELEMETRY_COUNTER},
   };
   uint64_t values[] = {
       statistics->prefill_rows,
@@ -52,22 +85,49 @@ iree_status_t loom_service_text_sample_statistics(
       (uint64_t)statistics->model_duration,
       statistics->draft.proposed_tokens,
       statistics->draft.accepted_inputs,
+      statistics->npu.eligible_epochs,
+      statistics->npu.eligible_tokens,
+      statistics->npu.bypass_mode_off_epochs,
+      statistics->npu.bypass_mode_off_tokens,
+      statistics->npu.bypass_mixed_epochs,
+      statistics->npu.bypass_mixed_tokens,
+      statistics->npu.bypass_multi_span_epochs,
+      statistics->npu.bypass_multi_span_tokens,
+      statistics->npu.bypass_speculative_epochs,
+      statistics->npu.bypass_speculative_tokens,
+      statistics->npu.bypass_continuation_epochs,
+      statistics->npu.bypass_continuation_tokens,
+      statistics->npu.bypass_below_min_tokens_epochs,
+      statistics->npu.bypass_below_min_tokens_tokens,
+      statistics->npu.bypass_unhealthy_epochs,
+      statistics->npu.bypass_unhealthy_tokens,
+      statistics->npu.offloaded_gdn_z_tokens,
+      statistics->npu.offloaded_gdn_out_hi_tokens,
+      statistics->npu.offloaded_qsa_q_hi_tokens,
+      statistics->npu.offloaded_qsa_out_hi_tokens,
+      statistics->npu.offloaded_shared_ffn_tokens,
   };
   static_assert(IREE_ARRAYSIZE(fields) == IREE_ARRAYSIZE(values),
                 "one value per text field");
   static const loom_runtime_telemetry_topic_t topic = {
       "text", 1, IREE_ARRAYSIZE(fields), fields};
   if (statistics->draft.proposed_tokens == UINT64_MAX) {
-    // Numeric samples have no null value. Keep the accepted count as the
-    // final metric in the schema without the unavailable proposal counter.
+    // Numeric samples have no null value. Omit the unavailable proposal
+    // counter while preserving all remaining metrics in order.
     loom_runtime_telemetry_metric_t legacy_fields[IREE_ARRAYSIZE(fields) - 1];
-    const iree_host_size_t last = IREE_ARRAYSIZE(legacy_fields) - 1;
-    memcpy(legacy_fields, fields, last * sizeof(fields[0]));
-    legacy_fields[last] = fields[last + 1];
-    values[last] = values[last + 1];
+    uint64_t legacy_values[IREE_ARRAYSIZE(values) - 1];
+    iree_host_size_t out = 0;
+    for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(fields); ++i) {
+      if (strcmp(fields[i].name, "draft_proposed_tokens") == 0) {
+        continue;
+      }
+      legacy_fields[out] = fields[i];
+      legacy_values[out] = values[i];
+      ++out;
+    }
     const loom_runtime_telemetry_topic_t legacy_topic = {
-        "text", 2, IREE_ARRAYSIZE(legacy_fields), legacy_fields};
-    return sink.emit(sink.self, &legacy_topic, values);
+        "text", 2, out, legacy_fields};
+    return sink.emit(sink.self, &legacy_topic, legacy_values);
   }
   return sink.emit(sink.self, &topic, values);
 }
