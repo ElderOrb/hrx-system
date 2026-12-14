@@ -1396,14 +1396,23 @@ static void* loom_npu_driver_thread_main(void* arg) {
     pthread_mutex_lock(&driver->mutex);
     driver->busy = false;
     iree_hal_buffer_t* retire_bridge = NULL;
+    loom_npu_split_stage_t retire_prefix = {0};
+    loom_npu_split_stage_t retire_suffix = {0};
     if (driver->retiring && !driver->has_job) {
       retire_bridge = driver->bridge_buffer;
       driver->bridge_buffer = NULL;
+      retire_prefix = driver->prefix_stage;
+      memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
+      retire_suffix = driver->suffix_stage;
+      memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
+      driver->has_split_stages = false;
     }
     void (*wake)(void*) = driver->retire_wake;
     void* wake_data = driver->retire_user_data;
     pthread_cond_broadcast(&driver->cond);
     pthread_mutex_unlock(&driver->mutex);
+    loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
+    loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
     iree_hal_buffer_release(retire_bridge);
     if (wake) {
       wake(wake_data);
@@ -1721,11 +1730,20 @@ void loom_npu_driver_retire(loom_npu_driver_t* driver,
   driver->retire_wake = wake;
   driver->retire_user_data = user_data;
   iree_hal_buffer_t* retire_bridge = NULL;
+  loom_npu_split_stage_t retire_prefix = {0};
+  loom_npu_split_stage_t retire_suffix = {0};
   if (!driver->busy && !driver->has_job) {
     retire_bridge = driver->bridge_buffer;
     driver->bridge_buffer = NULL;
+    retire_prefix = driver->prefix_stage;
+    memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
+    retire_suffix = driver->suffix_stage;
+    memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
+    driver->has_split_stages = false;
   }
   pthread_mutex_unlock(&driver->mutex);
+  loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
+  loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
   iree_hal_buffer_release(retire_bridge);
 }
 
@@ -1738,15 +1756,24 @@ void loom_npu_driver_await_retirement(loom_npu_driver_t* driver) {
   }
   iree_hal_buffer_t* retire_bridge = driver->bridge_buffer;
   driver->bridge_buffer = NULL;
+  loom_npu_split_stage_t retire_prefix = driver->prefix_stage;
+  memset(&driver->prefix_stage, 0, sizeof(driver->prefix_stage));
+  loom_npu_split_stage_t retire_suffix = driver->suffix_stage;
+  memset(&driver->suffix_stage, 0, sizeof(driver->suffix_stage));
+  driver->has_split_stages = false;
   pthread_mutex_unlock(&driver->mutex);
+  loom_npu_split_stage_free(&retire_prefix, driver->host_allocator);
+  loom_npu_split_stage_free(&retire_suffix, driver->host_allocator);
   iree_hal_buffer_release(retire_bridge);
 }
 
 bool loom_npu_driver_is_retired(loom_npu_driver_t* driver) {
   if (!driver) return true;
   pthread_mutex_lock(&driver->mutex);
-  const bool retired =
-      !driver->busy && !driver->has_job && driver->bridge_buffer == NULL;
+  const bool retired = !driver->busy && !driver->has_job &&
+                       driver->bridge_buffer == NULL &&
+                       !driver->prefix_stage.valid &&
+                       !driver->suffix_stage.valid;
   pthread_mutex_unlock(&driver->mutex);
   return retired;
 }
