@@ -9,9 +9,56 @@
 #include <string.h>
 
 #include "iree/base/threading/mutex.h"
+#include "loom/runtime/storage/snapshot.h"
+#include "loom/serve/media/digest.h"
 #include "loom/serve/service/text/pending_continuation.h"
+#include "loom/serve/service/text/prefix_disk_store.h"
 #include "loom/serve/service/text/reservation.h"
 #include "loom/serve/service/text/retention.h"
+
+_Static_assert(sizeof(loom_serve_media_digest_t) ==
+                   LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES,
+               "media digest width must match prefix disk digest width");
+
+static void loom_serve_text_prefix_disk_wake(void* user_data) {
+  loom_serve_text_service_t* service = user_data;
+  loom_runtime_readiness_notify(&service->readiness);
+}
+
+static bool loom_serve_text_prefix_disk_find_for_chat(
+    loom_serve_text_service_t* service, const loom_serve_text_chat_t* chat,
+    iree_host_size_t token_count, const int32_t* tokens,
+    loom_serve_text_prefix_disk_match_t* out_match) {
+  memset(out_match, 0, sizeof(*out_match));
+  const iree_host_size_t media_count = chat->projections.count;
+  if (!media_count) {
+    return loom_serve_text_prefix_disk_store_find(
+        service->prefix_disk.store, 0, NULL, token_count, tokens, out_match);
+  }
+  uint8_t stack_digests[16 * LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+  uint8_t* heap_digests = NULL;
+  uint8_t* digests = stack_digests;
+  if (media_count > 16) {
+    iree_status_t alloc_status = iree_allocator_malloc_array(
+        service->host_allocator, media_count,
+        LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES, (void**)&heap_digests);
+    if (!iree_status_is_ok(alloc_status)) {
+      iree_status_ignore(alloc_status);
+      return false;
+    }
+    digests = heap_digests;
+  }
+  for (iree_host_size_t i = 0; i < media_count; ++i) {
+    memcpy(digests + i * LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES,
+           chat->projections.values[i].identity_digest.bytes,
+           LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES);
+  }
+  const bool found = loom_serve_text_prefix_disk_store_find(
+      service->prefix_disk.store, media_count, digests, token_count, tokens,
+      out_match);
+  iree_allocator_free(service->host_allocator, heap_digests);
+  return found;
+}
 
 // Publication reads only owner-managed entries, never borrowed row/VM state.
 void loom_serve_text_pending_observe(loom_serve_text_service_t* service) {
@@ -443,6 +490,93 @@ static iree_status_t loom_serve_text_prepare_media(
         &service->prefixes, &pending->chat, pending->input.count,
         pending->input.tokens);
   }
+  const bool disk_eligible =
+      service->prefix_disk.store != NULL && !pending->continuation.session &&
+      !pending->replay_prefix && !pending->input.retained_count &&
+      !pending->checkpoint;
+  if (!disk_eligible && pending->disk_restore) {
+    loom_serve_text_prefix_disk_read_cancel_and_release(pending->disk_restore);
+    pending->disk_restore = NULL;
+    pending->disk_restore_done = true;
+  }
+  if (disk_eligible && !pending->disk_restore_done) {
+    loom_serve_text_prefix_entry_t* ram_entry =
+        service->pending.prepared.prefix;
+    const iree_host_size_t ram_count = ram_entry ? ram_entry->count : 0;
+    if (!pending->disk_restore) {
+      loom_serve_text_prefix_disk_match_t match = {0};
+      loom_serve_text_prefix_disk_find_for_chat(service, &pending->chat,
+                                                pending->input.count,
+                                                pending->input.tokens, &match);
+      const iree_host_size_t min_delta =
+          loom_serve_text_prefix_disk_store_min_delta_tokens(
+              service->prefix_disk.store);
+      const bool use_disk =
+          match.found && match.position > ram_count &&
+          match.position < pending->input.count &&
+          (ram_count == 0 || match.position - ram_count >= min_delta);
+      if (use_disk) {
+        iree_status_t read_status =
+            loom_serve_text_prefix_disk_store_enqueue_read(
+                service->prefix_disk.store, match.entry_id,
+                loom_serve_text_prefix_disk_wake, service,
+                &pending->disk_restore);
+        if (iree_status_is_ok(read_status)) {
+          *out_ready = false;
+          return iree_ok_status();
+        }
+        iree_status_ignore(read_status);
+        pending->disk_restore_done = true;
+        if (ram_count == 0) {
+          loom_serve_text_prefix_disk_store_record_miss(
+              service->prefix_disk.store);
+        }
+      } else {
+        if (ram_count == 0) {
+          loom_serve_text_prefix_disk_store_record_miss(
+              service->prefix_disk.store);
+        }
+        pending->disk_restore_done = true;
+      }
+    } else {
+      if (!loom_serve_text_prefix_disk_read_is_complete(
+              pending->disk_restore)) {
+        *out_ready = false;
+        return iree_ok_status();
+      }
+      loom_runtime_snapshot_t* snapshot = NULL;
+      uint32_t position = 0;
+      uint32_t source_position = 0;
+      bool tail = false;
+      iree_status_t read_status =
+          loom_serve_text_prefix_disk_read_take_snapshot(
+              pending->disk_restore, &snapshot, &position, &source_position,
+              &tail);
+      loom_serve_text_prefix_disk_read_cancel_and_release(
+          pending->disk_restore);
+      pending->disk_restore = NULL;
+      pending->disk_restore_done = true;
+      if (iree_status_is_ok(read_status) && snapshot && position > ram_count &&
+          position < pending->input.count) {
+        bool evicted = false;
+        loom_serve_text_prefix_entry_t* imported = NULL;
+        iree_status_t import_status = loom_serve_text_prefix_cache_import_cold(
+            &service->prefixes, service->model, &pending->chat, position,
+            source_position, tail, pending->input.tokens, snapshot, ram_entry,
+            &evicted, &imported);
+        loom_runtime_snapshot_release(snapshot);
+        service->pool.trim.pending |= evicted;
+        if (iree_status_is_ok(import_status) && imported) {
+          service->pending.prepared.prefix = imported;
+        } else {
+          iree_status_ignore(import_status);
+        }
+      } else {
+        loom_runtime_snapshot_release(snapshot);
+        iree_status_ignore(read_status);
+      }
+    }
+  }
   const iree_host_size_t consumed =
       service->pending.prepared.prefix ? service->pending.prepared.prefix->count
                                        : 0;
@@ -618,8 +752,11 @@ static iree_status_t loom_serve_text_admit_request(
     loom_serve_text_pending_cancel(service, service->pending.prepared.index);
     return iree_ok_status();
   }
-  // Detach obsolete media loans before moving request ownership to the row.
+  // Detach obsolete media and disk-restore loans before moving request
+  // ownership to the row.
   loom_serve_text_media_projector_cancel(service->projector, pending->media);
+  loom_serve_text_prefix_disk_read_cancel_and_release(pending->disk_restore);
+  pending->disk_restore = NULL;
   if (service->pending.prepared.prefix) {
     loom_serve_text_prefix_cache_touch(&service->prefixes,
                                        service->pending.prepared.prefix);
@@ -855,8 +992,11 @@ iree_status_t loom_serve_text_media_lookahead(
       }
       continue;
     }
-    preparing = (!request->input.token_storage || request->media) &&
-                loom_serve_text_begin_preparation_at(service, i);
+    preparing =
+        (!request->input.token_storage || request->media ||
+         (request->disk_restore && loom_serve_text_prefix_disk_read_is_complete(
+                                       request->disk_restore))) &&
+        loom_serve_text_begin_preparation_at(service, i);
     *out_progress |= preparing;
     // An earlier text-only, unavailable-row, or capacity-blocked request is
     // a cohort boundary, not a gap for later consumers to reserve across.

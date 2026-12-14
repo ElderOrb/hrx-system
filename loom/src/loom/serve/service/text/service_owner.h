@@ -10,6 +10,7 @@
 #include "iree/base/internal/arena.h"
 #include "loom/runtime/execution/wait.h"
 #include "loom/runtime/host/readiness.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/service/text/checkpoint_request.h"
 #include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/heartbeat.h"
@@ -31,6 +32,7 @@ typedef enum loom_serve_text_work_e {
   TEXT_WORK_RESERVE,
   TEXT_WORK_RETAIN,
   TEXT_WORK_PREFIX,
+  TEXT_WORK_PREFIX_DISK_CAPTURE,
   TEXT_WORK_GROW,
 } loom_serve_text_work_t;
 
@@ -146,6 +148,13 @@ struct loom_serve_text_service_t {
   loom_serve_text_session_cache_t cache;
   // Shared consumed-token frontiers, independent of completed chat histories.
   loom_serve_text_prefix_cache_t prefixes;
+  // Persistent NVMe prefix cache store and in-flight write-behind capture.
+  struct {
+    loom_serve_text_prefix_disk_store_t* store;
+    loom_serve_text_prefix_entry_t* capturing_entry;
+    loom_runtime_snapshot_t* capturing_snapshot;
+    uint64_t capturing_supersede_id;
+  } prefix_disk;
   // Prompt-end prefix capture. Prefill pauses once, `tail` tokens before a
   // replayed prompt's end, so the frontier a client's next turn extends is
   // retained; the rendered generation header lies after it. Zero tail disables

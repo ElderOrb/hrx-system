@@ -7,6 +7,7 @@
 #ifndef LOOM_SERVE_SERVICE_TEXT_PREFIX_CACHE_H_
 #define LOOM_SERVE_SERVICE_TEXT_PREFIX_CACHE_H_
 
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/model.h"
 
@@ -33,6 +34,9 @@ typedef struct loom_serve_text_prefix_entry_t {
   // Captured at a prompt-end pause rather than a chunk boundary. A later
   // prompt-end capture extending this history may take over its record.
   bool tail;
+  // Imported as a cold checkpoint from persistent disk storage; avoids
+  // triggering redundant write-behind capture back to disk.
+  bool from_disk;
 } loom_serve_text_prefix_entry_t;
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -94,7 +98,22 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t extension_start, bool tail,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
-    loom_runtime_execution_frontier_t* out_frontier);
+    loom_runtime_execution_frontier_t* out_frontier,
+    loom_serve_text_prefix_entry_t** out_entry);
+
+// Imports a cold host snapshot loaded from persistent storage into the RAM
+// prefix cache without evicting |protected_entry| or any entry with pending
+// borrows. If an exact matching entry already exists in |cache|, touches and
+// returns it without importing a duplicate. Sets |*out_evicted| when an
+// existing RAM slot was evicted to make room. Returns OK with NULL |*out_entry|
+// when no RAM slot or native checkpoint slot is available.
+iree_status_t loom_serve_text_prefix_cache_import_cold(
+    loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
+    const loom_serve_text_chat_t* chat, uint32_t position,
+    uint32_t source_position, bool tail, const int32_t* tokens,
+    loom_runtime_snapshot_t* snapshot,
+    const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
+    loom_serve_text_prefix_entry_t** out_entry);
 
 // Releases one unborrowed endpoint at a successfully retired model boundary.
 // The caller schedules physical trim after logical release.

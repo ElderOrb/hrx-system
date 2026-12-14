@@ -15,7 +15,9 @@
 #include "loom/runtime/device/device.h"
 #include "loom/runtime/host/host.h"
 #include "loom/runtime/host/readiness.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/runtime/wake.h"
+#include "loom/serve/media/digest.h"
 #include "loom/serve/media/image_codec.h"
 #include "loom/serve/service/endpoint.h"
 #include "loom/serve/service/text/admission.h"
@@ -35,6 +37,7 @@
 #include "loom/serve/service/text/pending_queue.h"
 #include "loom/serve/service/text/pending_request.h"
 #include "loom/serve/service/text/prefix_cache.h"
+#include "loom/serve/service/text/prefix_disk_store.h"
 #include "loom/serve/service/text/reconfiguration.h"
 #include "loom/serve/service/text/request_admission.h"
 #include "loom/serve/service/text/reservation.h"
@@ -46,6 +49,29 @@
 #include "loom/service/kind.h"
 #include "loom/service/telemetry/record.h"
 #include "loom/service/telemetry/tracing.h"
+
+_Static_assert(sizeof(loom_serve_media_digest_t) ==
+                   LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES,
+               "media digest width must match prefix disk digest width");
+
+static iree_host_size_t loom_serve_text_prefix_disk_expected_bytes(
+    void* user_data, uint32_t position) {
+  return loom_serve_text_model_snapshot_bytes(
+      (const loom_serve_text_model_t*)user_data, position);
+}
+
+static bool loom_serve_text_has_disk_restore(
+    const loom_serve_text_service_t* service) {
+  if (!service->prefix_disk.store) {
+    return false;
+  }
+  for (iree_host_size_t i = 0; i < service->pending.count; ++i) {
+    if (service->pending.values[i]->disk_restore) {
+      return true;
+    }
+  }
+  return false;
+}
 
 static iree_status_t loom_serve_text_count_input(void* user_data) {
   loom_serve_text_service_t* service = user_data;
@@ -875,16 +901,25 @@ static iree_status_t loom_serve_text_capture_prefix(
     const bool tail = pause && session->request.input.offset == pause;
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
+    loom_serve_text_prefix_entry_t* captured = NULL;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
         iree_vm_buffer_const_data(session->request.input.storage),
         extension_start, tail, service->pending.prepared.prefix, &evicted,
-        &frontier);
+        &frontier, &captured);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
+      if (service->prefix_disk.store && captured) {
+        ++captured->pending;
+        service->prefix_disk.capturing_entry = captured;
+      }
       loom_serve_text_observe(service, "prefix_capture");
       status = loom_serve_text_await_work(service, TEXT_WORK_PREFIX);
+      if (!iree_status_is_ok(status) && service->prefix_disk.capturing_entry) {
+        --service->prefix_disk.capturing_entry->pending;
+        service->prefix_disk.capturing_entry = NULL;
+      }
       break;
     }
   }
@@ -1057,10 +1092,38 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
                                             terminal_code);
   loom_serve_text_session_cache_reset(&service->cache, &service->telemetry,
                                       terminal_code);
+  loom_runtime_snapshot_release(service->prefix_disk.capturing_snapshot);
+  service->prefix_disk.capturing_snapshot = NULL;
+  service->prefix_disk.capturing_entry = NULL;
+  service->prefix_disk.capturing_supersede_id = 0;
   loom_serve_text_prefix_cache_reset(&service->prefixes, terminal_code);
   service->pool.trim.pending = false;
   loom_serve_text_observe(
       service, terminal_code == IREE_STATUS_OK ? "stopped" : "failed");
+}
+
+bool loom_serve_text_service_prefix_disk_stats(
+    const loom_serve_text_service_t* service,
+    loom_serve_text_prefix_disk_stats_t* out_stats) {
+  if (out_stats) {
+    memset(out_stats, 0, sizeof(*out_stats));
+  }
+  if (!service || !service->prefix_disk.store) {
+    return false;
+  }
+  if (out_stats) {
+    loom_serve_text_prefix_disk_store_stats(service->prefix_disk.store,
+                                            out_stats);
+  }
+  return true;
+}
+
+void loom_serve_text_service_flush_prefix_disk_for_test(
+    loom_serve_text_service_t* service) {
+  if (service && service->prefix_disk.store) {
+    loom_serve_text_prefix_disk_store_flush_for_test(
+        service->prefix_disk.store);
+  }
 }
 
 void loom_serve_text_service_release_projector(
@@ -1084,6 +1147,8 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
     terminal_code = iree_status_code(service->telemetry.failure);
   }
   loom_serve_text_stop(service, terminal_code);
+  loom_serve_text_prefix_disk_store_destroy(service->prefix_disk.store);
+  service->prefix_disk.store = NULL;
   loom_serve_text_capture_snapshot_release(service->capture);
   loom_serve_text_media_projector_free(service->projector);
   const iree_allocator_t host_allocator = service->host_allocator;
@@ -1241,6 +1306,21 @@ iree_status_t loom_serve_text_service_allocate(
         loom_serve_text_model_execution_update(model),
         options->variant_capacity, host_allocator, &service->reconfiguration);
   }
+  if (iree_status_is_ok(status) && options->prefix_disk.directory.size &&
+      options->prefix_cache_capacity &&
+      model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
+    uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+    if (options->has_model_fingerprint) {
+      memcpy(model_fingerprint, options->model_fingerprint,
+             sizeof(model_fingerprint));
+    } else {
+      loom_serve_text_model_storage_fingerprint(model, model_fingerprint);
+    }
+    status = loom_serve_text_prefix_disk_store_create(
+        &options->prefix_disk, model_fingerprint,
+        loom_serve_text_prefix_disk_expected_bytes, model, host_allocator,
+        &service->prefix_disk.store);
+  }
   if (iree_status_is_ok(status)) {
     loom_serve_text_heartbeat_configure(
         &service->heartbeat, proactor, service->telemetry.stream,
@@ -1286,6 +1366,7 @@ static bool loom_serve_text_has_requests(void* self) {
 static bool loom_serve_text_is_pending(void* self) {
   loom_serve_text_service_t* service = self;
   return loom_serve_text_has_work(service) ||
+         loom_serve_text_has_disk_restore(service) ||
          loom_serve_text_model_is_reclaiming(service->model) ||
          loom_serve_text_warmup_is_pending(
              loom_serve_text_model_warmup(service->model)) ||
@@ -1438,6 +1519,100 @@ static iree_status_t loom_serve_text_advance_work(
         loom_service_text_record(service->telemetry.stream,
                                  &LOOM_SERVICE_TEXT_PREFIX_CAPTURE, 0, &record,
                                  sizeof(record));
+        loom_serve_text_prefix_entry_t* captured =
+            service->prefix_disk.capturing_entry;
+        service->prefix_disk.capturing_entry = NULL;
+        bool started_disk_capture = false;
+        if (!iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) &&
+            service->prefix_disk.store && captured && captured->state &&
+            !captured->from_disk) {
+          const uint8_t* media_digests =
+              captured->media.count ? (const uint8_t*)iree_vm_buffer_const_data(
+                                          captured->media.storage)
+                                    : NULL;
+          uint64_t supersede_id = 0;
+          if (loom_serve_text_prefix_disk_store_should_persist(
+                  service->prefix_disk.store, captured->media.count,
+                  media_digests, captured->count, captured->tokens,
+                  captured->tail, &supersede_id)) {
+            loom_runtime_snapshot_t* snapshot = NULL;
+            loom_runtime_execution_frontier_t frontier = {0};
+            iree_status_t copy_status = loom_serve_text_checkpoint_submit_copy(
+                captured->state, &snapshot, &frontier);
+            if (iree_status_is_ok(copy_status) && snapshot) {
+              service->prefix_disk.capturing_entry = captured;
+              service->prefix_disk.capturing_snapshot = snapshot;
+              service->prefix_disk.capturing_supersede_id = supersede_id;
+              service->completion.frontier = frontier;
+              loom_serve_text_observe(service, "prefix_disk_capture");
+              status = loom_serve_text_await_work(
+                  service, TEXT_WORK_PREFIX_DISK_CAPTURE);
+              if (iree_status_is_ok(status)) {
+                started_disk_capture = true;
+              } else {
+                service->prefix_disk.capturing_entry = NULL;
+                loom_runtime_snapshot_release(
+                    service->prefix_disk.capturing_snapshot);
+                service->prefix_disk.capturing_snapshot = NULL;
+                service->prefix_disk.capturing_supersede_id = 0;
+              }
+            } else if (!iree_status_is_ok(copy_status)) {
+              // Host OOM during optional write-behind capture must not fail
+              // active serving; propagate genuine device/HAL failures.
+              if (iree_status_code(copy_status) ==
+                  IREE_STATUS_RESOURCE_EXHAUSTED) {
+                iree_status_ignore(copy_status);
+              } else {
+                status = copy_status;
+              }
+            }
+          }
+        }
+        if (!started_disk_capture && captured) {
+          --captured->pending;
+        }
+        if (started_disk_capture || !iree_status_is_ok(status)) {
+          break;
+        }
+        if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
+          service->epoch.count = 0;
+        } else {
+          loom_serve_text_begin_output(service);
+        }
+        break;
+      }
+      case TEXT_WORK_PREFIX_DISK_CAPTURE: {
+        loom_serve_text_prefix_entry_t* captured =
+            service->prefix_disk.capturing_entry;
+        loom_runtime_snapshot_t* snapshot =
+            service->prefix_disk.capturing_snapshot;
+        const uint64_t supersede_id =
+            service->prefix_disk.capturing_supersede_id;
+        service->prefix_disk.capturing_entry = NULL;
+        service->prefix_disk.capturing_snapshot = NULL;
+        service->prefix_disk.capturing_supersede_id = 0;
+        if (captured) {
+          --captured->pending;
+        }
+        if (!iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) &&
+            service->prefix_disk.store && captured && captured->state &&
+            snapshot) {
+          const uint32_t position =
+              loom_serve_text_checkpoint_position(captured->state);
+          if (position == captured->count) {
+            const uint8_t* media_digests =
+                captured->media.count
+                    ? (const uint8_t*)iree_vm_buffer_const_data(
+                          captured->media.storage)
+                    : NULL;
+            (void)loom_serve_text_prefix_disk_store_enqueue_write(
+                service->prefix_disk.store, position,
+                loom_serve_text_checkpoint_source_position(captured->state),
+                captured->tail, supersede_id, captured->media.count,
+                media_digests, captured->tokens, snapshot);
+          }
+        }
+        loom_runtime_snapshot_release(snapshot);
         if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
           service->epoch.count = 0;
         } else {

@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include "loom/serve/service/text/prefix_disk_store.h"
+
 iree_status_t loom_serve_text_pending_queue_initialize(
     loom_serve_text_model_t* model, loom_serve_text_telemetry_t* telemetry,
     iree_host_size_t capacity, iree_host_size_t overtake_budget,
@@ -180,6 +182,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
     loom_serve_text_pending_queue_t* queue,
     loom_serve_text_session_cache_t* cache, iree_string_view_t model_name) {
   loom_serve_text_pending_request_t* pending = queue->prepared.request;
+  loom_serve_text_prefix_disk_read_cancel_and_release(pending->disk_restore);
+  pending->disk_restore = NULL;
   loom_serve_text_session_t* session = queue->prepared.session;
   loom_serve_text_prefix_entry_t* prefix = queue->prepared.prefix;
   const iree_host_size_t input_origin = prefix ? prefix->count : 0;

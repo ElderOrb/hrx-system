@@ -10,6 +10,7 @@
 #include "loom/serve/service/service.h"
 #include "loom/serve/service/text/checkpoint_control.h"
 #include "loom/serve/service/text/model.h"
+#include "loom/serve/service/text/prefix_disk_store.h"
 #include "loom/serve/service/text/stream.h"
 #include "loom/service/finite/component.h"
 #include "loom/service/text/schedule.h"
@@ -60,6 +61,15 @@ typedef struct loom_serve_text_service_options_t {
   // One or two device-fed epochs between transport/admission observations.
   // Two requires drafting; output credit and speculative residency cover both.
   iree_host_size_t continuation_epochs;
+  // Persistent NVMe prefix cache options. Empty directory disables disk
+  // caching with zero overhead. Also disabled when prefix_cache_capacity is
+  // zero or the model runs in encode mode.
+  loom_serve_text_prefix_disk_options_t prefix_disk;
+  // Optional externally supplied SHA-256 model fingerprint scoping disk cache
+  // entries. When false, the service falls back to the model's storage
+  // geometry fingerprint.
+  bool has_model_fingerprint;
+  uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;
@@ -161,6 +171,19 @@ loom_serve_service_t loom_serve_text_service_interface(
 // has retired. Text model, retained histories, and checkpoints are unchanged;
 // the next image demand creates a new projector around the prepared component.
 void loom_serve_text_service_release_projector(
+    loom_serve_text_service_t* service);
+
+// Snapshots persistent NVMe prefix cache statistics into |*out_stats|.
+// Returns false and zeros |*out_stats| when persistent disk caching is
+// disabled for this service.
+bool loom_serve_text_service_prefix_disk_stats(
+    const loom_serve_text_service_t* service,
+    loom_serve_text_prefix_disk_stats_t* out_stats);
+
+// Deterministic barrier waiting for all queued and active persistent prefix
+// cache background I/O jobs to complete. No-op when disabled. Intended for
+// tests.
+void loom_serve_text_service_flush_prefix_disk_for_test(
     loom_serve_text_service_t* service);
 
 // Relinquishes every accepted consumer receipt after readiness retirement. On

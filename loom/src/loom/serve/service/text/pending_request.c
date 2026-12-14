@@ -56,6 +56,8 @@ iree_status_t loom_serve_text_pending_request_prepare(
 static iree_status_t loom_serve_text_pending_request_release(
     loom_serve_text_pending_request_t* request,
     iree_allocator_t host_allocator) {
+  loom_serve_text_prefix_disk_read_cancel_and_release(request->disk_restore);
+  request->disk_restore = NULL;
   iree_status_t status =
       loom_serve_text_media_request_take_status(request->media);
   loom_serve_text_media_request_free(request->media);

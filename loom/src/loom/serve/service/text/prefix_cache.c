@@ -122,9 +122,13 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t extension_start, bool tail,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
-    loom_runtime_execution_frontier_t* out_frontier) {
+    loom_runtime_execution_frontier_t* out_frontier,
+    loom_serve_text_prefix_entry_t** out_entry) {
   *out_evicted = false;
   *out_frontier = (loom_runtime_execution_frontier_t){0};
+  if (out_entry) {
+    *out_entry = NULL;
+  }
   // Include equality when checking ancestors; admission itself is strict.
   loom_serve_text_prefix_entry_t* ancestor =
       loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
@@ -177,8 +181,90 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->count = count;
     entry->media = media;
     entry->tail = tail;
+    entry->from_disk = false;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;
+    if (out_entry) {
+      *out_entry = entry;
+    }
+  } else {
+    iree_allocator_free(cache->host_allocator, copy);
+    loom_serve_text_chat_media_identity_deinitialize(&media);
+  }
+  return status;
+}
+
+iree_status_t loom_serve_text_prefix_cache_import_cold(
+    loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
+    const loom_serve_text_chat_t* chat, uint32_t position,
+    uint32_t source_position, bool tail, const int32_t* tokens,
+    loom_runtime_snapshot_t* snapshot,
+    const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
+    loom_serve_text_prefix_entry_t** out_entry) {
+  *out_evicted = false;
+  *out_entry = NULL;
+  if (!cache->capacity || !position || !tokens || !snapshot) {
+    return iree_ok_status();
+  }
+  const iree_host_size_t count = (iree_host_size_t)position;
+  if (count > IREE_HOST_SIZE_MAX / sizeof(*tokens)) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "cold prefix token count exceeds host address space");
+  }
+  for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+    loom_serve_text_prefix_entry_t* existing = &cache->entries[i];
+    if (existing->state && existing->count == count &&
+        loom_serve_text_chat_media_identity_equal_chat(&existing->media,
+                                                       chat) &&
+        !memcmp(existing->tokens, tokens, count * sizeof(*tokens))) {
+      loom_serve_text_prefix_cache_touch(cache, existing);
+      *out_entry = existing;
+      return iree_ok_status();
+    }
+  }
+  loom_serve_text_prefix_entry_t* entry = NULL;
+  for (iree_host_size_t i = 0; i < cache->capacity && !entry; ++i) {
+    if (!cache->entries[i].state) {
+      entry = &cache->entries[i];
+    }
+  }
+  if (!entry) {
+    entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+  }
+  if (!entry) {
+    return iree_ok_status();
+  }
+  int32_t* copy = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_clone(
+      cache->host_allocator,
+      iree_make_const_byte_span(tokens, count * sizeof(*tokens)),
+      (void**)&copy));
+  loom_serve_text_chat_media_identity_t media = {0};
+  iree_status_t status = loom_serve_text_chat_media_identity_initialize(
+      chat, cache->host_allocator, &media);
+  if (!iree_status_is_ok(status)) {
+    iree_allocator_free(cache->host_allocator, copy);
+    return status;
+  }
+  if (entry->state) {
+    loom_serve_text_prefix_cache_release(cache, entry);
+    *out_evicted = true;
+  }
+  loom_serve_text_checkpoint_t* checkpoint = NULL;
+  status = loom_serve_text_model_import_cold_checkpoint(
+      model, position, source_position, snapshot, &checkpoint);
+  if (iree_status_is_ok(status) && checkpoint) {
+    entry->state = checkpoint;
+    entry->tokens = copy;
+    entry->count = count;
+    entry->media = media;
+    entry->pending = 0;
+    entry->tail = tail;
+    entry->from_disk = true;
+    loom_serve_text_prefix_cache_touch(cache, entry);
+    ++cache->count;
+    *out_entry = entry;
   } else {
     iree_allocator_free(cache->host_allocator, copy);
     loom_serve_text_chat_media_identity_deinitialize(&media);
