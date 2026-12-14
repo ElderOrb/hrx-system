@@ -1119,6 +1119,34 @@ loom_cc_library(
 )
 
 loom_cc_library(
+    name = "prefix_disk_store",
+    srcs = ["prefix_disk_store.c"],
+    hdrs = ["prefix_disk_store.h"],
+    deps = [
+        "//build_tools/bazel:pthreads",
+        "//loom/src/loom/runtime/storage:snapshot",
+        "//loom/src/loom/util:digest",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal",
+    ],
+)
+
+loom_cc_test(
+    name = "prefix_disk_store_test",
+    srcs = ["prefix_disk_store_test.cc"],
+    target_compatible_with = _SOURCE_TEST_COMPATIBILITY,
+    deps = [
+        ":prefix_disk_store",
+        "//loom/src/loom/runtime/storage:snapshot",
+        "//loom/src/loom/util:digest",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
+loom_cc_library(
     name = "http",
     srcs = ["http.c"],
     hdrs = ["http.h"],
