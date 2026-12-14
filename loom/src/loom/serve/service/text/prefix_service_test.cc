@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +89,84 @@ class PrefixServiceTest : public SourceTextServiceTest {
 class RegisteredPrefixServiceTest : public PrefixServiceTest {
  protected:
   bool NeedsStandaloneModel() const override { return false; }
+
+  void StartManagedWithPrefixDisk(
+      const loom_serve_text_prefix_disk_options_t& prefix_disk) {
+    ASSERT_EQ(model_, nullptr);
+    prefix_disk_dir_storage_ =
+        prefix_disk.directory.size
+            ? std::string(prefix_disk.directory.data,
+                          prefix_disk.directory.size)
+            : std::string();
+    auto options_copy = prefix_disk;
+    http_.Start([this, options_copy]() -> iree_status_t {
+      auto disk = options_copy;
+      if (!prefix_disk_dir_storage_.empty()) {
+        disk.directory = iree_make_string_view(prefix_disk_dir_storage_.data(),
+                                               prefix_disk_dir_storage_.size());
+      }
+      const loom_serve_model_registration_options_t options = {
+          .device_group = group_,
+          .heartbeat_interval = 0,
+          .prefix_disk = disk,
+      };
+      loom_serve_registry_t* registry = nullptr;
+      IREE_RETURN_IF_ERROR(loom_serve_registry_allocate(
+          0, nullptr, 3, loom_serve_model_registration_factory(&options),
+          host_allocator_, &registry));
+      iree_status_t status = loom_serve_router_run(
+          loom_runtime_host_executor(host_), server_, registry,
+          {
+              .request_quota = 16,
+              .holding_capacity = 8,
+              .resources = {.device_group = group_},
+          },
+          host_allocator_);
+      return iree_status_join(status, loom_serve_registry_free(registry));
+    });
+  }
+
+  static bool ParseMetricValue(const std::string& metrics,
+                               const std::string& metric_name,
+                               const std::string& model_name,
+                               uint64_t* out_value) {
+    const std::string prefix =
+        "\n" + metric_name + "{model=\"" + model_name + "\",kind=\"text\"";
+    const size_t pos = metrics.find(prefix);
+    if (pos == std::string::npos) {
+      return false;
+    }
+    const size_t close = metrics.find("} ", pos);
+    if (close == std::string::npos) {
+      return false;
+    }
+    const size_t end = metrics.find('\n', close + 2);
+    if (end == std::string::npos) {
+      return false;
+    }
+    *out_value = std::stoull(metrics.substr(close + 2, end - (close + 2)));
+    return true;
+  }
+
+  std::string WaitForMetricAtLeast(const std::string& metric_name,
+                                   const std::string& model_name,
+                                   uint64_t threshold) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::string metrics;
+    while (std::chrono::steady_clock::now() < deadline) {
+      metrics = Read(Send("", "", "/metrics", "GET"));
+      uint64_t value = 0;
+      if (ParseMetricValue(metrics, metric_name, model_name, &value) &&
+          value >= threshold) {
+        return metrics;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return metrics;
+  }
+
+  std::string prefix_disk_dir_storage_;
 };
 
 class SinglePrefixServiceTest : public PrefixServiceTest {
@@ -246,6 +325,243 @@ TEST_F(RegisteredPrefixServiceTest,
                   "/v1/checkpoints/" + std::string(name)));
     EXPECT_EQ(pinned.find("HTTP/1.1 201"), 0u) << pinned;
   }
+}
+
+TEST_F(RegisteredPrefixServiceTest,
+       PersistentPrefixDiskEndToEndAndPrometheusMetrics) {
+  iree::testing::TempFilePath marker("loom-reg-prefix-disk", ".dir");
+  const std::filesystem::path cache_dir = marker.path();
+  marker.Remove();
+  std::filesystem::create_directories(cache_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{cache_dir};
+
+  const std::string cache_dir_str = cache_dir.string();
+  loom_serve_text_prefix_disk_options_t disk_opts =
+      loom_serve_text_prefix_disk_options_default();
+  disk_opts.directory =
+      iree_make_string_view(cache_dir_str.data(), cache_dir_str.size());
+  disk_opts.max_bytes = UINT64_C(64) << 20;
+  disk_opts.min_tokens = 16;
+  disk_opts.min_delta_tokens = 16;
+  StartManagedWithPrefixDisk(disk_opts);
+
+  // 1. Register a model with prefix_cache_dir="" explicitly disabling disk
+  // caching despite the server-wide directory. Zero prefix_disk metrics should
+  // appear in /metrics.
+  const std::string disabled_decl =
+      Declaration("disabled-model", directory_, "open",
+                  R"(,"prefix_cache_capacity":2,"prefix_cache_dir":"")");
+  ASSERT_EQ(
+      Read(Send(disabled_decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+      0u);
+  WaitModelState("disabled-model", R"("registration":"ready")");
+  const std::string disabled_req =
+      R"({"model":"disabled-model","stream":true,"stream_options":{"include_usage":true},"max_tokens":2,"messages":[)" +
+      Message("user", std::string(36, 'a')) + "]}";
+  EXPECT_EQ(Read(Send(disabled_req)).find("HTTP/1.1 200"), 0u);
+  const std::string disabled_metrics = Read(Send("", "", "/metrics", "GET"));
+  EXPECT_EQ(disabled_metrics.find("loom_serve_model_prefix_disk_"),
+            std::string::npos)
+      << disabled_metrics;
+
+  // 2. Register "fixture-text" inheriting the server-wide prefix_disk config.
+  const std::string active_decl = Declaration("fixture-text", directory_,
+                                              "open", R"(,"prefix_cache_capacity":2)");
+  ASSERT_EQ(
+      Read(Send(active_decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+      0u);
+  WaitModelState("fixture-text", R"("registration":"ready")");
+
+  // 68-token prompt (chunk_size=32) creates 32-token and 64-token frontiers.
+  const std::string shared_prefix =
+      std::string(32, 'a') + std::string(32, 'b');
+  const std::string prompt1 = shared_prefix + "abxa";
+  ExpectResponse(Read(Send(Request(Message("user", prompt1), 2))), prompt1, 2,
+                 0);
+
+  // Wait for async NVMe disk writes to finish and verify all 10 Prometheus
+  // families appear for fixture-text (and NOT for disabled-model).
+  const std::string metrics_after_write = WaitForMetricAtLeast(
+      "loom_serve_model_prefix_disk_writes_total", "fixture-text", 2);
+  const std::pair<const char*, const char*> kExpectedFamilies[] = {
+      {"loom_serve_model_prefix_disk_hits_total", "counter"},
+      {"loom_serve_model_prefix_disk_misses_total", "counter"},
+      {"loom_serve_model_prefix_disk_writes_total", "counter"},
+      {"loom_serve_model_prefix_disk_writes_dropped_total", "counter"},
+      {"loom_serve_model_prefix_disk_evictions_total", "counter"},
+      {"loom_serve_model_prefix_disk_errors_total", "counter"},
+      {"loom_serve_model_prefix_disk_read_bytes_total", "counter"},
+      {"loom_serve_model_prefix_disk_write_bytes_total", "counter"},
+      {"loom_serve_model_prefix_disk_entries", "gauge"},
+      {"loom_serve_model_prefix_disk_bytes", "gauge"},
+  };
+  for (const auto& [name, type] : kExpectedFamilies) {
+    EXPECT_NE(metrics_after_write.find(std::string("# HELP ") + name + " "),
+              std::string::npos)
+        << name << "\n"
+        << metrics_after_write;
+    EXPECT_NE(
+        metrics_after_write.find(std::string("# TYPE ") + name + " " + type +
+                                 "\n"),
+        std::string::npos)
+        << name << "\n"
+        << metrics_after_write;
+    uint64_t val = 0;
+    EXPECT_TRUE(
+        ParseMetricValue(metrics_after_write, name, "fixture-text", &val))
+        << name << "\n"
+        << metrics_after_write;
+    EXPECT_FALSE(
+        ParseMetricValue(metrics_after_write, name, "disabled-model", &val))
+        << name << "\n"
+        << metrics_after_write;
+  }
+  uint64_t writes = 0, entries = 0, bytes = 0, write_bytes = 0, errors = 0;
+  ASSERT_TRUE(ParseMetricValue(metrics_after_write,
+                               "loom_serve_model_prefix_disk_writes_total",
+                               "fixture-text", &writes));
+  ASSERT_TRUE(ParseMetricValue(metrics_after_write,
+                               "loom_serve_model_prefix_disk_entries",
+                               "fixture-text", &entries));
+  ASSERT_TRUE(ParseMetricValue(metrics_after_write,
+                               "loom_serve_model_prefix_disk_bytes",
+                               "fixture-text", &bytes));
+  ASSERT_TRUE(ParseMetricValue(metrics_after_write,
+                               "loom_serve_model_prefix_disk_write_bytes_total",
+                               "fixture-text", &write_bytes));
+  ASSERT_TRUE(ParseMetricValue(metrics_after_write,
+                               "loom_serve_model_prefix_disk_errors_total",
+                               "fixture-text", &errors));
+  EXPECT_GE(writes, 2u);
+  EXPECT_GE(entries, 2u);
+  EXPECT_GT(bytes, 0u);
+  EXPECT_GT(write_bytes, 0u);
+  EXPECT_EQ(errors, 0u);
+  EXPECT_NE(metrics_after_write.find("topic=\"prefix_disk\""),
+            std::string::npos)
+      << metrics_after_write;
+
+  // 3. Unregister and re-register "fixture-text" (simulating restart against
+  // the same cache directory & model files). Verify deterministic 32-byte
+  // model_fingerprint restores the 64-token prefix from disk and increments
+  // hits_total & read_bytes_total in /metrics.
+  ASSERT_EQ(Read(Send(R"({"model":"fixture-text"})", "", "/v1/models/unregister"))
+                .find("HTTP/1.1 202"),
+            0u);
+  WaitModelAbsent("fixture-text");
+
+  ASSERT_EQ(
+      Read(Send(active_decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+      0u);
+  WaitModelState("fixture-text", R"("registration":"ready")");
+
+  const std::string prompt2 = shared_prefix + "xxxx";
+  ExpectResponse(Read(Send(Request(Message("user", prompt2), 2))), prompt2, 2,
+                 64);
+  const std::string metrics_after_hit = Read(Send("", "", "/metrics", "GET"));
+  uint64_t hits = 0, read_bytes = 0;
+  ASSERT_TRUE(ParseMetricValue(metrics_after_hit,
+                               "loom_serve_model_prefix_disk_hits_total",
+                               "fixture-text", &hits));
+  ASSERT_TRUE(ParseMetricValue(metrics_after_hit,
+                               "loom_serve_model_prefix_disk_read_bytes_total",
+                               "fixture-text", &read_bytes));
+  EXPECT_GE(hits, 1u);
+  EXPECT_GT(read_bytes, 0u);
+
+  // 4. Unregister, mutate weights bytes (changes model_fingerprint), and
+  // re-register: disk namespace must be isolated (entries == 0, cached == 0).
+  ASSERT_EQ(Read(Send(R"({"model":"fixture-text"})", "", "/v1/models/unregister"))
+                .find("HTTP/1.1 202"),
+            0u);
+  WaitModelAbsent("fixture-text");
+  ASSERT_NO_FATAL_FAILURE(WriteWeights(3));
+  ASSERT_EQ(
+      Read(Send(active_decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+      0u);
+  WaitModelState("fixture-text", R"("registration":"ready")");
+  const std::string metrics_mutated = Read(Send("", "", "/metrics", "GET"));
+  uint64_t mutated_entries = 99;
+  ASSERT_TRUE(ParseMetricValue(metrics_mutated,
+                               "loom_serve_model_prefix_disk_entries",
+                               "fixture-text", &mutated_entries));
+  EXPECT_EQ(mutated_entries, 0u);
+  const std::string mutated_resp =
+      Read(Send(Request(Message("user", prompt2), 2)));
+  EXPECT_EQ(mutated_resp.find("HTTP/1.1 200"), 0u);
+  EXPECT_NE(mutated_resp.find("\"cached_tokens\":0}"), std::string::npos)
+      << mutated_resp;
+}
+
+TEST_F(RegisteredPrefixServiceTest,
+       PerDeploymentPrefixCacheJsonOverridesWorkEndToEnd) {
+  iree::testing::TempFilePath marker("loom-reg-prefix-override", ".dir");
+  const std::filesystem::path cache_dir = marker.path();
+  marker.Remove();
+  std::filesystem::create_directories(cache_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{cache_dir};
+
+  // Start managed server with NO global prefix_cache_dir.
+  StartManaged();
+  const std::string overrides =
+      R"(,"prefix_cache_capacity":2,"prefix_cache_dir":")" +
+      cache_dir.string() +
+      R"(","prefix_cache_max_bytes":16777216,"prefix_cache_min_tokens":16,"prefix_cache_min_delta_tokens":16)";
+  const std::string decl =
+      Declaration("fixture-text", directory_, "open", overrides);
+  ASSERT_EQ(Read(Send(decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+            0u);
+  const std::string decl2 =
+      Declaration("fixture-text-2", directory_, "open", overrides);
+  ASSERT_EQ(Read(Send(decl2, "", "/v1/models/register")).find("HTTP/1.1 202"),
+            0u);
+  WaitModelState("fixture-text", R"("registration":"ready")");
+  WaitModelState("fixture-text-2", R"("registration":"ready")");
+
+  const std::string prompt = std::string(36, 'a') + "bx";
+  ExpectResponse(Read(Send(Request(Message("user", prompt), 2))), prompt, 2, 0);
+  const std::string metrics = WaitForMetricAtLeast(
+      "loom_serve_model_prefix_disk_writes_total", "fixture-text", 1);
+  uint64_t writes = 0, entries = 0, bytes = 0, m2_entries = 99;
+  ASSERT_TRUE(ParseMetricValue(metrics,
+                               "loom_serve_model_prefix_disk_writes_total",
+                               "fixture-text", &writes));
+  ASSERT_TRUE(ParseMetricValue(metrics,
+                               "loom_serve_model_prefix_disk_entries",
+                               "fixture-text", &entries));
+  ASSERT_TRUE(ParseMetricValue(metrics, "loom_serve_model_prefix_disk_bytes",
+                               "fixture-text", &bytes));
+  ASSERT_TRUE(ParseMetricValue(metrics, "loom_serve_model_prefix_disk_entries",
+                               "fixture-text-2", &m2_entries));
+  EXPECT_GE(writes, 1u);
+  EXPECT_GE(entries, 1u);
+  EXPECT_GT(bytes, 0u);
+  // Every Prometheus family header must appear exactly once even with 2 active
+  // models.
+  const std::string help_line =
+      "# HELP loom_serve_model_prefix_disk_writes_total ";
+  const size_t first_help = metrics.find(help_line);
+  ASSERT_NE(first_help, std::string::npos);
+  EXPECT_EQ(metrics.find(help_line, first_help + 1), std::string::npos)
+      << metrics;
+  const std::string type_line =
+      "# TYPE loom_serve_model_prefix_disk_writes_total counter\n";
+  const size_t first_type = metrics.find(type_line);
+  ASSERT_NE(first_type, std::string::npos);
+  EXPECT_EQ(metrics.find(type_line, first_type + 1), std::string::npos)
+      << metrics;
 }
 
 TEST_P(PrefixCaptureRetirementTest,

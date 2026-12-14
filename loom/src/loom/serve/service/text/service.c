@@ -16,6 +16,7 @@
 #include "loom/runtime/host/host.h"
 #include "loom/runtime/host/readiness.h"
 #include "loom/runtime/storage/snapshot.h"
+#include "loom/runtime/telemetry/sample.h"
 #include "loom/runtime/wake.h"
 #include "loom/serve/media/digest.h"
 #include "loom/serve/media/image_codec.h"
@@ -1825,7 +1826,36 @@ static iree_status_t loom_serve_text_open_checkpoint(
 static iree_status_t loom_serve_text_sample(
     void* self, loom_runtime_telemetry_sample_sink_t sink) {
   loom_serve_text_service_t* service = self;
-  return loom_serve_text_heartbeat_sample(&service->heartbeat, sink);
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_heartbeat_sample(&service->heartbeat, sink));
+  if (!service->prefix_disk.store) {
+    return iree_ok_status();
+  }
+  loom_serve_text_prefix_disk_stats_t stats = {0};
+  loom_serve_text_prefix_disk_store_stats(service->prefix_disk.store, &stats);
+  static const loom_runtime_telemetry_metric_t fields[] = {
+      {"prefix_disk_hits", "hits", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_misses", "misses", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_writes", "writes", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_writes_dropped", "writes", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_evictions", "evictions", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_errors", "errors", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_read_bytes", "bytes", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_write_bytes", "bytes", LOOM_RUNTIME_TELEMETRY_COUNTER},
+      {"prefix_disk_entries", "entries", LOOM_RUNTIME_TELEMETRY_GAUGE},
+      {"prefix_disk_bytes", "bytes", LOOM_RUNTIME_TELEMETRY_GAUGE},
+  };
+  const uint64_t values[] = {
+      stats.hits,         stats.misses,         stats.writes,
+      stats.writes_dropped, stats.evictions,    stats.errors,
+      stats.read_bytes,   stats.write_bytes,    stats.entry_count,
+      stats.stored_bytes,
+  };
+  _Static_assert(IREE_ARRAYSIZE(fields) == IREE_ARRAYSIZE(values),
+                 "one value per prefix_disk field");
+  static const loom_runtime_telemetry_topic_t topic = {
+      "prefix_disk", 1, IREE_ARRAYSIZE(fields), fields};
+  return sink.emit(sink.self, &topic, values);
 }
 
 static loom_service_snapshot_t loom_serve_text_snapshot(void* self) {

@@ -6,6 +6,20 @@
 
 #include "loom/serve/server/model_registration.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(IREE_PLATFORM_WINDOWS)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif  // !IREE_PLATFORM_WINDOWS
+
+#include "iree/base/internal/path.h"
+#include "loom/model/card.h"
+#include "loom/runtime/program/sources.h"
 #include "loom/runtime/storage/memory.h"
 #include "loom/runtime/wake.h"
 #include "loom/serve/service/finite/http.h"
@@ -24,6 +38,8 @@
 #include "loom/service/finite/model.h"
 #include "loom/service/finite/registration.h"
 #include "loom/service/finite/service.h"
+#include "loom/util/digest.h"
+#include "loomc/source.h"
 
 static loom_serve_registration_parameters_t
 loom_serve_registration_prepared_parameters(
@@ -750,7 +766,7 @@ static iree_status_t loom_serve_text_registration_prepare(
     const loom_serve_text_configuration_t* text = &configuration->text;
     const loom_serve_text_cache_selection_t cache =
         loom_serve_text_model_cache_selection(registration->model);
-    const loom_serve_text_service_options_t options = {
+    loom_serve_text_service_options_t options = {
         .name = configuration->name,
         .image = registration->image,
         .row_count = text->rows,
@@ -765,10 +781,26 @@ static iree_status_t loom_serve_text_registration_prepare(
         .heartbeat_interval = registration->options->heartbeat_interval,
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
-        .continuation_epochs = text->continuation_epochs};
-    status = loom_serve_text_service_allocate(
-        registration->model, &options, registration->stream,
-        registration->host_allocator, &registration->service);
+        .continuation_epochs = text->continuation_epochs,
+        .prefix_disk = loom_serve_text_merge_prefix_disk_options(
+            &registration->options->prefix_disk, text)};
+    if (options.prefix_disk.directory.size && cache.prefix_capacity &&
+        configuration->kind != LOOM_SERVICE_KIND_SEQUENCE) {
+      uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+      loom_serve_text_model_storage_fingerprint(registration->model,
+                                                storage_fingerprint);
+      status = loom_serve_text_compute_model_fingerprint(
+          storage_fingerprint, configuration, registration->host_allocator,
+          options.model_fingerprint);
+      if (iree_status_is_ok(status)) {
+        options.has_model_fingerprint = true;
+      }
+    }
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_text_service_allocate(
+          registration->model, &options, registration->stream,
+          registration->host_allocator, &registration->service);
+    }
   }
   if (iree_status_is_ok(status)) {
     *out_service = loom_serve_text_service_interface(registration->service);
@@ -1044,4 +1076,498 @@ loom_serve_registration_factory_t loom_serve_model_registration_factory(
               loom_runtime_device_group_at(options->device_group, 0))),
       .create = loom_serve_model_registration_create,
       .query_status = loom_serve_model_registration_query_status};
+}
+
+loom_serve_text_prefix_disk_options_t loom_serve_text_merge_prefix_disk_options(
+    const loom_serve_text_prefix_disk_options_t* server_defaults,
+    const loom_serve_text_configuration_t* text) {
+  loom_serve_text_prefix_disk_options_t merged =
+      loom_serve_text_prefix_disk_options_default();
+  if (server_defaults &&
+      (server_defaults->directory.size || server_defaults->max_bytes ||
+       server_defaults->min_tokens || server_defaults->min_delta_tokens ||
+       server_defaults->max_pending_writes)) {
+    merged = *server_defaults;
+    if (merged.max_bytes == 0) {
+      merged.max_bytes = LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MAX_BYTES;
+    }
+    if (merged.max_pending_writes == 0) {
+      merged.max_pending_writes =
+          LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MAX_PENDING_WRITES;
+    }
+  }
+  if (text) {
+    if (text->has_prefix_cache_dir) {
+      merged.directory = text->prefix_cache_dir;
+    }
+    if (text->has_prefix_cache_max_bytes) {
+      merged.max_bytes = text->prefix_cache_max_bytes;
+    }
+    if (text->has_prefix_cache_min_tokens) {
+      merged.min_tokens = text->prefix_cache_min_tokens;
+    }
+    if (text->has_prefix_cache_min_delta_tokens) {
+      merged.min_delta_tokens = text->prefix_cache_min_delta_tokens;
+    }
+  }
+  return merged;
+}
+
+#define LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES ((iree_host_size_t)64 * 1024)
+
+static void loom_fp_update_u64(loom_sha256_state_t* hash, uint64_t value) {
+  uint8_t encoded[8];
+  iree_unaligned_store_le_u64(encoded, value);
+  loom_sha256_update(hash, iree_make_const_byte_span(encoded, sizeof(encoded)));
+}
+
+static void loom_fp_update_bytes(loom_sha256_state_t* hash, const void* data,
+                                 iree_host_size_t size) {
+  loom_fp_update_u64(hash, (uint64_t)size);
+  if (size > 0) {
+    loom_sha256_update(hash, iree_make_const_byte_span(data, size));
+  }
+}
+
+static void loom_fp_update_sv(loom_sha256_state_t* hash,
+                              iree_string_view_t value) {
+  loom_fp_update_bytes(hash, value.data, value.size);
+}
+
+static iree_status_t loom_fp_update_source_file(
+    loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
+    iree_string_view_t locator, iree_allocator_t host_allocator) {
+  if (iree_string_view_is_empty(locator)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  loomc_source_t* source = NULL;
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_sources_open(sources, locator, host_allocator, &source));
+  const loomc_byte_span_t bytes = loomc_source_contents(source);
+  loom_fp_update_u64(hash, 1);
+  loom_fp_update_bytes(hash, bytes.data, bytes.data_length);
+  loomc_source_release(source);
+  return iree_ok_status();
+}
+
+#if !defined(IREE_PLATFORM_WINDOWS)
+static iree_status_t loom_fp_pread_all(int fd, uint64_t offset, void* buffer,
+                                       iree_host_size_t length) {
+  uint8_t* dst = (uint8_t*)buffer;
+  iree_host_size_t remaining = length;
+  uint64_t pos = offset;
+  while (remaining > 0) {
+    const ssize_t n = pread(fd, dst, remaining, (off_t)pos);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return iree_make_status(
+          iree_status_code_from_errno(errno),
+          "failed to read parameter file for model fingerprint");
+    }
+    if (n == 0) {
+      return iree_make_status(
+          IREE_STATUS_DATA_LOSS,
+          "unexpected EOF reading parameter file for model fingerprint");
+    }
+    dst += (iree_host_size_t)n;
+    remaining -= (iree_host_size_t)n;
+    pos += (uint64_t)n;
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t loom_fp_update_parameter_file_resolved(
+    loom_sha256_state_t* hash, const char* resolved_path,
+    iree_allocator_t host_allocator) {
+  int fd = open(resolved_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return iree_make_status(
+        iree_status_code_from_errno(errno),
+        "failed to open parameter file '%s' for model fingerprint",
+        resolved_path);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    const int saved_errno = errno;
+    close(fd);
+    return iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to stat parameter file '%s' for model fingerprint",
+        resolved_path);
+  }
+  if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+    close(fd);
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "parameter path '%s' is not a regular file", resolved_path);
+  }
+  const uint64_t file_size = (uint64_t)st.st_size;
+  const iree_host_size_t window =
+      file_size < LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES
+          ? (iree_host_size_t)file_size
+          : LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES;
+  loom_sha256_t head_digest = {{0}};
+  loom_sha256_t tail_digest = {{0}};
+  iree_status_t status = iree_ok_status();
+  if (window == 0) {
+    loom_sha256_compute(iree_const_byte_span_empty(), &head_digest);
+    tail_digest = head_digest;
+  } else {
+    void* scratch = NULL;
+    status = iree_allocator_malloc(host_allocator, window, &scratch);
+    if (iree_status_is_ok(status)) {
+      status = loom_fp_pread_all(fd, 0, scratch, window);
+    }
+    if (iree_status_is_ok(status)) {
+      loom_sha256_compute(iree_make_const_byte_span(scratch, window),
+                          &head_digest);
+      if (file_size <= LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES) {
+        tail_digest = head_digest;
+      } else {
+        status = loom_fp_pread_all(fd, file_size - window, scratch, window);
+        if (iree_status_is_ok(status)) {
+          loom_sha256_compute(iree_make_const_byte_span(scratch, window),
+                              &tail_digest);
+        }
+      }
+    }
+    iree_allocator_free(host_allocator, scratch);
+  }
+  close(fd);
+  if (!iree_status_is_ok(status)) {
+    return status;
+  }
+  iree_string_view_t dirname = iree_string_view_empty();
+  iree_string_view_t basename = iree_string_view_empty();
+  iree_file_path_split(iree_make_cstring_view(resolved_path), &dirname,
+                       &basename);
+  loom_fp_update_u64(hash, 1);
+  loom_fp_update_sv(hash, basename);
+  loom_fp_update_u64(hash, file_size);
+  loom_sha256_update(
+      hash, iree_make_const_byte_span(head_digest.bytes, sizeof(head_digest)));
+  loom_sha256_update(
+      hash, iree_make_const_byte_span(tail_digest.bytes, sizeof(tail_digest)));
+  return iree_ok_status();
+}
+
+static int loom_fp_compare_cstrings(const void* lhs, const void* rhs) {
+  const char* const* a = (const char* const*)lhs;
+  const char* const* b = (const char* const*)rhs;
+  return strcmp(*a, *b);
+}
+
+static iree_status_t loom_fp_update_assets_path(
+    loom_sha256_state_t* hash, iree_string_view_t base_directory,
+    iree_string_view_t locator, iree_allocator_t host_allocator) {
+  if (iree_string_view_is_empty(locator)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  if (iree_string_view_is_empty(base_directory) &&
+      !loom_runtime_path_is_absolute(locator)) {
+    // Package-relative asset directory without a filesystem base.
+    loom_fp_update_u64(hash, 3);
+    loom_fp_update_sv(hash, locator);
+    return iree_ok_status();
+  }
+  char* resolved = NULL;
+  IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(base_directory, locator,
+                                                 host_allocator, &resolved));
+  struct stat st;
+  if (stat(resolved, &st) != 0) {
+    const int saved_errno = errno;
+    iree_status_t status = iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to stat asset path '%s' for model fingerprint", resolved);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (S_ISREG(st.st_mode)) {
+    loom_fp_update_u64(hash, 1);
+    iree_status_t status =
+        loom_fp_update_parameter_file_resolved(hash, resolved, host_allocator);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    iree_allocator_free(host_allocator, resolved);
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "asset path is neither regular file nor directory");
+  }
+  DIR* dir = opendir(resolved);
+  if (!dir) {
+    const int saved_errno = errno;
+    iree_status_t status = iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to open asset directory '%s' for model fingerprint", resolved);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  char** names = NULL;
+  iree_host_size_t count = 0;
+  iree_host_size_t capacity = 0;
+  iree_status_t status = iree_ok_status();
+  for (;;) {
+    errno = 0;
+    struct dirent* entry = readdir(dir);
+    if (!entry) {
+      if (errno != 0) {
+        status = iree_make_status(
+            iree_status_code_from_errno(errno),
+            "failed to read asset directory '%s' for model fingerprint",
+            resolved);
+      }
+      break;
+    }
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+    char* child_path = NULL;
+    status = iree_file_path_join(iree_make_cstring_view(resolved),
+                                 iree_make_cstring_view(entry->d_name),
+                                 host_allocator, &child_path);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    struct stat child_st;
+    const bool is_reg =
+        stat(child_path, &child_st) == 0 && S_ISREG(child_st.st_mode);
+    iree_allocator_free(host_allocator, child_path);
+    if (!is_reg) {
+      continue;
+    }
+    if (count == capacity) {
+      const iree_host_size_t new_capacity = capacity ? capacity * 2 : 16;
+      char** grown = NULL;
+      status = iree_allocator_malloc_array(host_allocator, new_capacity,
+                                           sizeof(*grown), (void**)&grown);
+      if (!iree_status_is_ok(status)) {
+        break;
+      }
+      if (count) {
+        memcpy(grown, names, count * sizeof(*names));
+      }
+      iree_allocator_free(host_allocator, names);
+      names = grown;
+      capacity = new_capacity;
+    }
+    char* name_copy = NULL;
+    const iree_host_size_t name_len = strlen(entry->d_name);
+    status = iree_allocator_malloc(host_allocator, name_len + 1,
+                                   (void**)&name_copy);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    memcpy(name_copy, entry->d_name, name_len + 1);
+    names[count++] = name_copy;
+  }
+  closedir(dir);
+  if (iree_status_is_ok(status)) {
+    if (count > 1) {
+      qsort(names, count, sizeof(*names), loom_fp_compare_cstrings);
+    }
+    loom_fp_update_u64(hash, 2);
+    loom_fp_update_u64(hash, (uint64_t)count);
+    for (iree_host_size_t i = 0; i < count && iree_status_is_ok(status); ++i) {
+      char* child_path = NULL;
+      status = iree_file_path_join(iree_make_cstring_view(resolved),
+                                   iree_make_cstring_view(names[i]),
+                                   host_allocator, &child_path);
+      if (iree_status_is_ok(status)) {
+        status = loom_fp_update_parameter_file_resolved(hash, child_path,
+                                                        host_allocator);
+      }
+      iree_allocator_free(host_allocator, child_path);
+    }
+  }
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    iree_allocator_free(host_allocator, names[i]);
+  }
+  iree_allocator_free(host_allocator, names);
+  iree_allocator_free(host_allocator, resolved);
+  return status;
+}
+#else
+static iree_status_t loom_fp_update_parameter_file_resolved(
+    loom_sha256_state_t* hash, const char* resolved_path,
+    iree_allocator_t host_allocator) {
+  (void)hash;
+  (void)resolved_path;
+  (void)host_allocator;
+  return iree_make_status(
+      IREE_STATUS_UNIMPLEMENTED,
+      "persistent prefix disk cache fingerprinting requires POSIX");
+}
+
+static iree_status_t loom_fp_update_assets_path(
+    loom_sha256_state_t* hash, iree_string_view_t base_directory,
+    iree_string_view_t locator, iree_allocator_t host_allocator) {
+  (void)hash;
+  (void)base_directory;
+  (void)locator;
+  (void)host_allocator;
+  return iree_make_status(
+      IREE_STATUS_UNIMPLEMENTED,
+      "persistent prefix disk cache fingerprinting requires POSIX");
+}
+#endif  // !IREE_PLATFORM_WINDOWS
+
+static iree_status_t loom_fp_update_parameter_file(
+    loom_sha256_state_t* hash, iree_string_view_t base_directory,
+    iree_string_view_t locator, iree_allocator_t host_allocator) {
+  if (iree_string_view_is_empty(locator)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  char* resolved = NULL;
+  IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(base_directory, locator,
+                                                 host_allocator, &resolved));
+  iree_status_t status =
+      loom_fp_update_parameter_file_resolved(hash, resolved, host_allocator);
+  iree_allocator_free(host_allocator, resolved);
+  return status;
+}
+
+static iree_status_t loom_fp_update_card_providers(
+    loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
+    loom_model_provider_list_t providers, iree_allocator_t host_allocator) {
+  loom_fp_update_u64(hash, (uint64_t)providers.count);
+  for (iree_host_size_t i = 0; i < providers.count; ++i) {
+    const loom_model_provider_t* provider = &providers.values[i];
+    IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+        hash, sources, provider->file.path, host_allocator));
+    loom_fp_update_sv(hash, provider->file.format);
+    loom_fp_update_u64(hash, (uint64_t)provider->options.count);
+    for (iree_host_size_t j = 0; j < provider->options.count; ++j) {
+      loom_fp_update_sv(hash, provider->options.values[j]);
+    }
+    loom_fp_update_u64(hash, (uint64_t)provider->data.count);
+    for (iree_host_size_t j = 0; j < provider->data.count; ++j) {
+      IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+          hash, sources, provider->data.values[j].path, host_allocator));
+      loom_fp_update_sv(hash, provider->data.values[j].format);
+    }
+  }
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_compute_model_fingerprint(
+    const uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES],
+    const loom_serve_model_configuration_t* configuration,
+    iree_allocator_t host_allocator,
+    uint8_t out_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES]) {
+  if (!storage_fingerprint || !configuration || !out_fingerprint) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "model fingerprint inputs must be non-null");
+  }
+  const loom_serve_text_configuration_t* text = &configuration->text;
+  const loom_runtime_sources_t* sources = &configuration->sources;
+
+  loom_sha256_state_t hash;
+  loom_sha256_initialize(&hash);
+
+  // 1. Versioned domain separator.
+  loom_fp_update_sv(&hash, IREE_SV("loom.text.model_fingerprint.v1"));
+
+  // 2. Storage geometry fingerprint (KV/recurrent/carry layout).
+  loom_sha256_update(
+      &hash, iree_make_const_byte_span(
+                 storage_fingerprint, LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES));
+
+  // 3. Structural text config fields & deployment options JSON.
+  loom_fp_update_u64(&hash, (uint64_t)configuration->kind);
+  loom_fp_update_u64(&hash, (uint64_t)text->context_capacity);
+  loom_fp_update_u64(&hash, (uint64_t)text->draft_depth);
+  loom_fp_update_sv(&hash, configuration->options);
+
+  // 4. Direct program & source provider inputs.
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
+                                                  sources->prepare,
+                                                  host_allocator));
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
+                                                  sources->control,
+                                                  host_allocator));
+  loom_fp_update_u64(&hash, (uint64_t)sources->count);
+  for (iree_host_size_t i = 0; i < sources->count; ++i) {
+    IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+        &hash, sources, sources->values[i], host_allocator));
+  }
+
+  // 5. Direct tokenizer file.
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
+                                                  text->tokenizer,
+                                                  host_allocator));
+
+  // 6. Direct weights / parameter file (basename + size + head/tail 64 KiB).
+  IREE_RETURN_IF_ERROR(loom_fp_update_parameter_file(
+      &hash, sources->base_directory, text->weights, host_allocator));
+
+  // 7. Resolved model card selection (when card-backed).
+  if (sources->card) {
+    const loom_model_selection_t* selection =
+        loom_model_card_selection(sources->card);
+    loom_fp_update_u64(&hash, 1);
+    loom_fp_update_sv(&hash, selection->kind);
+    loom_fp_update_u64(&hash, (uint64_t)selection->version);
+    loom_fp_update_sv(&hash, selection->config);
+    IREE_RETURN_IF_ERROR(loom_fp_update_card_providers(
+        &hash, sources, selection->inputs, host_allocator));
+    IREE_RETURN_IF_ERROR(loom_fp_update_card_providers(
+        &hash, sources, selection->libraries, host_allocator));
+    loom_fp_update_u64(&hash, (uint64_t)selection->tokenizer_count);
+    for (iree_host_size_t i = 0; i < selection->tokenizer_count; ++i) {
+      const loom_model_tokenizer_t* tok = &selection->tokenizers[i];
+      loom_fp_update_sv(&hash, tok->name);
+      loom_fp_update_sv(&hash, tok->file.format);
+      IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+          &hash, sources, tok->file.path, host_allocator));
+    }
+    loom_fp_update_u64(&hash, (uint64_t)selection->parameter_count);
+    for (iree_host_size_t i = 0; i < selection->parameter_count; ++i) {
+      const loom_model_parameter_t* param = &selection->parameters[i];
+      loom_fp_update_sv(&hash, param->scope);
+      loom_fp_update_u64(&hash, (uint64_t)param->files.count);
+      for (iree_host_size_t j = 0; j < param->files.count; ++j) {
+        loom_fp_update_sv(&hash, param->files.values[j].format);
+        IREE_RETURN_IF_ERROR(loom_fp_update_parameter_file(
+            &hash, sources->base_directory, param->files.values[j].path,
+            host_allocator));
+      }
+    }
+  } else {
+    loom_fp_update_u64(&hash, 0);
+  }
+
+  // 8. Optional vision image component.
+  const bool has_image =
+      text->image.contract != NULL || text->image.prepare.size > 0;
+  loom_fp_update_u64(&hash, has_image ? 1 : 0);
+  if (has_image) {
+    loom_fp_update_sv(&hash, text->image.options);
+    if (text->image.contract) {
+      loom_fp_update_u64(&hash, 1);
+      loom_fp_update_sv(&hash, text->image.contract->name);
+      loom_fp_update_sv(&hash, text->image.contract->export_prefix);
+      loom_fp_update_u64(&hash, (uint64_t)text->image.contract->version);
+      loom_fp_update_sv(&hash, text->image.contract->options);
+    } else {
+      loom_fp_update_u64(&hash, 0);
+    }
+    IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+        &hash, sources, text->image.prepare, host_allocator));
+    IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+        &hash, sources, text->image.control, host_allocator));
+    IREE_RETURN_IF_ERROR(loom_fp_update_assets_path(
+        &hash, sources->base_directory, text->image.assets, host_allocator));
+  }
+
+  loom_sha256_t digest = {{0}};
+  loom_sha256_finalize(&hash, &digest);
+  memcpy(out_fingerprint, digest.bytes,
+         LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES);
+  return iree_ok_status();
 }

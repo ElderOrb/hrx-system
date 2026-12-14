@@ -1019,4 +1019,211 @@ TEST_F(ConfigurationTest,
   }
 }
 
+TEST_F(ConfigurationTest, TextPrefixDiskDefaultsAreUnset) {
+  IREE_ASSERT_OK(Parse(Text()));
+  EXPECT_FALSE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(model_.text.prefix_cache_dir.size, 0u);
+  EXPECT_FALSE(model_.text.has_prefix_cache_max_bytes);
+  EXPECT_EQ(model_.text.prefix_cache_max_bytes, 0u);
+  EXPECT_FALSE(model_.text.has_prefix_cache_min_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_tokens, 0u);
+  EXPECT_FALSE(model_.text.has_prefix_cache_min_delta_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_delta_tokens, 0u);
+}
+
+TEST_F(ConfigurationTest, TextPrefixDiskOverridesParseAndResolvePaths) {
+  // Absolute path + numeric overrides (including > 32-bit max_bytes and zero
+  // min_tokens / min_delta_tokens).
+  IREE_ASSERT_OK(Parse(Text(
+      R"(,"prefix_cache_dir":"/nvme/prefix-cache","prefix_cache_max_bytes":68719476736,"prefix_cache_min_tokens":0,"prefix_cache_min_delta_tokens":0)")));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "/nvme/prefix-cache");
+  EXPECT_TRUE(model_.text.has_prefix_cache_max_bytes);
+  EXPECT_EQ(model_.text.prefix_cache_max_bytes, UINT64_C(68719476736));
+  EXPECT_TRUE(model_.text.has_prefix_cache_min_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_tokens, 0u);
+  EXPECT_TRUE(model_.text.has_prefix_cache_min_delta_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_delta_tokens, 0u);
+
+  // Relative path resolves against document_directory / base_directory.
+  IREE_ASSERT_OK(Parse(Text(
+      R"(,"prefix_cache_dir":"cache/sub","prefix_cache_min_tokens":4096,"prefix_cache_min_delta_tokens":512)")));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "models/local/cache/sub");
+  EXPECT_TRUE(model_.text.has_prefix_cache_min_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_tokens, 4096u);
+  EXPECT_TRUE(model_.text.has_prefix_cache_min_delta_tokens);
+  EXPECT_EQ(model_.text.prefix_cache_min_delta_tokens, 512u);
+
+  // Explicit base_directory overrides document_directory for relative dir.
+  IREE_ASSERT_OK(Parse(Document(
+      "text",
+      R"(,"weights":"model.gguf","tokenizer":"tokenizer.json","prefix_cache_dir":"nvme_sub")",
+      R"(,"base_directory":"/srv/models")")));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "/srv/models/nvme_sub");
+
+  // Empty string explicitly disables persistent disk caching for this model,
+  // even on HTTP registration without a base_directory.
+  IREE_ASSERT_OK(Parse(
+      R"({"name":"text","definition":{"kind":"text","prepare":"/p","control":"/c","sources":["/s"],"weights":"/w","tokenizer":"/t","prefix_cache_dir":""}})",
+      {}));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(model_.text.prefix_cache_dir.size, 0u);
+  EXPECT_EQ(model_.text.prefix_cache_dir.data, nullptr);
+
+  // Absolute prefix_cache_dir is accepted on HTTP registration without base.
+  IREE_ASSERT_OK(Parse(
+      R"({"name":"text","definition":{"kind":"text","prepare":"/p","control":"/c","sources":["/s"],"weights":"/w","tokenizer":"/t","prefix_cache_dir":"/nvme/cache"}})",
+      {}));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "/nvme/cache");
+
+  // Relative prefix_cache_dir without base_directory rejects (HTTP JSON and
+  // HTTP multipart package).
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse(
+          R"({"name":"text","definition":{"kind":"text","prepare":"/p","control":"/c","sources":["/s"],"weights":"/w","tokenizer":"/t","prefix_cache_dir":"relative_cache"}})",
+          {}));
+  EXPECT_EQ(model_.text.prefix_cache_dir.data, nullptr);
+
+  loom_runtime_package_t* package = nullptr;
+  IREE_ASSERT_OK(loom_runtime_package_create(
+      IREE_SV("model.json"), 0, nullptr, iree_allocator_system(), &package));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      Parse(
+          Document(
+              "text",
+              R"(,"weights":"/files/model.gguf","tokenizer":"tokenizer.json","prefix_cache_dir":"rel_cache")"),
+          {}, package));
+  // Package without base_directory still accepts absolute or empty dir.
+  IREE_ASSERT_OK(Parse(
+      Document(
+          "text",
+          R"(,"weights":"/files/model.gguf","tokenizer":"tokenizer.json","prefix_cache_dir":"/abs/cache")"),
+      {}, package));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "/abs/cache");
+  IREE_ASSERT_OK(Parse(
+      Document(
+          "text",
+          R"(,"weights":"/files/model.gguf","tokenizer":"tokenizer.json","prefix_cache_dir":"")"),
+      {}, package));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(model_.text.prefix_cache_dir.size, 0u);
+  loom_runtime_package_release(package);
+}
+
+TEST_F(ConfigurationTest, TextPrefixDiskRejectsInvalidValuesAndOtherKinds) {
+  for (const char* field : {
+           R"(,"prefix_cache_dir":null)",
+           R"(,"prefix_cache_dir":123)",
+           R"(,"prefix_cache_dir":"bad\u0000path")",
+           R"(,"prefix_cache_dir":"","prefix_cache_dir":"/tmp")",
+           R"(,"prefix_cache_max_bytes":0)",
+           R"(,"prefix_cache_max_bytes":-1)",
+           R"(,"prefix_cache_max_bytes":1.5)",
+           R"(,"prefix_cache_max_bytes":"64gib")",
+           R"(,"prefix_cache_max_bytes":18446744073709551616)",
+           R"(,"prefix_cache_min_tokens":-1)",
+           R"(,"prefix_cache_min_tokens":1.5)",
+           R"(,"prefix_cache_min_tokens":"2048")",
+           R"(,"prefix_cache_min_tokens":18446744073709551616)",
+           R"(,"prefix_cache_min_delta_tokens":-1)",
+           R"(,"prefix_cache_min_delta_tokens":1.5)",
+           R"(,"prefix_cache_min_delta_tokens":"1024")",
+           R"(,"prefix_cache_min_delta_tokens":18446744073709551616)",
+       }) {
+    SCOPED_TRACE(field);
+    iree::Status status(Parse(Text(field)));
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(model_.text.prefix_cache_dir.data, nullptr);
+  }
+
+  for (const char* field : {
+           R"(,"prefix_cache_dir":"/tmp/cache")",
+           R"(,"prefix_cache_max_bytes":1024)",
+           R"(,"prefix_cache_min_tokens":64)",
+           R"(,"prefix_cache_min_delta_tokens":32)",
+       }) {
+    SCOPED_TRACE(field);
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        Parse(Document("sequence",
+                       std::string(R"(,"weights":"model.irpa")") + field)));
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Parse(Image(field)));
+    for (const char* kind :
+         {"embedding", "decision", "speech", "recognition", "activity"}) {
+      IREE_EXPECT_STATUS_IS(
+          IREE_STATUS_INVALID_ARGUMENT,
+          Parse(Document(kind, std::string(R"(,"assets":".")") + field)));
+    }
+  }
+
+  // Portable model cards cannot hardcode a machine-local prefix_cache_dir.
+  auto card_json = Card("text", 2);
+  card_json.insert(card_json.find("\"pending_requests\""),
+                   R"("prefix_cache_dir":"/nvme/cache",)");
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Load(card_json));
+}
+
+TEST_F(ConfigurationTest, TextPrefixDiskOverridesSurviveCardResolution) {
+  const std::string card_json = Card("text", 2);
+  const loom_runtime_package_file_t file = {
+      IREE_SV("deployment/cards/model.json"),
+      iree_make_const_byte_span(card_json.data(), card_json.size())};
+  loom_runtime_package_t* package = nullptr;
+  IREE_ASSERT_OK(loom_runtime_package_create(
+      IREE_SV("deployment/serve.json"), 1, &file, iree_allocator_system(),
+      &package));
+
+  // Relative prefix_cache_dir must resolve against the deployment's
+  // base_directory (/deploy/root), NOT the card's subdirectory
+  // (/deploy/root/cards).
+  const std::string deployment = R"({
+    "name":"resolved-text",
+    "model":{"path":"cards/model.json","preset":"interactive"},
+    "base_directory":"/deploy/root",
+    "definition":{
+      "kind":"text",
+      "prefix_cache_dir":"local_nvme",
+      "prefix_cache_max_bytes":8589934592,
+      "prefix_cache_min_tokens":512,
+      "prefix_cache_min_delta_tokens":256
+    }
+  })";
+  IREE_ASSERT_OK(Parse(deployment, {}, package));
+  EXPECT_TRUE(model_.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(model_.text.prefix_cache_dir), "/deploy/root/local_nvme");
+
+  loom_serve_model_configuration_t resolved = {};
+  IREE_ASSERT_OK(loom_serve_model_configuration_resolve(
+      &model_, iree_allocator_system(), &resolved));
+  EXPECT_TRUE(resolved.text.has_prefix_cache_dir);
+  EXPECT_EQ(String(resolved.text.prefix_cache_dir), "/deploy/root/local_nvme");
+  EXPECT_TRUE(resolved.text.has_prefix_cache_max_bytes);
+  EXPECT_EQ(resolved.text.prefix_cache_max_bytes, UINT64_C(8589934592));
+  EXPECT_TRUE(resolved.text.has_prefix_cache_min_tokens);
+  EXPECT_EQ(resolved.text.prefix_cache_min_tokens, 512u);
+  EXPECT_TRUE(resolved.text.has_prefix_cache_min_delta_tokens);
+  EXPECT_EQ(resolved.text.prefix_cache_min_delta_tokens, 256u);
+  loom_serve_model_configuration_deinitialize(&resolved);
+
+  // Empty string disable override must also survive card resolution.
+  const std::string disabled_deployment = R"({
+    "name":"disabled-text",
+    "model":{"path":"cards/model.json","preset":"interactive"},
+    "definition":{"kind":"text","prefix_cache_dir":""}
+  })";
+  IREE_ASSERT_OK(Parse(disabled_deployment, {}, package));
+  IREE_ASSERT_OK(loom_serve_model_configuration_resolve(
+      &model_, iree_allocator_system(), &resolved));
+  EXPECT_TRUE(resolved.text.has_prefix_cache_dir);
+  EXPECT_EQ(resolved.text.prefix_cache_dir.size, 0u);
+  loom_serve_model_configuration_deinitialize(&resolved);
+  loom_runtime_package_release(package);
+}
+
 }  // namespace

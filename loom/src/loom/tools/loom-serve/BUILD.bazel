@@ -27,6 +27,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/host",
         "//loom/src/loom/serve/server:device_configuration",
+        "//loom/src/loom/serve/service/text:prefix_disk_store",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:json",
         "//runtime/src/iree/base/internal:path",
@@ -44,6 +45,7 @@ loom_cc_test(
     deps = [
         ":options",
         "//loom/src/loom/serve/server:device_configuration",
+        "//loom/src/loom/serve/service/text:prefix_disk_store",
         "//runtime/src/iree/base",
         "//runtime/src/iree/io:file_handle",
         "//runtime/src/iree/testing:gtest",
@@ -122,6 +124,7 @@ loom_cc_library(
         "//loom/src/loom/serve/server:model_registration",
         "//loom/src/loom/serve/server:registry",
         "//loom/src/loom/serve/server:router",
+        "//loom/src/loom/serve/service/text:prefix_disk_store",
         "//loom/src/loom/serve/transport/http:listener",
         "//loom/src/loom/serve/transport/http:server",
         "//loom/src/loom/tooling/cli:help",

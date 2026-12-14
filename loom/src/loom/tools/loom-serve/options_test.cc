@@ -12,6 +12,7 @@
 #include "iree/testing/status_matchers.h"
 #include "iree/testing/temp_file.h"
 #include "loom/serve/server/device_configuration.h"
+#include "loom/serve/service/text/prefix_disk_store.h"
 
 namespace {
 
@@ -266,6 +267,139 @@ TEST_F(DeviceConfigurationOptionsTest,
   ASSERT_EQ(configuration_.pool_count, 1u);
   EXPECT_FALSE(configuration_.pools[0].options.elastic);
   EXPECT_EQ(configuration_.pools[0].options.memory_limit, 0u);
+}
+
+loom_serve_prefix_disk_flag_values_t DefaultPrefixDiskFlags() {
+  return {
+      .dir = iree_string_view_empty(),
+      .max_bytes = -1,
+      .min_tokens = -1,
+      .min_delta_tokens = -1,
+      .env_dir = iree_string_view_empty(),
+      .env_max_bytes = iree_string_view_empty(),
+      .env_min_tokens = iree_string_view_empty(),
+      .env_min_delta_tokens = iree_string_view_empty(),
+  };
+}
+
+TEST(PrefixDiskOptionsTest, DefaultsWhenFlagsAndEnvAreUnset) {
+  const auto values = DefaultPrefixDiskFlags();
+  loom_serve_text_prefix_disk_options_t options = {};
+  IREE_ASSERT_OK(loom_serve_prefix_disk_resolve_options(&values, &options));
+  EXPECT_EQ(options.directory.size, 0u);
+  EXPECT_EQ(options.max_bytes, LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MAX_BYTES);
+  EXPECT_EQ(options.min_tokens,
+            LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MIN_TOKENS);
+  EXPECT_EQ(options.min_delta_tokens,
+            LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MIN_DELTA_TOKENS);
+  EXPECT_EQ(options.max_pending_writes,
+            LOOM_SERVE_TEXT_PREFIX_DISK_DEFAULT_MAX_PENDING_WRITES);
+}
+
+TEST(PrefixDiskOptionsTest, EnvFallbacksApplyWhenFlagsAreUnset) {
+  auto values = DefaultPrefixDiskFlags();
+  values.env_dir = IREE_SV("/nvme/loom-cache");
+  values.env_max_bytes = IREE_SV("1099511627776");
+  values.env_min_tokens = IREE_SV("4096");
+  values.env_min_delta_tokens = IREE_SV("512");
+  loom_serve_text_prefix_disk_options_t options = {};
+  IREE_ASSERT_OK(loom_serve_prefix_disk_resolve_options(&values, &options));
+  EXPECT_EQ(std::string(options.directory.data, options.directory.size),
+            "/nvme/loom-cache");
+  EXPECT_EQ(options.max_bytes, UINT64_C(1099511627776));
+  EXPECT_EQ(options.min_tokens, 4096u);
+  EXPECT_EQ(options.min_delta_tokens, 512u);
+
+  // Zero is valid for min_tokens and min_delta_tokens via env.
+  values.env_min_tokens = IREE_SV("0");
+  values.env_min_delta_tokens = IREE_SV("0");
+  IREE_ASSERT_OK(loom_serve_prefix_disk_resolve_options(&values, &options));
+  EXPECT_EQ(options.min_tokens, 0u);
+  EXPECT_EQ(options.min_delta_tokens, 0u);
+}
+
+TEST(PrefixDiskOptionsTest, CliFlagsOverrideEnvIncludingExplicitZero) {
+  auto values = DefaultPrefixDiskFlags();
+  values.dir = IREE_SV("/cli/cache");
+  values.max_bytes = INT64_C(17179869184);
+  values.min_tokens = 0;
+  values.min_delta_tokens = 0;
+  values.env_dir = IREE_SV("/env/cache");
+  values.env_max_bytes = IREE_SV("68719476736");
+  values.env_min_tokens = IREE_SV("4096");
+  values.env_min_delta_tokens = IREE_SV("2048");
+  loom_serve_text_prefix_disk_options_t options = {};
+  IREE_ASSERT_OK(loom_serve_prefix_disk_resolve_options(&values, &options));
+  EXPECT_EQ(std::string(options.directory.data, options.directory.size),
+            "/cli/cache");
+  EXPECT_EQ(options.max_bytes, UINT64_C(17179869184));
+  EXPECT_EQ(options.min_tokens, 0u);
+  EXPECT_EQ(options.min_delta_tokens, 0u);
+}
+
+TEST(PrefixDiskOptionsTest, RejectsInvalidFlagValues) {
+  {
+    auto values = DefaultPrefixDiskFlags();
+    values.max_bytes = 0;
+    loom_serve_text_prefix_disk_options_t options = {};
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_prefix_disk_resolve_options(&values, &options));
+  }
+  {
+    auto values = DefaultPrefixDiskFlags();
+    values.max_bytes = -2;
+    loom_serve_text_prefix_disk_options_t options = {};
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_prefix_disk_resolve_options(&values, &options));
+  }
+  {
+    auto values = DefaultPrefixDiskFlags();
+    values.min_tokens = -2;
+    loom_serve_text_prefix_disk_options_t options = {};
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_prefix_disk_resolve_options(&values, &options));
+  }
+  {
+    auto values = DefaultPrefixDiskFlags();
+    values.min_delta_tokens = -2;
+    loom_serve_text_prefix_disk_options_t options = {};
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_prefix_disk_resolve_options(&values, &options));
+  }
+}
+
+TEST(PrefixDiskOptionsTest, RejectsInvalidEnvValues) {
+  for (const char* bad : {"0", "-1", "+10", " 10", "10 ", "64gib", "123abc",
+                          "18446744073709551616"}) {
+    SCOPED_TRACE(bad);
+    auto values = DefaultPrefixDiskFlags();
+    values.env_max_bytes = iree_make_cstring_view(bad);
+    loom_serve_text_prefix_disk_options_t options = {};
+    iree::Status status(
+        loom_serve_prefix_disk_resolve_options(&values, &options));
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(options.directory.size, 0u);
+  }
+  for (const char* bad : {"-1", "+10", " 10", "10 ", "abc", "2147483648",
+                          "18446744073709551616"}) {
+    SCOPED_TRACE(bad);
+    auto values = DefaultPrefixDiskFlags();
+    values.env_min_tokens = iree_make_cstring_view(bad);
+    loom_serve_text_prefix_disk_options_t options = {};
+    EXPECT_FALSE(
+        iree::Status(loom_serve_prefix_disk_resolve_options(&values, &options))
+            .ok());
+
+    values = DefaultPrefixDiskFlags();
+    values.env_min_delta_tokens = iree_make_cstring_view(bad);
+    EXPECT_FALSE(
+        iree::Status(loom_serve_prefix_disk_resolve_options(&values, &options))
+            .ok());
+  }
 }
 
 }  // namespace

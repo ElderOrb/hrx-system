@@ -7,6 +7,7 @@
 #include "loom/serve/server/http/metrics.h"
 
 #include <inttypes.h>
+#include <string.h>
 
 #include "loom/runtime/telemetry/sample.h"
 #include "loom/service/kind.h"
@@ -104,11 +105,133 @@ static iree_status_t loom_serve_http_metrics_integer(
   return iree_string_builder_append_format(output, "} %" PRIu64 "\n", value);
 }
 
+#define LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT 10u
+#define LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_INLINE_CAPACITY 32u
+
+typedef struct loom_serve_http_metrics_prefix_disk_metric_t {
+  const char* topic_field;
+  const char* prometheus_name;
+  const char* type;
+  const char* help;
+} loom_serve_http_metrics_prefix_disk_metric_t;
+
+static const loom_serve_http_metrics_prefix_disk_metric_t
+    metrics_prefix_disk_fields[LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT] = {
+        {"prefix_disk_hits", "prefix_disk_hits_total", "counter",
+         "Persistent NVMe prefix cache lookups that restored a cached prefix."},
+        {"prefix_disk_misses", "prefix_disk_misses_total", "counter",
+         "Persistent NVMe prefix cache lookups with no usable disk entry."},
+        {"prefix_disk_writes", "prefix_disk_writes_total", "counter",
+         "Persistent NVMe prefix cache entries written to disk."},
+        {"prefix_disk_writes_dropped", "prefix_disk_writes_dropped_total",
+         "counter",
+         "Eligible persistent NVMe prefix cache writes dropped due to "
+         "backpressure or capacity."},
+        {"prefix_disk_evictions", "prefix_disk_evictions_total", "counter",
+         "Persistent NVMe prefix cache entries evicted for disk budget."},
+        {"prefix_disk_errors", "prefix_disk_errors_total", "counter",
+         "Persistent NVMe prefix cache I/O, corruption, or checksum errors."},
+        {"prefix_disk_read_bytes", "prefix_disk_read_bytes_total", "counter",
+         "Bytes read from persistent NVMe prefix cache files."},
+        {"prefix_disk_write_bytes", "prefix_disk_write_bytes_total", "counter",
+         "Bytes written to persistent NVMe prefix cache files."},
+        {"prefix_disk_entries", "prefix_disk_entries", "gauge",
+         "Live persistent NVMe prefix cache entries currently indexed on "
+         "disk."},
+        {"prefix_disk_bytes", "prefix_disk_bytes", "gauge",
+         "Total bytes currently stored by indexed persistent NVMe prefix cache "
+         "entries."},
+};
+
+typedef struct loom_serve_http_metrics_prefix_disk_entry_t {
+  const loom_serve_registered_model_t* model;
+  uint64_t values[LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT];
+} loom_serve_http_metrics_prefix_disk_entry_t;
+
+typedef struct loom_serve_http_metrics_prefix_disk_list_t {
+  iree_allocator_t allocator;
+  iree_host_size_t count;
+  iree_host_size_t capacity;
+  loom_serve_http_metrics_prefix_disk_entry_t* entries;
+  loom_serve_http_metrics_prefix_disk_entry_t
+      inline_entries[LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_INLINE_CAPACITY];
+} loom_serve_http_metrics_prefix_disk_list_t;
+
+static iree_status_t loom_serve_http_metrics_prefix_disk_capture(
+    loom_serve_http_metrics_prefix_disk_list_t* list,
+    const loom_serve_registered_model_t* model,
+    const loom_runtime_telemetry_topic_t* topic, const uint64_t* values) {
+  if (!model->service.name.size || strcmp(topic->name, "prefix_disk") != 0 ||
+      topic->version != 1 ||
+      topic->count != LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT) {
+    return iree_ok_status();
+  }
+  for (iree_host_size_t i = 0;
+       i < LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT; ++i) {
+    if (strcmp(topic->fields[i].name,
+               metrics_prefix_disk_fields[i].topic_field) != 0) {
+      return iree_ok_status();
+    }
+  }
+  if (list->count > 0 && list->entries[list->count - 1].model == model) {
+    memcpy(list->entries[list->count - 1].values, values,
+           sizeof(list->entries[0].values));
+    return iree_ok_status();
+  }
+  if (list->count == list->capacity) {
+    const iree_host_size_t new_capacity = list->capacity * 2;
+    loom_serve_http_metrics_prefix_disk_entry_t* grown = NULL;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+        list->allocator, new_capacity, sizeof(*grown), (void**)&grown));
+    memcpy(grown, list->entries, list->count * sizeof(*grown));
+    if (list->entries != list->inline_entries) {
+      iree_allocator_free(list->allocator, list->entries);
+    }
+    list->entries = grown;
+    list->capacity = new_capacity;
+  }
+  list->entries[list->count].model = model;
+  memcpy(list->entries[list->count].values, values,
+         sizeof(list->entries[0].values));
+  ++list->count;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_http_metrics_prefix_disk_write(
+    const loom_serve_http_metrics_prefix_disk_list_t* list,
+    iree_string_builder_t* output) {
+  if (!list->count) {
+    return iree_ok_status();
+  }
+  for (iree_host_size_t j = 0;
+       j < LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_FIELD_COUNT; ++j) {
+    const loom_serve_http_metrics_prefix_disk_metric_t* field =
+        &metrics_prefix_disk_fields[j];
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        output,
+        "# HELP loom_serve_model_%s %s\n"
+        "# TYPE loom_serve_model_%s %s\n",
+        field->prometheus_name, field->help, field->prometheus_name,
+        field->type));
+    for (iree_host_size_t i = 0; i < list->count; ++i) {
+      const loom_serve_http_metrics_prefix_disk_entry_t* entry =
+          &list->entries[i];
+      IREE_RETURN_IF_ERROR(loom_serve_http_metrics_sample_begin(
+          output, field->prometheus_name, entry->model, NULL, NULL));
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+          output, "} %" PRIu64 "\n", entry->values[j]));
+    }
+  }
+  return iree_ok_status();
+}
+
 typedef struct loom_serve_http_metrics_extension_t {
   // Borrowed output owned by this scrape.
   iree_string_builder_t* output;
   // Registration borrowed only through its synchronous sampling call.
   const loom_serve_registered_model_t* model;
+  // Borrowed list collecting active prefix_disk models during this scrape.
+  loom_serve_http_metrics_prefix_disk_list_t* prefix_disk;
 } loom_serve_http_metrics_extension_t;
 
 static iree_status_t loom_serve_http_metrics_extension_emit(
@@ -131,6 +254,10 @@ static iree_status_t loom_serve_http_metrics_extension_emit(
           topic->version, field->name, field->unit, values[i]);
     }
   }
+  if (iree_status_is_ok(status) && extension->prefix_disk) {
+    status = loom_serve_http_metrics_prefix_disk_capture(
+        extension->prefix_disk, extension->model, topic, values);
+  }
   return status;
 }
 
@@ -147,6 +274,12 @@ static iree_status_t loom_serve_http_metrics_extensions(
       "work "
       "within this incarnation; unit identifies the value scale.\n"
       "# TYPE loom_serve_model_observation_total counter\n"));
+  loom_serve_http_metrics_prefix_disk_list_t prefix_disk = {
+      .allocator = output->allocator,
+      .count = 0,
+      .capacity = LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_INLINE_CAPACITY,
+  };
+  prefix_disk.entries = prefix_disk.inline_entries;
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0;
        i < loom_serve_registry_capacity(registry) && iree_status_is_ok(status);
@@ -157,11 +290,18 @@ static iree_status_t loom_serve_http_metrics_extensions(
         !model->service.telemetry.sample) {
       continue;
     }
-    loom_serve_http_metrics_extension_t extension = {output, model};
+    loom_serve_http_metrics_extension_t extension = {output, model,
+                                                     &prefix_disk};
     status = model->service.telemetry.sample(
         model->service.runtime.self,
         (loom_runtime_telemetry_sample_sink_t){
             &extension, loom_serve_http_metrics_extension_emit});
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_http_metrics_prefix_disk_write(&prefix_disk, output);
+  }
+  if (prefix_disk.entries != prefix_disk.inline_entries) {
+    iree_allocator_free(prefix_disk.allocator, prefix_disk.entries);
   }
   return status;
 }

@@ -11,6 +11,7 @@
 #include "iree/tooling/device_profiling.h"
 #include "loom/runtime/device/device.h"
 #include "loom/serve/server/device_configuration.h"
+#include "loom/serve/service/text/prefix_disk_store.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,28 @@ iree_status_t loom_serve_device_group_allocate_from_flags(
     loom_serve_device_configuration_t* out_configuration,
     loom_runtime_device_group_t** out_group,
     iree_hal_profiling_from_flags_t** out_profiling);
+
+// Raw CLI flag values and environment variable fallbacks for the persistent
+// NVMe prefix cache. Negative sentinel -1 on numeric fields falls back to the
+// corresponding LOOM_SERVE_PREFIX_CACHE_* environment variable and then the
+// built-in default.
+typedef struct loom_serve_prefix_disk_flag_values_t {
+  iree_string_view_t dir;
+  int64_t max_bytes;
+  int32_t min_tokens;
+  int32_t min_delta_tokens;
+  iree_string_view_t env_dir;
+  iree_string_view_t env_max_bytes;
+  iree_string_view_t env_min_tokens;
+  iree_string_view_t env_min_delta_tokens;
+} loom_serve_prefix_disk_flag_values_t;
+
+// Resolves CLI flags and environment fallbacks into validated persistent prefix
+// cache options. On success, out_options->directory borrows from values->dir or
+// values->env_dir (empty if disabled). On error, zeros out_options.
+iree_status_t loom_serve_prefix_disk_resolve_options(
+    const loom_serve_prefix_disk_flag_values_t* values,
+    loom_serve_text_prefix_disk_options_t* out_options);
 
 #ifdef __cplusplus
 }  // extern "C"

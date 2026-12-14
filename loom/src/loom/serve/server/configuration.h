@@ -73,6 +73,17 @@ typedef struct loom_serve_text_configuration_t {
   iree_host_size_t draft_depth;
   // Device-fed epochs per scheduling turn, one or two.
   iree_host_size_t continuation_epochs;
+  // Optional per-deployment persistent NVMe prefix cache overrides.
+  // When has_prefix_cache_dir is true, an empty prefix_cache_dir explicitly
+  // disables disk caching even if a server-wide directory is configured.
+  bool has_prefix_cache_dir;
+  iree_string_view_t prefix_cache_dir;
+  bool has_prefix_cache_max_bytes;
+  uint64_t prefix_cache_max_bytes;
+  bool has_prefix_cache_min_tokens;
+  iree_host_size_t prefix_cache_min_tokens;
+  bool has_prefix_cache_min_delta_tokens;
+  iree_host_size_t prefix_cache_min_delta_tokens;
 } loom_serve_text_configuration_t;
 
 typedef struct loom_serve_image_configuration_t {

@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "iree/async/proactor.h"
 #include "iree/base/tooling/flags.h"
@@ -52,6 +53,22 @@ IREE_FLAG(int32_t, request_body_bytes, 8 * 1024 * 1024,
           "Maximum HTTP request body bytes per connection.");
 IREE_FLAG(int32_t, heartbeat_ms, 1000,
           "Per-model JSONL heartbeat interval; zero disables reporting.");
+IREE_FLAG(string, prefix_cache_dir, "",
+          "Root directory for persistent NVMe prefix cache files; empty "
+          "disables disk caching unless LOOM_SERVE_PREFIX_CACHE_DIR or a "
+          "deployment override configures a directory.");
+IREE_FLAG(int64_t, prefix_cache_max_bytes, -1,
+          "Maximum total on-disk bytes stored per model in the persistent "
+          "prefix cache (-1 falls back to LOOM_SERVE_PREFIX_CACHE_MAX_BYTES, "
+          "then 64 GiB). Must be positive when specified.");
+IREE_FLAG(int32_t, prefix_cache_min_tokens, -1,
+          "Minimum consumed tokens before persisting or matching a prefix on "
+          "disk (-1 falls back to LOOM_SERVE_PREFIX_CACHE_MIN_TOKENS, then "
+          "2048).");
+IREE_FLAG(int32_t, prefix_cache_min_delta_tokens, -1,
+          "Minimum additional tokens beyond the longest persisted ancestor "
+          "before writing a descendant prefix (-1 falls back to "
+          "LOOM_SERVE_PREFIX_CACHE_MIN_DELTA_TOKENS, then 1024).");
 
 static iree_status_t loom_serve_main_ready(loom_serve_http_listener_t* listener,
                                            iree_host_size_t model_count) {
@@ -129,6 +146,11 @@ static int loom_serve_main_agents_markdown(void) {
              "snapshots, other host allocations, and driver overhead remain "
              "outside the elastic budget. Fixed backing eagerly retains "
              "storage.\n\n"
+             "`--prefix_cache_dir=PATH` enables persistent NVMe prefix caching "
+             "for text models across restarts (with optional "
+             "`--prefix_cache_max_bytes`, `--prefix_cache_min_tokens`, "
+             "`--prefix_cache_min_delta_tokens`, `LOOM_SERVE_PREFIX_CACHE_*` "
+             "env fallbacks, and per-deployment JSON overrides).\n\n"
              "Device URI parameters `feedback`, `asan`, and `tsan` request "
              "additive diagnostic and sanitizer services; for example, "
              "`--device=amdgpu:?feedback`. Combine services with `&`; "
@@ -236,6 +258,11 @@ static int loom_serve_main_version(
              : EXIT_SUCCESS;
 }
 
+static iree_string_view_t loom_serve_main_getenv(const char* name) {
+  const char* value = getenv(name);
+  return value ? iree_make_cstring_view(value) : iree_string_view_empty();
+}
+
 static iree_status_t loom_serve_main_load_model(
     iree_string_view_t path, iree_string_view_t preset,
     iree_allocator_t host_allocator,
@@ -319,6 +346,43 @@ int loom_serve_main(int argc, char** argv,
     return EXIT_FAILURE;
   }
   const iree_allocator_t host_allocator = iree_allocator_system();
+  const loom_serve_prefix_disk_flag_values_t prefix_disk_flags = {
+      .dir = iree_make_cstring_view(FLAG_prefix_cache_dir),
+      .max_bytes = FLAG_prefix_cache_max_bytes,
+      .min_tokens = FLAG_prefix_cache_min_tokens,
+      .min_delta_tokens = FLAG_prefix_cache_min_delta_tokens,
+      .env_dir = loom_serve_main_getenv("LOOM_SERVE_PREFIX_CACHE_DIR"),
+      .env_max_bytes =
+          loom_serve_main_getenv("LOOM_SERVE_PREFIX_CACHE_MAX_BYTES"),
+      .env_min_tokens =
+          loom_serve_main_getenv("LOOM_SERVE_PREFIX_CACHE_MIN_TOKENS"),
+      .env_min_delta_tokens =
+          loom_serve_main_getenv("LOOM_SERVE_PREFIX_CACHE_MIN_DELTA_TOKENS"),
+  };
+  loom_serve_text_prefix_disk_options_t prefix_disk_options = {0};
+  iree_status_t prefix_disk_status = loom_serve_prefix_disk_resolve_options(
+      &prefix_disk_flags, &prefix_disk_options);
+  if (!iree_status_is_ok(prefix_disk_status)) {
+    iree_status_fprint(stderr, prefix_disk_status);
+    iree_status_free(prefix_disk_status);
+    return EXIT_FAILURE;
+  }
+  char* owned_prefix_cache_dir = NULL;
+  if (prefix_disk_options.directory.size) {
+    prefix_disk_status = iree_allocator_malloc(
+        host_allocator, prefix_disk_options.directory.size + 1,
+        (void**)&owned_prefix_cache_dir);
+    if (!iree_status_is_ok(prefix_disk_status)) {
+      iree_status_fprint(stderr, prefix_disk_status);
+      iree_status_free(prefix_disk_status);
+      return EXIT_FAILURE;
+    }
+    memcpy(owned_prefix_cache_dir, prefix_disk_options.directory.data,
+           prefix_disk_options.directory.size);
+    owned_prefix_cache_dir[prefix_disk_options.directory.size] = '\0';
+    prefix_disk_options.directory = iree_make_string_view(
+        owned_prefix_cache_dir, prefix_disk_options.directory.size);
+  }
   const iree_flag_string_list_t bindings = FLAG_listen_list();
   const iree_string_view_t default_binding = IREE_SV("127.0.0.1:8080");
   const iree_host_size_t listener_count = bindings.count ? bindings.count : 1;
@@ -379,6 +443,7 @@ int loom_serve_main(int argc, char** argv,
     registration_options.device_group = group;
     registration_options.heartbeat_interval =
         (iree_duration_t)FLAG_heartbeat_ms * 1000000;
+    registration_options.prefix_disk = prefix_disk_options;
     status = loom_serve_registry_allocate(
         0, NULL, (iree_host_size_t)FLAG_model_capacity,
         loom_serve_model_registration_factory(&registration_options),
@@ -463,6 +528,7 @@ int loom_serve_main(int argc, char** argv,
     loom_serve_model_configuration_deinitialize(&configurations[i]);
   }
   iree_allocator_free(host_allocator, configurations);
+  iree_allocator_free(host_allocator, owned_prefix_cache_dir);
   if (!iree_status_is_ok(status)) {
     iree_status_fprint(stderr, status);
     iree_status_free(status);

@@ -14,6 +14,10 @@
           "directory containing model.json",
           "--model",
           "--listen",
+          "--prefix_cache_dir",
+          "--prefix_cache_max_bytes",
+          "--prefix_cache_min_tokens",
+          "--prefix_cache_min_delta_tokens",
           "--workers",
           "--pool_backing",
           "default 1 GiB",
@@ -107,6 +111,13 @@
       "exit": {"nonzero": true},
       "stdout": {"empty": true},
       "stderr": {"contains": ["flag 'not_a_serve_flag' not recognized"]}
+    },
+    {
+      "name": "zero prefix_cache_max_bytes fails before opening a device",
+      "run": {"tool": "loom-serve", "args": ["--prefix_cache_max_bytes=0", "--device=not-opened"]},
+      "exit": {"nonzero": true},
+      "stdout": {"empty": true},
+      "stderr": {"contains": ["--prefix_cache_max_bytes must be positive"]}
     }
   ]
 }

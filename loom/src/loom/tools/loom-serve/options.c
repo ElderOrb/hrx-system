@@ -6,6 +6,9 @@
 
 #include "loom/tools/loom-serve/options.h"
 
+#include <inttypes.h>
+#include <string.h>
+
 #include "iree/base/internal/json.h"
 #include "iree/base/internal/path.h"
 #include "iree/base/tooling/flags.h"
@@ -273,4 +276,100 @@ iree_status_t loom_serve_device_group_allocate_from_flags(
     *out_group = NULL;
   }
   return status;
+}
+
+static iree_status_t loom_serve_parse_strict_uint64(iree_string_view_t value,
+                                                    const char* source_name,
+                                                    uint64_t minimum,
+                                                    uint64_t maximum,
+                                                    uint64_t* out_value) {
+  *out_value = 0;
+  if (!value.size) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "%s must be a base-10 integer", source_name);
+  }
+  uint64_t number = 0;
+  for (iree_host_size_t i = 0; i < value.size; ++i) {
+    const char c = value.data[i];
+    if (c < '0' || c > '9') {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "%s must be a nonnegative base-10 integer",
+                              source_name);
+    }
+    const uint64_t digit = (uint64_t)(c - '0');
+    if (number > (UINT64_MAX - digit) / 10) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "%s overflows uint64", source_name);
+    }
+    number = number * 10 + digit;
+  }
+  if (number < minimum || number > maximum) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "%s must be in [%" PRIu64 ", %" PRIu64 "]",
+                            source_name, minimum, maximum);
+  }
+  *out_value = number;
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_prefix_disk_resolve_options(
+    const loom_serve_prefix_disk_flag_values_t* values,
+    loom_serve_text_prefix_disk_options_t* out_options) {
+  memset(out_options, 0, sizeof(*out_options));
+  loom_serve_text_prefix_disk_options_t resolved =
+      loom_serve_text_prefix_disk_options_default();
+  if (values->dir.size) {
+    resolved.directory = values->dir;
+  } else if (values->env_dir.size) {
+    resolved.directory = values->env_dir;
+  }
+
+  if (values->max_bytes == -1) {
+    if (values->env_max_bytes.size) {
+      IREE_RETURN_IF_ERROR(loom_serve_parse_strict_uint64(
+          values->env_max_bytes, "LOOM_SERVE_PREFIX_CACHE_MAX_BYTES", 1,
+          UINT64_MAX, &resolved.max_bytes));
+    }
+  } else if (values->max_bytes > 0) {
+    resolved.max_bytes = (uint64_t)values->max_bytes;
+  } else {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--prefix_cache_max_bytes must be positive (or -1 for default)");
+  }
+
+  if (values->min_tokens == -1) {
+    if (values->env_min_tokens.size) {
+      uint64_t parsed = 0;
+      IREE_RETURN_IF_ERROR(loom_serve_parse_strict_uint64(
+          values->env_min_tokens, "LOOM_SERVE_PREFIX_CACHE_MIN_TOKENS", 0,
+          INT32_MAX, &parsed));
+      resolved.min_tokens = (iree_host_size_t)parsed;
+    }
+  } else if (values->min_tokens >= 0) {
+    resolved.min_tokens = (iree_host_size_t)values->min_tokens;
+  } else {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--prefix_cache_min_tokens must be nonnegative (or -1 for default)");
+  }
+
+  if (values->min_delta_tokens == -1) {
+    if (values->env_min_delta_tokens.size) {
+      uint64_t parsed = 0;
+      IREE_RETURN_IF_ERROR(loom_serve_parse_strict_uint64(
+          values->env_min_delta_tokens,
+          "LOOM_SERVE_PREFIX_CACHE_MIN_DELTA_TOKENS", 0, INT32_MAX, &parsed));
+      resolved.min_delta_tokens = (iree_host_size_t)parsed;
+    }
+  } else if (values->min_delta_tokens >= 0) {
+    resolved.min_delta_tokens = (iree_host_size_t)values->min_delta_tokens;
+  } else {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "--prefix_cache_min_delta_tokens must be "
+                            "nonnegative (or -1 for default)");
+  }
+
+  *out_options = resolved;
+  return iree_ok_status();
 }
