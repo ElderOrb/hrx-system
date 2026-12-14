@@ -21,6 +21,9 @@
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
 
+extern "C" bool loom_npu_validate_kernel_bundle_json_for_test(
+    const char* json_path, const char* dtype, uint32_t k, uint32_t n);
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -169,6 +172,9 @@ struct SplitSpec {
   std::string qsa_out_dtype = "bf16";
   bool corrupt_sha = false;
   bool flip_weights_byte = false;
+  bool inject_stray_disabled_entry = false;
+  bool inject_wrong_parity_entry = false;
+  bool inject_dtype_mismatch = false;
 };
 
 struct SyntheticSidecar {
@@ -249,6 +255,11 @@ SyntheticSidecar BuildSyntheticSidecar(const fs::path& dir, const SplitSpec& spe
       if (spec.gdn_out_hi > 0) {
         append_matrix(layer, "gdn_out_hi", "", static_cast<size_t>(spec.gdn_out_hi),
                       4096, "bfp16ebs8", true, 2);
+      } else if (spec.inject_stray_disabled_entry && layer == 0) {
+        append_matrix(layer, "gdn_out_hi", "", 256, 4096, "bfp16ebs8", true, 2);
+      }
+      if (spec.inject_wrong_parity_entry && layer == 0) {
+        append_matrix(layer, "qsa_q_hi", "", 512, 2048, "bfp16ebs8", true, 3);
       }
     } else {
       if (spec.qsa_q_hi > 0) {
@@ -256,8 +267,10 @@ SyntheticSidecar BuildSyntheticSidecar(const fs::path& dir, const SplitSpec& spe
                       2048, "bfp16ebs8", true, 3);
       }
       if (spec.qsa_out_hi > 0) {
+        std::string entry_dt =
+            spec.inject_dtype_mismatch ? "bfp16ebs8" : spec.qsa_out_dtype;
         append_matrix(layer, "qsa_out_hi", "", static_cast<size_t>(spec.qsa_out_hi),
-                      4096, spec.qsa_out_dtype, true, 4);
+                      4096, entry_dt, true, 4);
       }
     }
     if (spec.shared_ffn > 0) {
@@ -412,6 +425,23 @@ TEST_F(XdnaOffloadTest, RejectsInvalidSplitGridSchemaAndBadChecksum) {
   {
     SplitSpec s;
     cases.push_back({"bad_max_tile_300", s, 300});
+  }
+  {
+    SplitSpec s;
+    s.gdn_out_hi = 0;
+    s.inject_stray_disabled_entry = true;
+    cases.push_back({"stray_disabled_op_entry", s});
+  }
+  {
+    SplitSpec s;
+    s.inject_wrong_parity_entry = true;
+    cases.push_back({"wrong_layer_parity_entry", s});
+  }
+  {
+    SplitSpec s;
+    s.qsa_out_dtype = "bf16";
+    s.inject_dtype_mismatch = true;
+    cases.push_back({"dtype_mismatch_vs_split_config", s});
   }
 
   for (const auto& c : cases) {
@@ -763,6 +793,161 @@ TEST_F(XdnaOffloadTest, XrtBackendAutoFallbackWhenUnavailable) {
   EXPECT_FALSE(iree_status_is_ok(st));
   EXPECT_EQ(req_ctx, nullptr);
   iree_status_ignore(st);
+}
+
+TEST_F(XdnaOffloadTest, PipelinedQueuedJobAbortsWithoutExecutingWhenPriorJobFails) {
+  ScopedEnv env_backend("LOOM_NPU_BACKEND", "mock");
+  ScopedEnv env_grace("LOOM_NPU_DRAIN_GRACE_MS", "60");
+  auto sidecar = BuildSyntheticSidecar(MakeCaseDir("pipeline_abort"), SplitSpec{});
+
+  // Case A: Prior job hits RUNTIME_ERROR while ticket_b is already queued.
+  // ticket_b MUST abort without executing BEFORE drain_and_poison is called.
+  {
+    loom_npu_ctx_t* ctx = nullptr;
+    IREE_ASSERT_OK(loom_npu_init(sidecar.manifest_path.c_str(), 0, 4, 4096,
+                                 LOOM_NPU_MODE_REQUIRED, &ctx));
+    loom_npu_inject_fault_for_test(ctx, 0, LOOM_NPU_OP_GDN_Z,
+                                   LOOM_NPU_FAULT_RUNTIME_ERROR);
+    std::vector<uint16_t> in(16 * 2048, F32ToBf16Rne(0.25f));
+    std::vector<uint16_t> out_a(16 * 256, kSentinelBf16);
+    std::vector<uint16_t> out_b(16 * 256, kSentinelBf16);
+    loom_npu_ticket_t ta = 0, tb = 0;
+    IREE_ASSERT_OK(loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 0, 16, in.data(),
+                                   out_a.data(), &ta));
+    // Submit ticket_b immediately behind ticket_a; if worker already ran ta
+    // and poisoned, FAILED_PRECONDITION is also valid and safe.
+    iree_status_t sb = loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 1, 16, in.data(),
+                                       out_b.data(), &tb);
+
+    iree_status_t wa = loom_npu_wait(ctx, ta, 5000);
+    EXPECT_FALSE(iree_status_is_ok(wa));
+    iree_status_ignore(wa);
+    EXPECT_FALSE(loom_npu_is_healthy(ctx));
+
+    if (iree_status_is_ok(sb)) {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_ABORTED, loom_npu_wait(ctx, tb, 5000));
+    } else {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_FAILED_PRECONDITION, sb);
+    }
+    for (uint16_t v : out_b) {
+      ASSERT_EQ(v, kSentinelBf16) << "Queued job B wrote output after job A failed";
+    }
+    EXPECT_TRUE(loom_npu_drain_and_poison(ctx));
+    loom_npu_shutdown(ctx);
+  }
+
+  // Case B: Prior job hits TIMEOUT_RECOVERABLE (stays busy > 30ms so ticket_b
+  // is guaranteed to be queued behind it before failure!). Waiting on ticket_a
+  // triggers timeout & poisons/cancels ticket_b BEFORE drain_and_poison.
+  {
+    loom_npu_ctx_t* ctx = nullptr;
+    IREE_ASSERT_OK(loom_npu_init(sidecar.manifest_path.c_str(), 0, 4, 4096,
+                                 LOOM_NPU_MODE_REQUIRED, &ctx));
+    loom_npu_inject_fault_for_test(ctx, 0, LOOM_NPU_OP_GDN_Z,
+                                   LOOM_NPU_FAULT_TIMEOUT_RECOVERABLE);
+    std::vector<uint16_t> in(16 * 2048, F32ToBf16Rne(0.25f));
+    std::vector<uint16_t> out_a(16 * 256, kSentinelBf16);
+    std::vector<uint16_t> out_b(16 * 256, kSentinelBf16);
+    loom_npu_ticket_t ta = 0, tb = 0;
+    IREE_ASSERT_OK(loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 0, 16, in.data(),
+                                   out_a.data(), &ta));
+    IREE_ASSERT_OK(loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 1, 16, in.data(),
+                                   out_b.data(), &tb));
+
+    // Wait long enough for the 200ms recoverable timeout to fire inside worker,
+    // without calling drain_and_poison yet.
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                          loom_npu_wait(ctx, ta, 1000));
+    EXPECT_FALSE(loom_npu_is_healthy(ctx));
+    // Queued job B MUST be aborted cleanly and NEVER touch out_b.
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_ABORTED, loom_npu_wait(ctx, tb, 1000));
+    for (uint16_t v : out_b) {
+      ASSERT_EQ(v, kSentinelBf16);
+    }
+    EXPECT_TRUE(loom_npu_drain_and_poison(ctx));
+    loom_npu_shutdown(ctx);
+  }
+
+  // Case C: Prior job hits UNRETIRABLE while ticket_b is queued.
+  // loom_npu_wait timeout on ticket_a MUST abort ticket_b BEFORE drain_and_poison.
+  {
+    loom_npu_ctx_t* ctx = nullptr;
+    IREE_ASSERT_OK(loom_npu_init(sidecar.manifest_path.c_str(), 0, 4, 4096,
+                                 LOOM_NPU_MODE_REQUIRED, &ctx));
+    loom_npu_inject_fault_for_test(ctx, 0, LOOM_NPU_OP_GDN_Z,
+                                   LOOM_NPU_FAULT_UNRETIRABLE);
+    std::vector<uint16_t> in(16 * 2048, F32ToBf16Rne(0.25f));
+    std::vector<uint16_t> out_a(16 * 256, kSentinelBf16);
+    std::vector<uint16_t> out_b(16 * 256, kSentinelBf16);
+    loom_npu_ticket_t ta = 0, tb = 0;
+    IREE_ASSERT_OK(loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 0, 16, in.data(),
+                                   out_a.data(), &ta));
+    IREE_ASSERT_OK(loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 1, 16, in.data(),
+                                   out_b.data(), &tb));
+
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED,
+                          loom_npu_wait(ctx, ta, 30));
+    EXPECT_FALSE(loom_npu_is_healthy(ctx));
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_ABORTED, loom_npu_wait(ctx, tb, 200));
+    for (uint16_t v : out_b) {
+      ASSERT_EQ(v, kSentinelBf16);
+    }
+    EXPECT_FALSE(loom_npu_drain_and_poison(ctx));
+    loom_npu_shutdown(ctx);
+  }
+}
+
+TEST_F(XdnaOffloadTest, KernelBundleMetaRejectsInvalidTileDimsAndInstVariants) {
+  fs::path dir = MakeCaseDir("kernel_meta");
+  auto write_meta = [&](const std::string& name, const std::string& json) {
+    fs::path p = dir / (name + ".json");
+    std::ofstream f(p);
+    f << json;
+    EXPECT_TRUE(f.good());
+    return p;
+  };
+
+  auto valid = write_meta(
+      "valid",
+      R"({
+        "weight_dtype": "bfp16ebs8", "bfp_io": "mixed",
+        "K": 2048, "N": 512, "tile_k": 64, "tile_n": 64,
+        "m_step": 256, "columns": 8, "xrt_opcode": 3,
+        "xclbin": "k.xclbin", "xrt_kernel_name": "MLIR_AIE",
+        "inst_variants": {"256": "k.bin", "512": "k512.bin"}
+      })");
+  EXPECT_TRUE(loom_npu_validate_kernel_bundle_json_for_test(
+      valid.c_str(), "bfp16ebs8", 2048, 512));
+
+  struct BadMeta {
+    const char* name;
+    const char* json;
+  };
+  const BadMeta bad_cases[] = {
+      {"zero_tile_k",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":0,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin"}})"},
+      {"zero_tile_n",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":64,"tile_n":0,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin"}})"},
+      {"tile_k_not_mult8",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":12,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin"}})"},
+      {"k_not_div_tile_k",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":96,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin"}})"},
+      {"n_not_div_col_tile_n",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":64,"tile_n":48,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin"}})"},
+      {"inst_m_overflow_u32",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":64,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin","4294967552":"big.bin"}})"},
+      {"inst_m_negative",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":64,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"256":"k.bin","-256":"neg.bin"}})"},
+      {"inst_missing_base_256",
+       R"({"weight_dtype":"bfp16ebs8","bfp_io":"mixed","K":2048,"N":512,"tile_k":64,"tile_n":64,"m_step":256,"columns":8,"xrt_opcode":3,"xclbin":"k.xclbin","xrt_kernel_name":"MLIR_AIE","inst_variants":{"512":"k512.bin"}})"},
+  };
+
+  for (const auto& c : bad_cases) {
+    SCOPED_TRACE(c.name);
+    auto p = write_meta(c.name, c.json);
+    EXPECT_FALSE(loom_npu_validate_kernel_bundle_json_for_test(
+        p.c_str(), "bfp16ebs8", 2048, 512));
+  }
 }
 
 }  // namespace

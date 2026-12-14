@@ -617,55 +617,6 @@ void DecodeBfp16ToF32(const uint8_t* src, size_t num_elems, float* dst) {
   }
 }
 
-void DecodeBfp16ToBf16(const uint8_t* src, size_t num_elems, uint16_t* dst) {
-  const size_t nblk = num_elems / kBfpBlock;
-  for (size_t b = 0; b < nblk; ++b) {
-    const uint8_t* blk = src + b * kBfpBlockBytes;
-    const int exp = static_cast<int>(blk[0]) - 127 - 6;
-    const float scale = std::ldexp(1.0f, exp);
-    for (size_t j = 0; j < kBfpBlock; ++j) {
-      int8_t m = static_cast<int8_t>(blk[1 + j]);
-      dst[b * kBfpBlock + j] = F32ToBf16Rne(static_cast<float>(m) * scale);
-    }
-  }
-}
-
-void EncodeBf16ToBfp16ScalarConvEven(const uint16_t* src,
-                                     size_t num_elems,
-                                     uint8_t* dst) {
-  const size_t nblk = num_elems / kBfpBlock;
-  for (size_t b = 0; b < nblk; ++b) {
-    uint8_t max_exp = 0;
-    uint32_t bits[8];
-    uint8_t exps[8];
-    for (size_t j = 0; j < 8; ++j) {
-      bits[j] = static_cast<uint32_t>(src[b * 8 + j]) << 16;
-      exps[j] = static_cast<uint8_t>((bits[j] >> 23) & 0xFFu);
-      if (exps[j] > max_exp) max_exp = exps[j];
-    }
-    uint8_t* out = dst + b * kBfpBlockBytes;
-    out[0] = max_exp;
-    for (size_t j = 0; j < 8; ++j) {
-      bool sign = (bits[j] >> 31) != 0;
-      uint32_t mant = (bits[j] & 0x7FFFFFu) | (exps[j] != 0 ? 0x800000u : 0u);
-      int shift = static_cast<int>(max_exp) - static_cast<int>(exps[j]);
-      if (shift >= 32) {
-        out[1 + j] = static_cast<uint8_t>(sign ? -1 : 0);
-      } else {
-        int64_t smant = sign ? -static_cast<int64_t>(mant)
-                             : static_cast<int64_t>(mant);
-        int total_shift = 17 + shift;
-        double q =
-            std::nearbyint(std::ldexp(static_cast<double>(smant), -total_shift));
-        int64_t qi = static_cast<int64_t>(q);
-        if (qi > 127) qi = 127;
-        if (qi < -128) qi = -128;
-        out[1 + j] = static_cast<uint8_t>(static_cast<int8_t>(qi));
-      }
-    }
-  }
-}
-
 void SharedSiluMulScalar(const uint16_t* gate,
                          const uint16_t* up,
                          uint16_t* out,
@@ -947,6 +898,25 @@ bool ValidateG4Width(const char* name,
     }
   }
   return true;
+}
+
+loom_npu_op_t SlotToOp(WeightSlot slot) {
+  switch (slot) {
+    case kSlotGdnZ:
+      return LOOM_NPU_OP_GDN_Z;
+    case kSlotGdnOutHi:
+      return LOOM_NPU_OP_GDN_OUT_HI;
+    case kSlotQsaQHi:
+      return LOOM_NPU_OP_QSA_Q_HI;
+    case kSlotQsaOutHi:
+      return LOOM_NPU_OP_QSA_OUT_HI;
+    case kSlotSharedGate:
+    case kSlotSharedUp:
+    case kSlotSharedDown:
+      return LOOM_NPU_OP_SHARED_FFN;
+    default:
+      return LOOM_NPU_OP_COUNT;
+  }
 }
 
 bool MapEntrySlot(const std::string& op,
@@ -1243,6 +1213,33 @@ bool ParseAndValidateManifest(const char* manifest_path,
     }
 
     uint32_t layer = static_cast<uint32_t>(layer_i);
+    loom_npu_op_t entry_op = SlotToOp(slot);
+    if (out->op_widths[entry_op] == 0) {
+      *err = "manifest contains stray entry for disabled op " + op_s +
+             " at layer " + std::to_string(layer);
+      return false;
+    }
+    bool entry_is_qsa = (layer % 4) == 3;
+    if ((entry_op == LOOM_NPU_OP_GDN_Z || entry_op == LOOM_NPU_OP_GDN_OUT_HI) &&
+        entry_is_qsa) {
+      *err = "manifest contains GDN op " + op_s + " on QSA layer " +
+             std::to_string(layer);
+      return false;
+    }
+    if ((entry_op == LOOM_NPU_OP_QSA_Q_HI ||
+         entry_op == LOOM_NPU_OP_QSA_OUT_HI) &&
+        !entry_is_qsa) {
+      *err = "manifest contains QSA op " + op_s + " on GDN layer " +
+             std::to_string(layer);
+      return false;
+    }
+    if (dtype_s != out->op_dtypes[entry_op]) {
+      *err = "manifest entry dtype (" + dtype_s +
+             ") disagrees with split_config.dtypes (" +
+             out->op_dtypes[entry_op] + ") for " + op_s;
+      return false;
+    }
+
     if (layer < begin_layer || layer >= end_layer) continue;
 
     size_t li = static_cast<size_t>(layer - begin_layer);
@@ -1275,6 +1272,10 @@ bool ParseAndValidateManifest(const char* manifest_path,
     const auto& e = out->layer_entries[li][slot];
     if (e.rows != exp_rows || e.cols != exp_cols) {
       *err = "shape mismatch for layer " + std::to_string(layer) + " " + name;
+      return false;
+    }
+    if (e.dtype != out->op_dtypes[SlotToOp(slot)]) {
+      *err = "dtype mismatch for layer " + std::to_string(layer) + " " + name;
       return false;
     }
     return true;
@@ -1711,23 +1712,33 @@ bool DiscoverXclbinDir(const ParsedManifest& mf,
   return false;
 }
 
-bool LoadXrtKernelBundle(XrtRuntime* rt,
-                         const fs::path& xclbin_dir,
-                         const std::string& dtype,
-                         uint32_t k,
-                         uint32_t n,
-                         std::unique_ptr<XrtKernelBundle>* out,
-                         std::string* err) {
-  std::string stem = KernelStem(dtype, k, n);
-  JsonVal meta;
-  if (!ParseJsonFile(xclbin_dir / (stem + ".json"), &meta, err)) return false;
+struct KernelBundleMeta {
+  std::string dtype;
+  uint32_t k = 0;
+  uint32_t n = 0;
+  uint32_t tile_k = 0;
+  uint32_t tile_n = 0;
+  uint32_t m_step = 0;
+  uint32_t columns = 0;
+  uint32_t opcode = 0;
+  std::string xclbin_rel;
+  std::string kernel_name_prefix;
+  std::vector<std::pair<uint32_t, std::string>> inst_variants;
+};
 
-  auto bundle = std::make_unique<XrtKernelBundle>();
-  bundle->api = &rt->api;
-  bundle->stem = stem;
-
+bool ParseAndValidateKernelBundleMeta(const JsonVal& meta,
+                                      const std::string& stem,
+                                      const std::string& dtype,
+                                      uint32_t k,
+                                      uint32_t n,
+                                      KernelBundleMeta* out,
+                                      std::string* err) {
+  if (meta.kind != JsonVal::Kind::Object) {
+    *err = "kernel bundle JSON root must be an object: " + stem;
+    return false;
+  }
   std::string meta_dt, meta_io, xb_rel, kname_prefix;
-  int64_t mk = 0, mn = 0, tk = 64, tn = 64, ms = 256, cols = 8, opc = 3;
+  int64_t mk = 0, mn = 0, tk = 0, tn = 0, ms = 0, cols = 0, opc = -1;
   if (!meta.Find("weight_dtype") ||
       !meta.Find("weight_dtype")->AsString(&meta_dt) ||
       !meta.Find("K") || !meta.Find("K")->AsInt64(&mk) ||
@@ -1738,34 +1749,132 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
       !meta.Find("columns") || !meta.Find("columns")->AsInt64(&cols) ||
       !meta.Find("xrt_opcode") || !meta.Find("xrt_opcode")->AsInt64(&opc) ||
       !meta.Find("xclbin") || !meta.Find("xclbin")->AsString(&xb_rel) ||
-      !meta.Find("xrt_kernel_name") ||
-      !meta.Find("xrt_kernel_name")->AsString(&kname_prefix)) {
+      xb_rel.empty() || !meta.Find("xrt_kernel_name") ||
+      !meta.Find("xrt_kernel_name")->AsString(&kname_prefix) ||
+      kname_prefix.empty()) {
     *err = "malformed kernel bundle JSON: " + stem;
     return false;
   }
   meta_io = "mixed";
-  if (const JsonVal* bio = meta.Find("bfp_io")) bio->AsString(&meta_io);
+  if (const JsonVal* bio = meta.Find("bfp_io")) {
+    if (!bio->AsString(&meta_io)) {
+      *err = "invalid bfp_io in kernel bundle JSON: " + stem;
+      return false;
+    }
+  }
   if (meta_io == "pure") {
     *err = "pure bfp_io kernel not supported (expected mixed or bf16): " + stem;
     return false;
   }
   if (meta_dt != dtype || mk != static_cast<int64_t>(k) ||
-      mn != static_cast<int64_t>(n) || ms != kMStep || cols <= 0) {
+      mn != static_cast<int64_t>(n) || ms != kMStep || cols <= 0 ||
+      cols > 1024 || opc < 0 ||
+      opc > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
     *err = "kernel bundle metadata mismatch for " + stem;
     return false;
   }
+  if (tk <= 0 || tn <= 0 || tk > mk || tn > mn ||
+      (static_cast<uint64_t>(tk) % kBfpBlock) != 0 ||
+      (static_cast<uint64_t>(tn) % kBfpBlock) != 0 ||
+      (static_cast<uint64_t>(mk) % static_cast<uint64_t>(tk)) != 0) {
+    *err = "invalid tile_k/tile_n dimensions or divisibility in " + stem;
+    return false;
+  }
+  uint64_t n_block = static_cast<uint64_t>(cols) * static_cast<uint64_t>(tn);
+  if (n_block == 0 || (static_cast<uint64_t>(mn) % n_block) != 0) {
+    *err = "N not divisible by columns * tile_n in " + stem;
+    return false;
+  }
 
-  bundle->dtype = meta_dt;
-  bundle->k = k;
-  bundle->n = n;
-  bundle->tile_k = static_cast<uint32_t>(tk);
-  bundle->tile_n = static_cast<uint32_t>(tn);
-  bundle->m_step = static_cast<uint32_t>(ms);
-  bundle->columns = static_cast<uint32_t>(cols);
-  bundle->opcode = static_cast<uint32_t>(opc);
+  const JsonVal* iv = meta.Find("inst_variants");
+  if (!iv || iv->kind != JsonVal::Kind::Object || iv->obj.empty()) {
+    *err = "missing inst_variants in " + stem + ".json";
+    return false;
+  }
+  out->inst_variants.clear();
+  bool has_base_m_step = false;
+  for (const auto& [m_str, rel_val] : iv->obj) {
+    std::string rel_bin;
+    if (!rel_val.AsString(&rel_bin) || rel_bin.empty()) {
+      *err = "invalid inst_variant filename in " + stem;
+      return false;
+    }
+    if (m_str.empty()) {
+      *err = "empty inst_variant key in " + stem;
+      return false;
+    }
+    for (char ch : m_str) {
+      if (!std::isdigit(static_cast<unsigned char>(ch))) {
+        *err = "non-digit inst_variant M=" + m_str + " in " + stem;
+        return false;
+      }
+    }
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long m_val = std::strtoull(m_str.c_str(), &end, 10);
+    if (errno != 0 || end != m_str.c_str() + m_str.size() || m_val == 0 ||
+        m_val > std::numeric_limits<uint32_t>::max() ||
+        (m_val % kMStep) != 0) {
+      *err = "invalid inst_variant M=" + m_str + " in " + stem;
+      return false;
+    }
+    uint32_t m_u32 = static_cast<uint32_t>(m_val);
+    if (m_u32 == kMStep) has_base_m_step = true;
+    out->inst_variants.emplace_back(m_u32, std::move(rel_bin));
+  }
+  if (!has_base_m_step) {
+    *err = "kernel bundle " + stem + " missing base m_step=" +
+           std::to_string(kMStep) + " inst_variant";
+    return false;
+  }
+
+  out->dtype = meta_dt;
+  out->k = k;
+  out->n = n;
+  out->tile_k = static_cast<uint32_t>(tk);
+  out->tile_n = static_cast<uint32_t>(tn);
+  out->m_step = static_cast<uint32_t>(ms);
+  out->columns = static_cast<uint32_t>(cols);
+  out->opcode = static_cast<uint32_t>(opc);
+  out->xclbin_rel = std::move(xb_rel);
+  out->kernel_name_prefix = std::move(kname_prefix);
+  return true;
+}
+
+bool LoadXrtKernelBundle(XrtRuntime* rt,
+                         const fs::path& xclbin_dir,
+                         const std::string& dtype,
+                         uint32_t k,
+                         uint32_t n,
+                         std::unique_ptr<XrtKernelBundle>* out,
+                         std::string* err) {
+  std::string stem = KernelStem(dtype, k, n);
+  JsonVal meta_json;
+  if (!ParseJsonFile(xclbin_dir / (stem + ".json"), &meta_json, err)) {
+    return false;
+  }
+  KernelBundleMeta meta;
+  if (!ParseAndValidateKernelBundleMeta(meta_json, stem, dtype, k, n, &meta,
+                                        err)) {
+    return false;
+  }
+
+  auto bundle = std::make_unique<XrtKernelBundle>();
+  bundle->api = &rt->api;
+  bundle->stem = stem;
+  bundle->dtype = meta.dtype;
+  bundle->k = meta.k;
+  bundle->n = meta.n;
+  bundle->tile_k = meta.tile_k;
+  bundle->tile_n = meta.tile_n;
+  bundle->m_step = meta.m_step;
+  bundle->columns = meta.columns;
+  bundle->opcode = meta.opcode;
 
   std::vector<uint8_t> xb_bytes;
-  if (!ReadBinaryFile(xclbin_dir / xb_rel, &xb_bytes, err)) return false;
+  if (!ReadBinaryFile(xclbin_dir / meta.xclbin_rel, &xb_bytes, err)) {
+    return false;
+  }
 
   try {
     XrtPimpl xb{};
@@ -1783,7 +1892,7 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
                        kXrtAccessModeShared);
     bundle->hw_ctx_valid = true;
 
-    std::string kname = kname_prefix;
+    std::string kname = meta.kernel_name_prefix;
     rt->api.kernel_ctor(&bundle->kernel, &bundle->hw_ctx, &kname);
     bundle->kernel_valid = true;
 
@@ -1799,24 +1908,7 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
     return false;
   }
 
-  const JsonVal* iv = meta.Find("inst_variants");
-  if (!iv || iv->kind != JsonVal::Kind::Object || iv->obj.empty()) {
-    *err = "missing inst_variants in " + stem + ".json";
-    return false;
-  }
-  for (const auto& [m_str, rel_val] : iv->obj) {
-    std::string rel_bin;
-    if (!rel_val.AsString(&rel_bin)) {
-      *err = "invalid inst_variant filename in " + stem;
-      return false;
-    }
-    char* end = nullptr;
-    unsigned long m_val = std::strtoul(m_str.c_str(), &end, 10);
-    if (end == m_str.c_str() || *end != '\0' || m_val == 0 ||
-        (m_val % kMStep) != 0) {
-      *err = "invalid inst_variant M=" + m_str + " in " + stem;
-      return false;
-    }
+  for (const auto& [m_rows, rel_bin] : meta.inst_variants) {
     std::vector<uint8_t> bin_bytes;
     if (!ReadBinaryFile(xclbin_dir / rel_bin, &bin_bytes, err)) return false;
     if (bin_bytes.empty() || (bin_bytes.size() % 4) != 0) {
@@ -1824,7 +1916,7 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
       return false;
     }
     XrtInstVariant v;
-    v.m_rows = static_cast<uint32_t>(m_val);
+    v.m_rows = m_rows;
     v.words = static_cast<uint32_t>(bin_bytes.size() / 4);
     try {
       v.bo_instr.api = &rt->api;
@@ -1852,12 +1944,6 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
             });
   for (const auto& v : bundle->variants) {
     bundle->variant_m_desc.push_back(v.m_rows);
-  }
-  if (bundle->variant_m_desc.empty() ||
-      bundle->variant_m_desc.back() != bundle->m_step) {
-    *err = "kernel bundle " + stem + " missing base m_step=" +
-           std::to_string(bundle->m_step) + " inst_variant";
-    return false;
   }
   *out = std::move(bundle);
   return true;
@@ -1925,6 +2011,25 @@ struct ContextImpl {
   std::thread worker;
 };
 
+void PoisonAndCancelQueuedLocked(ContextImpl* impl, const char* msg) {
+  impl->healthy.store(false, std::memory_order_release);
+  impl->poisoned = true;
+  while (!impl->queue.empty()) {
+    auto queued = std::move(impl->queue.front());
+    impl->queue.pop_front();
+    queued->cancelled = true;
+    queued->done = true;
+    queued->status_code = IREE_STATUS_ABORTED;
+    queued->status_msg = msg;
+  }
+}
+
+bool IsContextAborted(ContextImpl* impl) {
+  if (!impl->healthy.load(std::memory_order_acquire)) return true;
+  std::lock_guard<std::mutex> lock(impl->mu);
+  return impl->poisoned || impl->quarantined;
+}
+
 bool RunXrtGemmSlice(ContextImpl* impl,
                      XrtKernelBundle* kern,
                      XrtBo* bo_b,
@@ -1945,6 +2050,11 @@ bool RunXrtGemmSlice(ContextImpl* impl,
   XrtApi& api = impl->xrt_rt->api;
 
   for (const auto& [row_off, vidx] : plan) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before sub-tile launch";
+      return false;
+    }
     XrtInstVariant& var = kern->variants[vidx];
     XrtBo sub_a, sub_c;
     XrtPimpl run{};
@@ -1995,7 +2105,7 @@ bool RunXrtGemmSlice(ContextImpl* impl,
             state2 != kErtCmdStateAbort) {
           // Hardware run still in-flight past drain grace: quarantine run,
           // sub-BOs, staging pool, and XRT runtime so active DMA cannot touch
-          // freed memory.
+          // freed memory, and poison/cancel all remaining queued work.
           QuarantineResource(impl->staging_pool);
           QuarantineResource(impl->xrt_rt);
           sub_a.valid = false;
@@ -2003,7 +2113,10 @@ bool RunXrtGemmSlice(ContextImpl* impl,
           {
             std::lock_guard<std::mutex> lock(impl->mu);
             impl->quarantined = true;
+            PoisonAndCancelQueuedLocked(
+                impl, "NPU context quarantined after unretirable XRT run");
           }
+          impl->cv_done.notify_all();
           *out_code = IREE_STATUS_DEADLINE_EXCEEDED;
           *out_msg =
               "XRT run unretirable after timeout/grace (state=" +
@@ -2024,8 +2137,13 @@ bool RunXrtGemmSlice(ContextImpl* impl,
         QuarantineResource(impl->xrt_rt);
         sub_a.valid = false;
         sub_c.valid = false;
-        std::lock_guard<std::mutex> lock(impl->mu);
-        impl->quarantined = true;
+        {
+          std::lock_guard<std::mutex> lock(impl->mu);
+          impl->quarantined = true;
+          PoisonAndCancelQueuedLocked(
+              impl, "NPU context quarantined after XRT exception");
+        }
+        impl->cv_done.notify_all();
       } else if (run_valid) {
         try {
           api.run_dtor(&run);
@@ -2041,8 +2159,13 @@ bool RunXrtGemmSlice(ContextImpl* impl,
         QuarantineResource(impl->xrt_rt);
         sub_a.valid = false;
         sub_c.valid = false;
-        std::lock_guard<std::mutex> lock(impl->mu);
-        impl->quarantined = true;
+        {
+          std::lock_guard<std::mutex> lock(impl->mu);
+          impl->quarantined = true;
+          PoisonAndCancelQueuedLocked(
+              impl, "NPU context quarantined after unknown XRT exception");
+        }
+        impl->cv_done.notify_all();
       } else if (run_valid) {
         try {
           api.run_dtor(&run);
@@ -2076,6 +2199,11 @@ bool ExecuteXrtSingleGemm(ContextImpl* impl,
   uint32_t slice_idx = 0;
   for (uint32_t slice_start = 0; slice_start < tokens;
        slice_start += impl->tile_tokens, ++slice_idx) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before tile slice";
+      return false;
+    }
     const uint32_t valid_rows =
         std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
     const uint32_t padded_rows =
@@ -2157,6 +2285,11 @@ bool ExecuteXrtSharedFfn(ContextImpl* impl,
 
   for (uint32_t slice_start = 0; slice_start < tokens;
        slice_start += impl->tile_tokens) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before shared_ffn slice";
+      return false;
+    }
     const uint32_t valid_rows =
         std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
     const uint32_t padded_rows =
@@ -2207,6 +2340,12 @@ bool ExecuteXrtSharedFfn(ContextImpl* impl,
     } catch (...) {
       *out_code = IREE_STATUS_INTERNAL;
       *out_msg = "XRT shared_ffn gate/up sync threw unknown exception";
+      return false;
+    }
+
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before shared_ffn down";
       return false;
     }
 
@@ -2326,6 +2465,11 @@ bool ExecuteMockSingleGemm(ContextImpl* impl,
   uint32_t slice_idx = 0;
   for (uint32_t slice_start = 0; slice_start < tokens;
        slice_start += impl->tile_tokens, ++slice_idx) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before mock slice";
+      return false;
+    }
     const uint32_t valid_rows =
         std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
     const uint32_t padded_rows =
@@ -2384,6 +2528,11 @@ bool ExecuteMockSharedFfn(ContextImpl* impl,
 
   for (uint32_t slice_start = 0; slice_start < tokens;
        slice_start += impl->tile_tokens) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before mock shared_ffn slice";
+      return false;
+    }
     const uint32_t valid_rows =
         std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
     const uint32_t padded_rows =
@@ -2445,130 +2594,168 @@ bool ExecuteMockSharedFfn(ContextImpl* impl,
 }
 
 void WorkerLoop(std::shared_ptr<ContextImpl> impl) {
+  try {
 #if defined(__linux__)
-  pthread_setname_np(pthread_self(), "loom-npu");
-  if (const char* cpu_env = std::getenv("LOOM_NPU_WORKER_CPU")) {
-    if (cpu_env[0] != '\0') {
-      char* end = nullptr;
-      long cpu_id = std::strtol(cpu_env, &end, 10);
-      if (end != cpu_env && *end == '\0' && cpu_id >= 0 &&
-          cpu_id < CPU_SETSIZE) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(static_cast<int>(cpu_id), &set);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    pthread_setname_np(pthread_self(), "loom-npu");
+    if (const char* cpu_env = std::getenv("LOOM_NPU_WORKER_CPU")) {
+      if (cpu_env[0] != '\0') {
+        char* end = nullptr;
+        long cpu_id = std::strtol(cpu_env, &end, 10);
+        if (end != cpu_env && *end == '\0' && cpu_id >= 0 &&
+            cpu_id < CPU_SETSIZE) {
+          cpu_set_t set;
+          CPU_ZERO(&set);
+          CPU_SET(static_cast<int>(cpu_id), &set);
+          (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
       }
     }
-  }
 #endif
 
-  while (true) {
-    std::shared_ptr<Job> job;
-    loom_npu_fault_kind_t injected_fault = LOOM_NPU_FAULT_NONE;
-    {
-      std::unique_lock<std::mutex> lock(impl->mu);
-      impl->cv_work.wait(lock, [&]() {
-        return !impl->queue.empty() || impl->shutting_down;
-      });
-      if (impl->queue.empty() && impl->shutting_down) {
-        break;
-      }
-      job = std::move(impl->queue.front());
-      impl->queue.pop_front();
-      if (impl->poisoned || job->cancelled) {
-        job->cancelled = true;
-        job->done = true;
-        job->status_code = IREE_STATUS_ABORTED;
-        job->status_msg = "NPU context poisoned/drained";
-        impl->cv_done.notify_all();
-        continue;
-      }
-      impl->worker_busy = true;
-      auto fit = impl->faults.find(FaultKey{job->layer, job->op});
-      if (fit != impl->faults.end()) {
-        injected_fault = fit->second;
-        impl->faults.erase(fit);
-      }
-    }
-
-    iree_status_code_t code = IREE_STATUS_OK;
-    std::string msg;
-
-    if (injected_fault == LOOM_NPU_FAULT_RUNTIME_ERROR) {
-      impl->healthy.store(false, std::memory_order_release);
-      code = IREE_STATUS_INTERNAL;
-      msg = "injected NPU runtime error";
-    } else if (injected_fault == LOOM_NPU_FAULT_TIMEOUT_RECOVERABLE) {
-      // Wait until poisoned/shutting_down (so drain retires cleanly!) or a
-      // bounded synthetic watchdog duration (200 ms).
-      std::unique_lock<std::mutex> lock(impl->mu);
-      uint32_t wait_ms = std::min<uint32_t>(impl->watchdog_ms, 200u);
-      impl->cv_work.wait_for(
-          lock, std::chrono::milliseconds(wait_ms),
-          [&]() { return impl->poisoned || impl->shutting_down; });
-      impl->healthy.store(false, std::memory_order_release);
-      code = IREE_STATUS_DEADLINE_EXCEEDED;
-      msg = "injected recoverable NPU watchdog timeout";
-    } else if (injected_fault == LOOM_NPU_FAULT_UNRETIRABLE) {
-      // Simulate a permanently stuck hardware DMA that does NOT retire during
-      // drain_and_poison; staging_pool remains alive and quarantined.
-      impl->healthy.store(false, std::memory_order_release);
-      std::unique_lock<std::mutex> lock(impl->mu);
-      impl->cv_unretirable.wait(lock, []() { return false; });
-      return;
-    } else {
-      size_t layer_idx = static_cast<size_t>(job->layer - impl->begin_layer);
-      bool ok = false;
-      if (impl->use_mock) {
-        if (job->op == LOOM_NPU_OP_SHARED_FFN) {
-          ok = ExecuteMockSharedFfn(impl.get(), layer_idx, job->tokens,
-                                    job->input_bf16, job->output_bf16, &code,
-                                    &msg);
-        } else {
-          WeightSlot slot = static_cast<WeightSlot>(job->op);
-          ok = ExecuteMockSingleGemm(impl.get(), layer_idx, slot, job->tokens,
-                                     job->input_bf16, job->output_bf16, &code,
-                                     &msg);
+    while (true) {
+      std::shared_ptr<Job> job;
+      loom_npu_fault_kind_t injected_fault = LOOM_NPU_FAULT_NONE;
+      {
+        std::unique_lock<std::mutex> lock(impl->mu);
+        impl->cv_work.wait(lock, [&]() {
+          return !impl->queue.empty() || impl->shutting_down;
+        });
+        if (impl->queue.empty() && impl->shutting_down) {
+          break;
         }
-      } else {
-        if (job->op == LOOM_NPU_OP_SHARED_FFN) {
-          ok = ExecuteXrtSharedFfn(impl.get(), layer_idx, job->tokens,
-                                   job->input_bf16, job->output_bf16, &code,
-                                   &msg);
-        } else {
-          WeightSlot slot = static_cast<WeightSlot>(job->op);
-          ok = ExecuteXrtSingleGemm(impl.get(), layer_idx, slot, job->tokens,
-                                    job->input_bf16, job->output_bf16, &code,
-                                    &msg);
+        job = std::move(impl->queue.front());
+        impl->queue.pop_front();
+        if (impl->poisoned || impl->quarantined ||
+            !impl->healthy.load(std::memory_order_acquire) || job->cancelled) {
+          job->cancelled = true;
+          job->done = true;
+          job->status_code = IREE_STATUS_ABORTED;
+          job->status_msg = "NPU context poisoned/drained";
+          impl->cv_done.notify_all();
+          continue;
+        }
+        impl->worker_busy = true;
+        auto fit = impl->faults.find(FaultKey{job->layer, job->op});
+        if (fit != impl->faults.end()) {
+          injected_fault = fit->second;
+          impl->faults.erase(fit);
         }
       }
-      if (!ok) {
+
+      iree_status_code_t code = IREE_STATUS_OK;
+      std::string msg;
+
+      try {
+        if (injected_fault == LOOM_NPU_FAULT_RUNTIME_ERROR) {
+          impl->healthy.store(false, std::memory_order_release);
+          code = IREE_STATUS_INTERNAL;
+          msg = "injected NPU runtime error";
+        } else if (injected_fault == LOOM_NPU_FAULT_TIMEOUT_RECOVERABLE) {
+          // Wait until poisoned/shutting_down (so drain retires cleanly!) or a
+          // bounded synthetic watchdog duration (200 ms).
+          std::unique_lock<std::mutex> lock(impl->mu);
+          uint32_t wait_ms = std::min<uint32_t>(impl->watchdog_ms, 200u);
+          impl->cv_work.wait_for(
+              lock, std::chrono::milliseconds(wait_ms),
+              [&]() { return impl->poisoned || impl->shutting_down; });
+          impl->healthy.store(false, std::memory_order_release);
+          code = IREE_STATUS_DEADLINE_EXCEEDED;
+          msg = "injected recoverable NPU watchdog timeout";
+        } else if (injected_fault == LOOM_NPU_FAULT_UNRETIRABLE) {
+          // Simulate a permanently stuck hardware DMA that does NOT retire
+          // during drain_and_poison; cancel any already-queued jobs so they
+          // cannot execute on quarantined staging BOs, then block forever.
+          std::unique_lock<std::mutex> lock(impl->mu);
+          PoisonAndCancelQueuedLocked(
+              impl.get(), "NPU context poisoned by unretirable fault");
+          impl->cv_done.notify_all();
+          impl->cv_unretirable.wait(lock, []() { return false; });
+          return;
+        } else {
+          size_t layer_idx = static_cast<size_t>(job->layer - impl->begin_layer);
+          bool ok = false;
+          if (impl->use_mock) {
+            if (job->op == LOOM_NPU_OP_SHARED_FFN) {
+              ok = ExecuteMockSharedFfn(impl.get(), layer_idx, job->tokens,
+                                        job->input_bf16, job->output_bf16,
+                                        &code, &msg);
+            } else {
+              WeightSlot slot = static_cast<WeightSlot>(job->op);
+              ok = ExecuteMockSingleGemm(impl.get(), layer_idx, slot,
+                                         job->tokens, job->input_bf16,
+                                         job->output_bf16, &code, &msg);
+            }
+          } else {
+            if (job->op == LOOM_NPU_OP_SHARED_FFN) {
+              ok = ExecuteXrtSharedFfn(impl.get(), layer_idx, job->tokens,
+                                       job->input_bf16, job->output_bf16, &code,
+                                       &msg);
+            } else {
+              WeightSlot slot = static_cast<WeightSlot>(job->op);
+              ok = ExecuteXrtSingleGemm(impl.get(), layer_idx, slot,
+                                        job->tokens, job->input_bf16,
+                                        job->output_bf16, &code, &msg);
+            }
+          }
+          if (!ok) {
+            impl->healthy.store(false, std::memory_order_release);
+          }
+        }
+      } catch (const std::exception& e) {
         impl->healthy.store(false, std::memory_order_release);
+        code = IREE_STATUS_INTERNAL;
+        try {
+          msg = std::string("worker exception: ") + e.what();
+        } catch (...) {
+        }
+      } catch (...) {
+        impl->healthy.store(false, std::memory_order_release);
+        code = IREE_STATUS_INTERNAL;
       }
-    }
 
-    {
-      std::lock_guard<std::mutex> lock(impl->mu);
-      job->status_code = code;
-      job->status_msg = std::move(msg);
-      job->done = true;
-      impl->worker_busy = false;
+      {
+        std::lock_guard<std::mutex> lock(impl->mu);
+        if (code != IREE_STATUS_OK) {
+          PoisonAndCancelQueuedLocked(
+              impl.get(), "NPU context poisoned after prior failure");
+        }
+        job->status_code = code;
+        job->status_msg = std::move(msg);
+        job->done = true;
+        impl->worker_busy = false;
+      }
+      impl->cv_done.notify_all();
     }
-    impl->cv_done.notify_all();
+  } catch (...) {
+    try {
+      impl->healthy.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> lock(impl->mu);
+      PoisonAndCancelQueuedLocked(impl.get(), "NPU worker terminated on error");
+      impl->worker_busy = false;
+      impl->cv_done.notify_all();
+    } catch (...) {
+    }
   }
+}
+
+iree_status_t HandleInitFailureCStr(loom_npu_mode_t mode,
+                                    iree_status_code_t code,
+                                    const char* reason,
+                                    loom_npu_ctx_t** out_ctx) noexcept {
+  *out_ctx = nullptr;
+  const char* msg = (reason != nullptr) ? reason : "unknown NPU init error";
+  if (mode == LOOM_NPU_MODE_AUTO) {
+    std::fprintf(stderr, "[loom-npu] AUTO fallback to GPU: %s\n", msg);
+    return iree_ok_status();
+  }
+  return iree_make_status(code, "%s", msg);
 }
 
 iree_status_t HandleInitFailure(loom_npu_mode_t mode,
                                 iree_status_code_t code,
                                 const std::string& reason,
-                                loom_npu_ctx_t** out_ctx) {
-  *out_ctx = nullptr;
-  if (mode == LOOM_NPU_MODE_AUTO) {
-    std::fprintf(stderr, "[loom-npu] AUTO fallback to GPU: %s\n",
-                 reason.c_str());
-    return iree_ok_status();
-  }
-  return iree_make_status(code, "%s", reason.c_str());
+                                loom_npu_ctx_t** out_ctx) noexcept {
+  return HandleInitFailureCStr(mode, code, reason.c_str(), out_ctx);
 }
 
 }  // namespace
@@ -2578,6 +2765,24 @@ struct loom_npu_ctx {
 };
 
 extern "C" {
+
+bool loom_npu_validate_kernel_bundle_json_for_test(const char* json_path,
+                                                   const char* dtype,
+                                                   uint32_t k,
+                                                   uint32_t n) {
+  try {
+    if (json_path == nullptr || dtype == nullptr) return false;
+    JsonVal meta_json;
+    std::string err;
+    if (!ParseJsonFile(fs::path(json_path), &meta_json, &err)) return false;
+    KernelBundleMeta meta;
+    std::string stem = KernelStem(dtype, k, n);
+    return ParseAndValidateKernelBundleMeta(meta_json, stem, dtype, k, n, &meta,
+                                            &err);
+  } catch (...) {
+    return false;
+  }
+}
 
 iree_status_t loom_npu_init(const char* manifest_path,
                             uint32_t begin_layer,
@@ -2600,288 +2805,302 @@ iree_status_t loom_npu_init(const char* manifest_path,
                             static_cast<int>(mode));
   }
 
-  ParsedManifest mf;
-  std::string err;
-  if (!ParseAndValidateManifest(manifest_path, begin_layer, end_layer,
-                                max_tile_tokens, &mf, &err)) {
-    return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT, err, out_ctx);
-  }
-
-  // Select backend ("xrt" default, "mock" for deterministic CPU tests).
-  bool use_mock = false;
-  if (const char* backend_env = std::getenv("LOOM_NPU_BACKEND")) {
-    std::string b(backend_env);
-    if (b == "mock") {
-      use_mock = true;
-    } else if (b.empty() || b == "xrt") {
-      use_mock = false;
-    } else {
-      return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT,
-                               "unknown LOOM_NPU_BACKEND: " + b, out_ctx);
+  try {
+    ParsedManifest mf;
+    std::string err;
+    if (!ParseAndValidateManifest(manifest_path, begin_layer, end_layer,
+                                  max_tile_tokens, &mf, &err)) {
+      return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT, err,
+                               out_ctx);
     }
-  }
 
-  auto impl = std::make_shared<ContextImpl>();
-  impl->use_mock = use_mock;
-  impl->begin_layer = begin_layer;
-  impl->end_layer = end_layer;
-  impl->op_widths = mf.op_widths;
-  impl->watchdog_ms = ReadEnvUint32("LOOM_NPU_TIMEOUT_MS", kDefaultWatchdogMs);
-  impl->drain_grace_ms =
-      ReadEnvUint32("LOOM_NPU_DRAIN_GRACE_MS", kDefaultDrainGraceMs);
-
-  // Determine peak K and N across enabled slots in [begin_layer, end_layer)
-  // and clamp tile_tokens so the 2-slot ping-pong staging pool stays <= 128 MiB.
-  uint32_t max_k = 0;
-  uint32_t max_n = 0;
-  const size_t num_slice_layers = static_cast<size_t>(end_layer - begin_layer);
-  for (size_t li = 0; li < num_slice_layers; ++li) {
-    for (size_t s = 0; s < kSlotCount; ++s) {
-      if (!mf.has_entry[li][s]) continue;
-      max_k = std::max(max_k, mf.layer_entries[li][s].cols);
-      max_n = std::max(max_n, mf.layer_entries[li][s].rows);
+    // Select backend ("xrt" default, "mock" for deterministic CPU tests).
+    bool use_mock = false;
+    if (const char* backend_env = std::getenv("LOOM_NPU_BACKEND")) {
+      std::string b(backend_env);
+      if (b == "mock") {
+        use_mock = true;
+      } else if (b.empty() || b == "xrt") {
+        use_mock = false;
+      } else {
+        return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT,
+                                 "unknown LOOM_NPU_BACKEND: " + b, out_ctx);
+      }
     }
-  }
 
-  uint32_t eff_tile_tokens = max_tile_tokens;
-  if (max_k > 0 && max_n > 0) {
-    const size_t bytes_per_row_pair =
-        (static_cast<size_t>(max_k) + static_cast<size_t>(max_n)) * 2u;
-    const size_t max_rows_for_budget =
-        kMaxStagingPoolBytes / (2u * bytes_per_row_pair);
-    uint32_t budget_tile =
-        static_cast<uint32_t>((max_rows_for_budget / kMStep) * kMStep);
-    if (budget_tile < kMStep) budget_tile = kMStep;
-    if (eff_tile_tokens > budget_tile) eff_tile_tokens = budget_tile;
-  }
-  impl->tile_tokens = eff_tile_tokens;
-  impl->staging_pool = std::make_shared<StagingPool>();
-  impl->staging_pool->a_slot_bytes =
-      static_cast<size_t>(eff_tile_tokens) * max_k * 2u;
-  impl->staging_pool->c_slot_bytes =
-      static_cast<size_t>(eff_tile_tokens) * max_n * 2u;
+    auto impl = std::make_shared<ContextImpl>();
+    impl->use_mock = use_mock;
+    impl->begin_layer = begin_layer;
+    impl->end_layer = end_layer;
+    impl->op_widths = mf.op_widths;
+    impl->watchdog_ms =
+        ReadEnvUint32("LOOM_NPU_TIMEOUT_MS", kDefaultWatchdogMs);
+    impl->drain_grace_ms =
+        ReadEnvUint32("LOOM_NPU_DRAIN_GRACE_MS", kDefaultDrainGraceMs);
 
-  std::ifstream wf(mf.weights_path, std::ios::binary);
-  if (!wf) {
-    return HandleInitFailure(
-        mode, IREE_STATUS_NOT_FOUND,
-        "cannot reopen weights file: " + mf.weights_path.string(), out_ctx);
-  }
-
-  auto read_entry_raw = [&](const WeightEntry& we,
-                            std::vector<uint8_t>* raw) -> bool {
-    raw->resize(static_cast<size_t>(we.byte_len));
-    wf.seekg(static_cast<std::streamoff>(we.offset));
-    if (!wf ||
-        !wf.read(reinterpret_cast<char*>(raw->data()),
-                 static_cast<std::streamsize>(we.byte_len)) ||
-        static_cast<uint64_t>(wf.gcount()) != we.byte_len) {
-      err = "failed reading weight bytes for layer " + std::to_string(we.layer);
-      return false;
-    }
-    return true;
-  };
-
-  if (use_mock) {
-    impl->mock_rt = std::make_unique<MockRuntime>();
-    impl->mock_rt->weights.resize(num_slice_layers);
+    // Determine peak K and N across enabled slots in [begin_layer, end_layer)
+    // and clamp tile_tokens so the 2-slot ping-pong staging pool stays <= 128 MiB.
+    uint32_t max_k = 0;
+    uint32_t max_n = 0;
+    const size_t num_slice_layers = static_cast<size_t>(end_layer - begin_layer);
     for (size_t li = 0; li < num_slice_layers; ++li) {
       for (size_t s = 0; s < kSlotCount; ++s) {
         if (!mf.has_entry[li][s]) continue;
-        const WeightEntry& we = mf.layer_entries[li][s];
-        std::vector<uint8_t> raw;
-        if (!read_entry_raw(we, &raw)) {
-          return HandleInitFailure(mode, IREE_STATUS_DATA_LOSS, err, out_ctx);
-        }
-        MockWeight mw;
-        mw.rows = we.rows;
-        mw.cols = we.cols;
-        const size_t total = static_cast<size_t>(we.rows) * we.cols;
-        mw.data_nk.resize(total);
-        if (we.dtype == "bfp16ebs8") {
-          DecodeBfp16ToF32(raw.data(), total, mw.data_nk.data());
-        } else {
-          const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
-          for (size_t i = 0; i < total; ++i) mw.data_nk[i] = Bf16ToF32(src[i]);
-        }
-        impl->mock_rt->weights[li][s] = std::move(mw);
+        max_k = std::max(max_k, mf.layer_entries[li][s].cols);
+        max_n = std::max(max_n, mf.layer_entries[li][s].rows);
       }
     }
-    for (size_t stg = 0; stg < 2; ++stg) {
-      impl->staging_pool->host_a[stg].assign(
-          impl->staging_pool->a_slot_bytes / 2u, 0u);
-      impl->staging_pool->host_c[stg].assign(
-          impl->staging_pool->c_slot_bytes / 2u, 0u);
+
+    uint32_t eff_tile_tokens = max_tile_tokens;
+    if (max_k > 0 && max_n > 0) {
+      const size_t bytes_per_row_pair =
+          (static_cast<size_t>(max_k) + static_cast<size_t>(max_n)) * 2u;
+      const size_t max_rows_for_budget =
+          kMaxStagingPoolBytes / (2u * bytes_per_row_pair);
+      uint32_t budget_tile =
+          static_cast<uint32_t>((max_rows_for_budget / kMStep) * kMStep);
+      if (budget_tile < kMStep) budget_tile = kMStep;
+      if (eff_tile_tokens > budget_tile) eff_tile_tokens = budget_tile;
     }
-  } else {
-    auto rt = std::make_shared<XrtRuntime>();
-    if (!rt->api.Load(&err)) {
-      return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err, out_ctx);
-    }
-    try {
-      rt->api.dev_ctor(&rt->device, 0u);
-      rt->device_valid = true;
-    } catch (const std::exception& e) {
+    impl->tile_tokens = eff_tile_tokens;
+    impl->staging_pool = std::make_shared<StagingPool>();
+    impl->staging_pool->a_slot_bytes =
+        static_cast<size_t>(eff_tile_tokens) * max_k * 2u;
+    impl->staging_pool->c_slot_bytes =
+        static_cast<size_t>(eff_tile_tokens) * max_n * 2u;
+
+    std::ifstream wf(mf.weights_path, std::ios::binary);
+    if (!wf) {
       return HandleInitFailure(
-          mode, IREE_STATUS_UNAVAILABLE,
-          std::string("failed to open XRT device 0: ") + e.what(), out_ctx);
-    } catch (...) {
-      return HandleInitFailure(
-          mode, IREE_STATUS_UNAVAILABLE,
-          "unknown exception opening XRT device 0", out_ctx);
+          mode, IREE_STATUS_NOT_FOUND,
+          "cannot reopen weights file: " + mf.weights_path.string(), out_ctx);
     }
 
-    // Collect unique (dtype, K, N) kernel bundles needed for [begin, end).
-    std::vector<std::tuple<std::string, uint32_t, uint32_t>> needed_keys;
-    std::vector<std::string> needed_stems;
-    for (size_t li = 0; li < num_slice_layers; ++li) {
-      for (size_t s = 0; s < kSlotCount; ++s) {
-        if (!mf.has_entry[li][s]) continue;
-        const WeightEntry& we = mf.layer_entries[li][s];
-        auto key = std::make_tuple(we.dtype, we.cols, we.rows);
-        if (std::find(needed_keys.begin(), needed_keys.end(), key) ==
-            needed_keys.end()) {
-          needed_keys.push_back(key);
-          needed_stems.push_back(KernelStem(we.dtype, we.cols, we.rows));
-        }
+    auto read_entry_raw = [&](const WeightEntry& we,
+                              std::vector<uint8_t>* raw) -> bool {
+      raw->resize(static_cast<size_t>(we.byte_len));
+      wf.seekg(static_cast<std::streamoff>(we.offset));
+      if (!wf ||
+          !wf.read(reinterpret_cast<char*>(raw->data()),
+                   static_cast<std::streamsize>(we.byte_len)) ||
+          static_cast<uint64_t>(wf.gcount()) != we.byte_len) {
+        err =
+            "failed reading weight bytes for layer " + std::to_string(we.layer);
+        return false;
       }
-    }
+      return true;
+    };
 
-    if (!needed_keys.empty()) {
-      fs::path xclbin_dir;
-      if (!DiscoverXclbinDir(mf, needed_stems, &xclbin_dir, &err)) {
-        return HandleInitFailure(mode, IREE_STATUS_NOT_FOUND, err, out_ctx);
-      }
-      for (const auto& [dt, k, n] : needed_keys) {
-        std::unique_ptr<XrtKernelBundle> kb;
-        if (!LoadXrtKernelBundle(rt.get(), xclbin_dir, dt, k, n, &kb, &err)) {
-          return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err, out_ctx);
-        }
-        rt->kernels[std::make_tuple(dt, k, n)] = std::move(kb);
-      }
-
-      // Allocate resident weight BOs strictly for [begin_layer, end_layer).
-      rt->weight_bos.resize(num_slice_layers);
-      rt->slot_kernels.resize(num_slice_layers);
+    if (use_mock) {
+      impl->mock_rt = std::make_unique<MockRuntime>();
+      impl->mock_rt->weights.resize(num_slice_layers);
       for (size_t li = 0; li < num_slice_layers; ++li) {
-        rt->slot_kernels[li].fill(nullptr);
         for (size_t s = 0; s < kSlotCount; ++s) {
           if (!mf.has_entry[li][s]) continue;
           const WeightEntry& we = mf.layer_entries[li][s];
-          XrtKernelBundle* kb =
-              rt->kernels.at(std::make_tuple(we.dtype, we.cols, we.rows)).get();
-          rt->slot_kernels[li][s] = kb;
-
           std::vector<uint8_t> raw;
           if (!read_entry_raw(we, &raw)) {
             return HandleInitFailure(mode, IREE_STATUS_DATA_LOSS, err, out_ctx);
           }
-          std::vector<uint8_t> packed;
-          if (kb->dtype == "bfp16ebs8") {
-            if (we.dtype == "bfp16ebs8") {
+          MockWeight mw;
+          mw.rows = we.rows;
+          mw.cols = we.cols;
+          const size_t total = static_cast<size_t>(we.rows) * we.cols;
+          mw.data_nk.resize(total);
+          if (we.dtype == "bfp16ebs8") {
+            DecodeBfp16ToF32(raw.data(), total, mw.data_nk.data());
+          } else {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
+            for (size_t i = 0; i < total; ++i) mw.data_nk[i] = Bf16ToF32(src[i]);
+          }
+          impl->mock_rt->weights[li][s] = std::move(mw);
+        }
+      }
+      for (size_t stg = 0; stg < 2; ++stg) {
+        impl->staging_pool->host_a[stg].assign(
+            impl->staging_pool->a_slot_bytes / 2u, 0u);
+        impl->staging_pool->host_c[stg].assign(
+            impl->staging_pool->c_slot_bytes / 2u, 0u);
+      }
+    } else {
+      auto rt = std::make_shared<XrtRuntime>();
+      if (!rt->api.Load(&err)) {
+        return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err, out_ctx);
+      }
+      try {
+        rt->api.dev_ctor(&rt->device, 0u);
+        rt->device_valid = true;
+      } catch (const std::exception& e) {
+        return HandleInitFailure(
+            mode, IREE_STATUS_UNAVAILABLE,
+            std::string("failed to open XRT device 0: ") + e.what(), out_ctx);
+      } catch (...) {
+        return HandleInitFailure(
+            mode, IREE_STATUS_UNAVAILABLE,
+            "unknown exception opening XRT device 0", out_ctx);
+      }
+
+      // Collect unique (dtype, K, N) kernel bundles needed for [begin, end).
+      std::vector<std::tuple<std::string, uint32_t, uint32_t>> needed_keys;
+      std::vector<std::string> needed_stems;
+      for (size_t li = 0; li < num_slice_layers; ++li) {
+        for (size_t s = 0; s < kSlotCount; ++s) {
+          if (!mf.has_entry[li][s]) continue;
+          const WeightEntry& we = mf.layer_entries[li][s];
+          auto key = std::make_tuple(we.dtype, we.cols, we.rows);
+          if (std::find(needed_keys.begin(), needed_keys.end(), key) ==
+              needed_keys.end()) {
+            needed_keys.push_back(key);
+            needed_stems.push_back(KernelStem(we.dtype, we.cols, we.rows));
+          }
+        }
+      }
+
+      if (!needed_keys.empty()) {
+        fs::path xclbin_dir;
+        if (!DiscoverXclbinDir(mf, needed_stems, &xclbin_dir, &err)) {
+          return HandleInitFailure(mode, IREE_STATUS_NOT_FOUND, err, out_ctx);
+        }
+        for (const auto& [dt, k, n] : needed_keys) {
+          std::unique_ptr<XrtKernelBundle> kb;
+          if (!LoadXrtKernelBundle(rt.get(), xclbin_dir, dt, k, n, &kb, &err)) {
+            return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err,
+                                     out_ctx);
+          }
+          rt->kernels[std::make_tuple(dt, k, n)] = std::move(kb);
+        }
+
+        // Allocate resident weight BOs strictly for [begin_layer, end_layer).
+        rt->weight_bos.resize(num_slice_layers);
+        rt->slot_kernels.resize(num_slice_layers);
+        for (size_t li = 0; li < num_slice_layers; ++li) {
+          rt->slot_kernels[li].fill(nullptr);
+          for (size_t s = 0; s < kSlotCount; ++s) {
+            if (!mf.has_entry[li][s]) continue;
+            const WeightEntry& we = mf.layer_entries[li][s];
+            auto kit =
+                rt->kernels.find(std::make_tuple(we.dtype, we.cols, we.rows));
+            if (kit == rt->kernels.end() || !kit->second) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INTERNAL,
+                  "missing loaded kernel bundle for weight entry", out_ctx);
+            }
+            XrtKernelBundle* kb = kit->second.get();
+            if (we.dtype != kb->dtype) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INVALID_ARGUMENT,
+                  "weight entry dtype does not match kernel bundle dtype",
+                  out_ctx);
+            }
+            rt->slot_kernels[li][s] = kb;
+
+            std::vector<uint8_t> raw;
+            if (!read_entry_raw(we, &raw)) {
+              return HandleInitFailure(mode, IREE_STATUS_DATA_LOSS, err,
+                                       out_ctx);
+            }
+            std::vector<uint8_t> packed;
+            if (kb->dtype == "bfp16ebs8") {
               packed = PackWeightsBfp16C32(raw.data(), we.rows, we.cols,
                                            kb->tile_n, kb->tile_k, kb->columns);
-            } else {
-              std::vector<uint8_t> bfp(
-                  (static_cast<size_t>(we.rows) * we.cols / kBfpBlock) *
-                  kBfpBlockBytes);
-              EncodeBf16ToBfp16ScalarConvEven(
-                  reinterpret_cast<const uint16_t*>(raw.data()),
-                  static_cast<size_t>(we.rows) * we.cols, bfp.data());
-              packed = PackWeightsBfp16C32(bfp.data(), we.rows, we.cols,
-                                           kb->tile_n, kb->tile_k, kb->columns);
-            }
-          } else {
-            if (we.dtype == "bf16") {
+            } else if (kb->dtype == "bf16") {
               packed = PackWeightsBf16C32(
                   reinterpret_cast<const uint16_t*>(raw.data()), we.rows,
                   we.cols, kb->tile_n, kb->tile_k, kb->columns);
             } else {
-              std::vector<uint16_t> w_bf16(static_cast<size_t>(we.rows) *
-                                           we.cols);
-              DecodeBfp16ToBf16(raw.data(), w_bf16.size(), w_bf16.data());
-              packed = PackWeightsBf16C32(w_bf16.data(), we.rows, we.cols,
-                                          kb->tile_n, kb->tile_k, kb->columns);
+              return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT,
+                                       "unsupported kernel dtype: " + kb->dtype,
+                                       out_ctx);
+            }
+
+            try {
+              XrtBo bo;
+              bo.api = &rt->api;
+              rt->api.bo_ctor(&bo.handle, &rt->device, packed.size(),
+                              kXrtBoFlagsHostOnly,
+                              static_cast<uint32_t>(kb->grp_b));
+              bo.valid = true;
+              bo.bytes = packed.size();
+              bo.mapped = rt->api.bo_map(&bo.handle);
+              std::memcpy(bo.mapped, packed.data(), packed.size());
+              rt->api.bo_sync(&bo.handle, kXclBoSyncToDevice, packed.size(), 0);
+              rt->weight_bos[li][s] = std::move(bo);
+            } catch (const std::exception& e) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                  std::string("failed allocating resident weight BO: ") +
+                      e.what(),
+                  out_ctx);
+            } catch (...) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                  "unknown exception allocating resident weight BO", out_ctx);
             }
           }
+        }
 
-          try {
-            XrtBo bo;
-            bo.api = &rt->api;
-            rt->api.bo_ctor(&bo.handle, &rt->device, packed.size(),
+        // Pre-allocate persistent 2-slot ping-pong staging BO pool (<= 128 MiB),
+        // shared across all loaded hardware contexts (verified on Ciru NPU2).
+        impl->staging_pool->rt_ref = rt;
+        XrtKernelBundle* first_kb = rt->kernels.begin()->second.get();
+        try {
+          for (size_t stg = 0; stg < 2; ++stg) {
+            XrtBo& ba = impl->staging_pool->bo_a[stg];
+            ba.api = &rt->api;
+            rt->api.bo_ctor(&ba.handle, &rt->device,
+                            impl->staging_pool->a_slot_bytes,
                             kXrtBoFlagsHostOnly,
-                            static_cast<uint32_t>(kb->grp_b));
-            bo.valid = true;
-            bo.bytes = packed.size();
-            bo.mapped = rt->api.bo_map(&bo.handle);
-            std::memcpy(bo.mapped, packed.data(), packed.size());
-            rt->api.bo_sync(&bo.handle, kXclBoSyncToDevice, packed.size(), 0);
-            rt->weight_bos[li][s] = std::move(bo);
-          } catch (const std::exception& e) {
-            return HandleInitFailure(
-                mode, IREE_STATUS_RESOURCE_EXHAUSTED,
-                std::string("failed allocating resident weight BO: ") +
-                    e.what(),
-                out_ctx);
-          } catch (...) {
-            return HandleInitFailure(
-                mode, IREE_STATUS_RESOURCE_EXHAUSTED,
-                "unknown exception allocating resident weight BO", out_ctx);
+                            static_cast<uint32_t>(first_kb->grp_a));
+            ba.valid = true;
+            ba.bytes = impl->staging_pool->a_slot_bytes;
+            ba.mapped = rt->api.bo_map(&ba.handle);
+            std::memset(ba.mapped, 0, ba.bytes);
+            rt->api.bo_sync(&ba.handle, kXclBoSyncToDevice, ba.bytes, 0);
+
+            XrtBo& bc = impl->staging_pool->bo_c[stg];
+            bc.api = &rt->api;
+            rt->api.bo_ctor(&bc.handle, &rt->device,
+                            impl->staging_pool->c_slot_bytes,
+                            kXrtBoFlagsHostOnly,
+                            static_cast<uint32_t>(first_kb->grp_c));
+            bc.valid = true;
+            bc.bytes = impl->staging_pool->c_slot_bytes;
+            bc.mapped = rt->api.bo_map(&bc.handle);
+            std::memset(bc.mapped, 0, bc.bytes);
+            rt->api.bo_sync(&bc.handle, kXclBoSyncToDevice, bc.bytes, 0);
           }
+        } catch (const std::exception& e) {
+          return HandleInitFailure(
+              mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+              std::string("failed allocating ping-pong staging BOs: ") +
+                  e.what(),
+              out_ctx);
+        } catch (...) {
+          return HandleInitFailure(
+              mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+              "unknown exception allocating ping-pong staging BOs", out_ctx);
         }
       }
-
-      // Pre-allocate persistent 2-slot ping-pong staging BO pool (<= 128 MiB),
-      // shared across all loaded hardware contexts (verified on Ciru NPU2).
-      impl->staging_pool->rt_ref = rt;
-      XrtKernelBundle* first_kb = rt->kernels.begin()->second.get();
-      try {
-        for (size_t stg = 0; stg < 2; ++stg) {
-          XrtBo& ba = impl->staging_pool->bo_a[stg];
-          ba.api = &rt->api;
-          rt->api.bo_ctor(&ba.handle, &rt->device,
-                          impl->staging_pool->a_slot_bytes,
-                          kXrtBoFlagsHostOnly,
-                          static_cast<uint32_t>(first_kb->grp_a));
-          ba.valid = true;
-          ba.bytes = impl->staging_pool->a_slot_bytes;
-          ba.mapped = rt->api.bo_map(&ba.handle);
-          std::memset(ba.mapped, 0, ba.bytes);
-          rt->api.bo_sync(&ba.handle, kXclBoSyncToDevice, ba.bytes, 0);
-
-          XrtBo& bc = impl->staging_pool->bo_c[stg];
-          bc.api = &rt->api;
-          rt->api.bo_ctor(&bc.handle, &rt->device,
-                          impl->staging_pool->c_slot_bytes,
-                          kXrtBoFlagsHostOnly,
-                          static_cast<uint32_t>(first_kb->grp_c));
-          bc.valid = true;
-          bc.bytes = impl->staging_pool->c_slot_bytes;
-          bc.mapped = rt->api.bo_map(&bc.handle);
-          std::memset(bc.mapped, 0, bc.bytes);
-          rt->api.bo_sync(&bc.handle, kXclBoSyncToDevice, bc.bytes, 0);
-        }
-      } catch (const std::exception& e) {
-        return HandleInitFailure(
-            mode, IREE_STATUS_RESOURCE_EXHAUSTED,
-            std::string("failed allocating ping-pong staging BOs: ") + e.what(),
-            out_ctx);
-      } catch (...) {
-        return HandleInitFailure(
-            mode, IREE_STATUS_RESOURCE_EXHAUSTED,
-            "unknown exception allocating ping-pong staging BOs", out_ctx);
-      }
+      impl->xrt_rt = std::move(rt);
     }
-    impl->xrt_rt = std::move(rt);
+
+    // Allocate outer handle before launching worker so thread creation is the
+    // final fallible operation.
+    auto ctx = std::make_unique<loom_npu_ctx>();
+    impl->worker = std::thread(WorkerLoop, impl);
+    ctx->impl = std::move(impl);
+    *out_ctx = ctx.release();
+    return iree_ok_status();
+  } catch (const std::bad_alloc&) {
+    return HandleInitFailureCStr(mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                                 "out of memory in loom_npu_init", out_ctx);
+  } catch (const std::exception& e) {
+    return HandleInitFailureCStr(mode, IREE_STATUS_INTERNAL, e.what(), out_ctx);
+  } catch (...) {
+    return HandleInitFailureCStr(mode, IREE_STATUS_INTERNAL,
+                                 "unknown C++ exception in loom_npu_init",
+                                 out_ctx);
   }
-
-  // Launch dedicated async worker thread holding a shared ref to ContextImpl.
-  impl->worker = std::thread(WorkerLoop, impl);
-
-  loom_npu_ctx_t* ctx = new loom_npu_ctx();
-  ctx->impl = std::move(impl);
-  *out_ctx = ctx;
-  return iree_ok_status();
 }
 
 iree_status_t loom_npu_submit(loom_npu_ctx_t* ctx,
@@ -2891,174 +3110,214 @@ iree_status_t loom_npu_submit(loom_npu_ctx_t* ctx,
                               const uint16_t* input_bf16,
                               uint16_t* output_bf16,
                               loom_npu_ticket_t* out_ticket) {
-  if (ctx == nullptr || !ctx->impl || out_ticket == nullptr ||
-      input_bf16 == nullptr || output_bf16 == nullptr || tokens == 0) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "invalid arguments to loom_npu_submit");
-  }
-  if (op < 0 || op >= LOOM_NPU_OP_COUNT) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "invalid loom_npu_op_t: %d", static_cast<int>(op));
-  }
-  auto& impl = *ctx->impl;
-  if (layer < impl.begin_layer || layer >= impl.end_layer) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "layer %u outside initialized range [%u, %u)",
-                            layer, impl.begin_layer, impl.end_layer);
-  }
-  if (impl.op_widths[op] == 0) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "op %d is disabled (width=0)",
-                            static_cast<int>(op));
-  }
-  bool is_qsa = (layer % 4) == 3;
-  if ((op == LOOM_NPU_OP_GDN_Z || op == LOOM_NPU_OP_GDN_OUT_HI) && is_qsa) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "GDN op %d submitted on QSA layer %u",
-                            static_cast<int>(op), layer);
-  }
-  if ((op == LOOM_NPU_OP_QSA_Q_HI || op == LOOM_NPU_OP_QSA_OUT_HI) && !is_qsa) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "QSA op %d submitted on GDN layer %u",
-                            static_cast<int>(op), layer);
-  }
+  try {
+    if (ctx == nullptr || !ctx->impl || out_ticket == nullptr ||
+        input_bf16 == nullptr || output_bf16 == nullptr || tokens == 0) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "invalid arguments to loom_npu_submit");
+    }
+    if (op < 0 || op >= LOOM_NPU_OP_COUNT) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "invalid loom_npu_op_t: %d",
+                              static_cast<int>(op));
+    }
+    auto& impl = *ctx->impl;
+    if (layer < impl.begin_layer || layer >= impl.end_layer) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "layer %u outside initialized range [%u, %u)",
+                              layer, impl.begin_layer, impl.end_layer);
+    }
+    if (impl.op_widths[op] == 0) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "op %d is disabled (width=0)",
+                              static_cast<int>(op));
+    }
+    bool is_qsa = (layer % 4) == 3;
+    if ((op == LOOM_NPU_OP_GDN_Z || op == LOOM_NPU_OP_GDN_OUT_HI) && is_qsa) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "GDN op %d submitted on QSA layer %u",
+                              static_cast<int>(op), layer);
+    }
+    if ((op == LOOM_NPU_OP_QSA_Q_HI || op == LOOM_NPU_OP_QSA_OUT_HI) &&
+        !is_qsa) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "QSA op %d submitted on GDN layer %u",
+                              static_cast<int>(op), layer);
+    }
 
-  std::lock_guard<std::mutex> lock(impl.mu);
-  if (impl.poisoned || impl.quarantined ||
-      !impl.healthy.load(std::memory_order_acquire)) {
-    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                            "NPU context is unhealthy or poisoned");
+    std::lock_guard<std::mutex> lock(impl.mu);
+    if (impl.poisoned || impl.quarantined ||
+        !impl.healthy.load(std::memory_order_acquire)) {
+      return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "NPU context is unhealthy or poisoned");
+    }
+
+    auto job = std::make_shared<Job>();
+    job->ticket = impl.next_ticket++;
+    job->op = op;
+    job->layer = layer;
+    job->tokens = tokens;
+    job->input_bf16 = input_bf16;
+    job->output_bf16 = output_bf16;
+
+    impl.tickets[job->ticket] = job;
+    impl.queue.push_back(job);
+    *out_ticket = job->ticket;
+    impl.cv_work.notify_one();
+    return iree_ok_status();
+  } catch (const std::bad_alloc&) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "out of memory in loom_npu_submit");
+  } catch (const std::exception& e) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "C++ exception in loom_npu_submit: %s", e.what());
+  } catch (...) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "unknown C++ exception in loom_npu_submit");
   }
-
-  auto job = std::make_shared<Job>();
-  job->ticket = impl.next_ticket++;
-  job->op = op;
-  job->layer = layer;
-  job->tokens = tokens;
-  job->input_bf16 = input_bf16;
-  job->output_bf16 = output_bf16;
-
-  impl.tickets[job->ticket] = job;
-  impl.queue.push_back(job);
-  *out_ticket = job->ticket;
-  impl.cv_work.notify_one();
-  return iree_ok_status();
 }
 
 iree_status_t loom_npu_wait(loom_npu_ctx_t* ctx,
                             loom_npu_ticket_t ticket,
                             uint32_t timeout_ms) {
-  if (ctx == nullptr || !ctx->impl || ticket == 0) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "invalid arguments to loom_npu_wait");
-  }
-  auto& impl = *ctx->impl;
-  std::unique_lock<std::mutex> lock(impl.mu);
-  auto it = impl.tickets.find(ticket);
-  if (it == impl.tickets.end()) {
-    return iree_make_status(IREE_STATUS_NOT_FOUND,
-                            "unknown or already completed NPU ticket %" PRIu64,
-                            ticket);
-  }
-  std::shared_ptr<Job> job = it->second;
-  bool finished = impl.cv_done.wait_for(
-      lock, std::chrono::milliseconds(timeout_ms),
-      [&]() { return job->done; });
-  if (!finished) {
-    impl.healthy.store(false, std::memory_order_release);
-    return iree_make_status(IREE_STATUS_DEADLINE_EXCEEDED,
-                            "NPU ticket %" PRIu64 " timed out after %u ms",
-                            ticket, timeout_ms);
-  }
+  try {
+    if (ctx == nullptr || !ctx->impl || ticket == 0) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "invalid arguments to loom_npu_wait");
+    }
+    auto& impl = *ctx->impl;
+    std::unique_lock<std::mutex> lock(impl.mu);
+    auto it = impl.tickets.find(ticket);
+    if (it == impl.tickets.end()) {
+      return iree_make_status(
+          IREE_STATUS_NOT_FOUND,
+          "unknown or already completed NPU ticket %" PRIu64, ticket);
+    }
+    std::shared_ptr<Job> job = it->second;
+    bool finished = impl.cv_done.wait_for(
+        lock, std::chrono::milliseconds(timeout_ms),
+        [&]() { return job->done; });
+    if (!finished) {
+      PoisonAndCancelQueuedLocked(&impl,
+                                  "NPU context poisoned after wait timeout");
+      impl.cv_work.notify_all();
+      impl.cv_done.notify_all();
+      return iree_make_status(IREE_STATUS_DEADLINE_EXCEEDED,
+                              "NPU ticket %" PRIu64 " timed out after %u ms",
+                              ticket, timeout_ms);
+    }
 
-  impl.tickets.erase(ticket);
-  if (job->status_code == IREE_STATUS_OK) {
-    return iree_ok_status();
+    impl.tickets.erase(ticket);
+    if (job->status_code == IREE_STATUS_OK) {
+      return iree_ok_status();
+    }
+    return iree_make_status(job->status_code, "%s", job->status_msg.c_str());
+  } catch (const std::bad_alloc&) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "out of memory in loom_npu_wait");
+  } catch (const std::exception& e) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "C++ exception in loom_npu_wait: %s", e.what());
+  } catch (...) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "unknown C++ exception in loom_npu_wait");
   }
-  return iree_make_status(job->status_code, "%s", job->status_msg.c_str());
 }
 
 bool loom_npu_drain_and_poison(loom_npu_ctx_t* ctx) {
-  if (ctx == nullptr || !ctx->impl) return true;
-  auto& impl = *ctx->impl;
-  impl.healthy.store(false, std::memory_order_release);
+  try {
+    if (ctx == nullptr || !ctx->impl) return true;
+    auto& impl = *ctx->impl;
+    impl.healthy.store(false, std::memory_order_release);
 
-  std::unique_lock<std::mutex> lock(impl.mu);
-  impl.poisoned = true;
-  while (!impl.queue.empty()) {
-    auto job = std::move(impl.queue.front());
-    impl.queue.pop_front();
-    job->cancelled = true;
-    job->done = true;
-    job->status_code = IREE_STATUS_ABORTED;
-    job->status_msg = "NPU context poisoned/drained";
-  }
-  impl.cv_work.notify_all();
-  impl.cv_done.notify_all();
+    std::unique_lock<std::mutex> lock(impl.mu);
+    PoisonAndCancelQueuedLocked(&impl, "NPU context poisoned/drained");
+    impl.cv_work.notify_all();
+    impl.cv_done.notify_all();
 
-  if (impl.quarantined) return false;
+    if (impl.quarantined) return false;
 
-  bool retired = impl.cv_done.wait_for(
-      lock, std::chrono::milliseconds(impl.drain_grace_ms),
-      [&]() { return !impl.worker_busy; });
-  if (!retired || impl.quarantined) {
-    impl.quarantined = true;
-    QuarantineResource(impl.staging_pool);
-    QuarantineResource(impl.xrt_rt);
+    bool retired = impl.cv_done.wait_for(
+        lock, std::chrono::milliseconds(impl.drain_grace_ms),
+        [&]() { return !impl.worker_busy; });
+    if (!retired || impl.quarantined) {
+      impl.quarantined = true;
+      QuarantineResource(impl.staging_pool);
+      QuarantineResource(impl.xrt_rt);
+      return false;
+    }
+    return true;
+  } catch (...) {
+    if (ctx != nullptr && ctx->impl) {
+      ctx->impl->healthy.store(false, std::memory_order_release);
+    }
     return false;
   }
-  return true;
 }
 
 bool loom_npu_is_healthy(const loom_npu_ctx_t* ctx) {
-  return ctx != nullptr && ctx->impl &&
-         ctx->impl->healthy.load(std::memory_order_acquire);
+  try {
+    return ctx != nullptr && ctx->impl &&
+           ctx->impl->healthy.load(std::memory_order_acquire);
+  } catch (...) {
+    return false;
+  }
 }
 
 uint32_t loom_npu_op_width(const loom_npu_ctx_t* ctx, loom_npu_op_t op) {
-  if (ctx == nullptr || !ctx->impl) return 0u;
-  if (op < 0 || op >= LOOM_NPU_OP_COUNT) return 0u;
-  return ctx->impl->op_widths[op];
+  try {
+    if (ctx == nullptr || !ctx->impl) return 0u;
+    if (op < 0 || op >= LOOM_NPU_OP_COUNT) return 0u;
+    return ctx->impl->op_widths[op];
+  } catch (...) {
+    return 0u;
+  }
 }
 
 void loom_npu_shutdown(loom_npu_ctx_t* ctx) {
-  if (ctx == nullptr) return;
-  if (ctx->impl) {
-    auto& impl = *ctx->impl;
-    bool retired = loom_npu_drain_and_poison(ctx);
-    bool is_quarantined = false;
-    {
-      std::lock_guard<std::mutex> lock(impl.mu);
-      impl.shutting_down = true;
-      is_quarantined = impl.quarantined || !retired;
-    }
-    impl.cv_work.notify_all();
-    if (impl.worker.joinable()) {
-      if (is_quarantined) {
-        // Worker is stuck inside an unretirable op; detach cleanly. Worker
-        // holds its own std::shared_ptr<ContextImpl> so no UAF occurs, and
-        // staging BOs / XRT runtime remain quarantined.
-        impl.worker.detach();
-      } else {
-        impl.worker.join();
+  try {
+    if (ctx == nullptr) return;
+    if (ctx->impl) {
+      auto& impl = *ctx->impl;
+      bool retired = loom_npu_drain_and_poison(ctx);
+      bool is_quarantined = false;
+      {
+        std::lock_guard<std::mutex> lock(impl.mu);
+        impl.shutting_down = true;
+        is_quarantined = impl.quarantined || !retired;
+      }
+      impl.cv_work.notify_all();
+      if (impl.worker.joinable()) {
+        if (is_quarantined) {
+          // Worker is stuck inside an unretirable op; detach cleanly. Worker
+          // holds its own std::shared_ptr<ContextImpl> so no UAF occurs, and
+          // staging BOs / XRT runtime remain quarantined.
+          impl.worker.detach();
+        } else {
+          impl.worker.join();
+        }
       }
     }
+    delete ctx;
+  } catch (...) {
   }
-  delete ctx;
 }
 
 void loom_npu_inject_fault_for_test(loom_npu_ctx_t* ctx,
                                     uint32_t layer,
                                     loom_npu_op_t op,
                                     loom_npu_fault_kind_t fault_kind) {
-  if (ctx == nullptr || !ctx->impl) return;
-  if (op < 0 || op >= LOOM_NPU_OP_COUNT) return;
-  std::lock_guard<std::mutex> lock(ctx->impl->mu);
-  FaultKey key{layer, op};
-  if (fault_kind == LOOM_NPU_FAULT_NONE) {
-    ctx->impl->faults.erase(key);
-  } else {
-    ctx->impl->faults[key] = fault_kind;
+  try {
+    if (ctx == nullptr || !ctx->impl) return;
+    if (op < 0 || op >= LOOM_NPU_OP_COUNT) return;
+    std::lock_guard<std::mutex> lock(ctx->impl->mu);
+    FaultKey key{layer, op};
+    if (fault_kind == LOOM_NPU_FAULT_NONE) {
+      ctx->impl->faults.erase(key);
+    } else {
+      ctx->impl->faults[key] = fault_kind;
+    }
+  } catch (...) {
   }
 }
 
