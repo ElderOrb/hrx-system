@@ -19,6 +19,7 @@ static iree_status_t loom_serve_text_state_validate_resize(
           ? 2 * (uint64_t)row_count + state->checkpoints.capacity
           : row_count;
   if (storage->block_size != previous->block_size ||
+      storage->context_capacity != previous->context_capacity ||
       storage->blocks_per_row != previous->blocks_per_row ||
       storage->carry_stride != previous->carry_stride ||
       storage->feedback_split != previous->feedback_split ||

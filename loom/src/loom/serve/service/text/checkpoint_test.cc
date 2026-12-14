@@ -174,7 +174,13 @@ TEST_F(SourceTextServiceTest,
         loom_serve_text_checkpoint_source_position(hot);
 
     const auto usage_before_copy = loom_serve_text_model_pool_usage(model_);
-    loom_runtime_snapshot_t* copied = nullptr;
+    loom_runtime_snapshot_t* copied =
+        reinterpret_cast<loom_runtime_snapshot_t*>(uintptr_t{0x1});
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_INVALID_ARGUMENT,
+        loom_serve_text_checkpoint_submit_copy(hot, &copied, nullptr));
+    EXPECT_EQ(copied, nullptr);
+
     loom_runtime_execution_frontier_t frontier = {};
     IREE_ASSERT_OK(
         loom_serve_text_checkpoint_submit_copy(hot, &copied, &frontier));
@@ -266,9 +272,28 @@ TEST_F(SourceTextServiceTest,
     EXPECT_EQ(loom_serve_text_model_pool_usage(model_).available, 256u);
 
     loom_runtime_snapshot_t* cold_copy = nullptr;
-    IREE_ASSERT_OK(loom_serve_text_checkpoint_submit_copy(ephemeral, &cold_copy,
-                                                          &frontier));
+    loom_runtime_execution_frontier_t cold_frontier_before = {};
+    loom_serve_text_trim_result_t noop_trim = {};
+    IREE_ASSERT_OK(loom_serve_text_model_submit_trim(model_, &noop_trim,
+                                                     &cold_frontier_before));
+    bool trim_complete = false;
+    while (!trim_complete) {
+      for (size_t i = 0; i < IREE_ARRAYSIZE(cold_frontier_before.semaphores);
+           ++i) {
+        IREE_ASSERT_OK(loom_runtime_workspace_wait(
+            loom_runtime_pool_workspace(storage_owner_),
+            cold_frontier_before.semaphores[i],
+            cold_frontier_before.values[i]));
+      }
+      IREE_ASSERT_OK(loom_serve_text_model_complete_trim(
+          model_, &noop_trim, &trim_complete, &cold_frontier_before));
+    }
+    loom_runtime_execution_frontier_t cold_frontier_after = {};
+    IREE_ASSERT_OK(loom_serve_text_checkpoint_submit_copy(
+        ephemeral, &cold_copy, &cold_frontier_after));
     ASSERT_NE(cold_copy, nullptr);
+    EXPECT_EQ(cold_frontier_after.values[0], cold_frontier_before.values[0]);
+    EXPECT_EQ(cold_frontier_after.values[1], cold_frontier_before.values[1]);
     EXPECT_EQ(loom_runtime_snapshot_size(cold_copy), expected_bytes);
     EXPECT_EQ(std::memcmp(loom_runtime_snapshot_const_data(cold_copy).data,
                           payload_data, expected_bytes),
@@ -334,6 +359,120 @@ TEST_F(SourceTextServiceTest,
   std::array<uint8_t, 32> fp_resized = {};
   loom_serve_text_model_storage_fingerprint(model_, fp_resized.data());
   EXPECT_EQ(fp_resized, fp1);
+}
+
+TEST_F(SourceTextServiceTest,
+       ColdCheckpointSurvivesModelResizeAndRespectsCapacityLimits) {
+  // Capture a 9-token (3-block) prefix snapshot, then exercise resize,
+  // zero-checkpoint-capacity denial, and try_resume pool-capacity denial on
+  // both fixed and elastic backing.
+  auto* source = loom_serve_text_model_row(model_, 0);
+  const int32_t tokens[] = {0, 1, 2, 1, 0, 2, 1, 2, 0};
+  Oracle prefix;
+  for (int32_t token : tokens) {
+    prefix.Consume(token);
+  }
+  const loom_serve_text_span_t span = {0, IREE_ARRAYSIZE(tokens), tokens, 0};
+  IREE_ASSERT_OK(loom_serve_text_model_epoch(model_, 1, &span));
+  loom_serve_text_checkpoint_t* hot = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_row_try_pin(source, &hot));
+  ASSERT_NE(hot, nullptr);
+  const uint32_t source_position =
+      loom_serve_text_checkpoint_source_position(hot);
+  loom_runtime_snapshot_t* snapshot = nullptr;
+  loom_runtime_execution_frontier_t frontier = {};
+  IREE_ASSERT_OK(
+      loom_serve_text_checkpoint_submit_copy(hot, &snapshot, &frontier));
+  for (size_t i = 0; i < IREE_ARRAYSIZE(frontier.semaphores); ++i) {
+    IREE_ASSERT_OK(loom_runtime_workspace_wait(
+        loom_runtime_pool_workspace(storage_owner_), frontier.semaphores[i],
+        frontier.values[i]));
+  }
+  loom_serve_text_checkpoint_release(hot);
+  IREE_ASSERT_OK(loom_serve_text_row_reset(source));
+
+  // Import cold checkpoint, then grow model row_count 4 -> 8 while cold.
+  loom_serve_text_checkpoint_t* cold = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_model_import_cold_checkpoint(
+      model_, IREE_ARRAYSIZE(tokens), source_position, snapshot, &cold));
+  ASSERT_NE(cold, nullptr);
+  loom_serve_text_resize_t* resize = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_model_prepare_resize(model_, 8, &resize));
+  ASSERT_NE(resize, nullptr);
+  IREE_ASSERT_OK(
+      loom_serve_text_model_submit_resize(model_, resize, &frontier));
+  for (size_t i = 0; i < IREE_ARRAYSIZE(frontier.semaphores); ++i) {
+    IREE_ASSERT_OK(loom_runtime_workspace_wait(
+        loom_runtime_pool_workspace(storage_owner_), frontier.semaphores[i],
+        frontier.values[i]));
+  }
+  loom_serve_text_model_complete_resize(model_);
+  ASSERT_EQ(loom_serve_text_model_row_count(model_), 8u);
+
+  // Restore into a newly created row (index 5) and verify exact continuation.
+  auto* grown_row = loom_serve_text_model_row(model_, 5);
+  bool restored = false;
+  IREE_ASSERT_OK(loom_serve_text_row_try_restore(grown_row, cold, &restored));
+  ASSERT_TRUE(restored);
+  const int32_t suffix = 2;
+  Oracle expected = prefix;
+  expected.Consume(suffix);
+  IREE_ASSERT_OK(loom_serve_text_row_prefill(grown_row, 1, &suffix));
+  EXPECT_EQ(loom_serve_text_row_token(grown_row), expected.Predict());
+  loom_serve_text_checkpoint_release(cold);
+  IREE_ASSERT_OK(loom_serve_text_row_reset(grown_row));
+
+  // checkpoint_capacity == 0 returns OK with NULL (matching row_submit_pin).
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  auto zero_cp_options = ModelOptions();
+  zero_cp_options.checkpoint_capacity = 0;
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &zero_cp_options, host_allocator_, &model_));
+  loom_serve_text_checkpoint_t* denied_zero =
+      reinterpret_cast<loom_serve_text_checkpoint_t*>(uintptr_t{0x1});
+  IREE_ASSERT_OK(loom_serve_text_model_import_cold_checkpoint(
+      model_, IREE_ARRAYSIZE(tokens), source_position, snapshot, &denied_zero));
+  EXPECT_EQ(denied_zero, nullptr);
+
+  // Pool-capacity denial during try_resume leaves the cold checkpoint intact
+  // and leaks zero pages; freeing space lets a subsequent restore succeed.
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+  auto tight_options = ModelOptions();
+  tight_options.pool_capacity = 16;  // 4 blocks total.
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &tight_options, host_allocator_, &model_));
+  loom_serve_text_checkpoint_t* tight_cold = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_model_import_cold_checkpoint(
+      model_, IREE_ARRAYSIZE(tokens), source_position, snapshot, &tight_cold));
+  ASSERT_NE(tight_cold, nullptr);
+  auto* holder = loom_serve_text_model_row(model_, 0);
+  auto* target = loom_serve_text_model_row(model_, 1);
+  // Occupy 2 of 4 blocks so only 2 remain (< 3 needed for 9-token checkpoint).
+  const int32_t filler[] = {0, 1, 2, 0, 1};
+  IREE_ASSERT_OK(
+      loom_serve_text_row_prefill(holder, IREE_ARRAYSIZE(filler), filler));
+  const auto avail_before = loom_serve_text_model_pool_usage(model_).available;
+  EXPECT_EQ(avail_before, 8u);
+  restored = true;
+  IREE_ASSERT_OK(
+      loom_serve_text_row_try_restore(target, tight_cold, &restored));
+  EXPECT_FALSE(restored);
+  EXPECT_EQ(loom_serve_text_checkpoint_suspended_bytes(tight_cold),
+            loom_runtime_snapshot_size(snapshot));
+  EXPECT_EQ(loom_serve_text_model_pool_usage(model_).available, avail_before);
+
+  IREE_ASSERT_OK(loom_serve_text_row_reset(holder));
+  IREE_ASSERT_OK(
+      loom_serve_text_row_try_restore(target, tight_cold, &restored));
+  ASSERT_TRUE(restored);
+  IREE_ASSERT_OK(loom_serve_text_row_prefill(target, 1, &suffix));
+  EXPECT_EQ(loom_serve_text_row_token(target), expected.Predict());
+  loom_serve_text_checkpoint_release(tight_cold);
+  IREE_ASSERT_OK(loom_serve_text_row_reset(target));
+  EXPECT_EQ(loom_serve_text_model_pool_usage(model_).available, 16u);
+  loom_runtime_snapshot_release(snapshot);
 }
 
 }  // namespace

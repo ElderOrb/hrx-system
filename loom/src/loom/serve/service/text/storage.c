@@ -100,6 +100,7 @@ iree_status_t loom_serve_text_storage_initialize(
   }
   out_storage->block_size = (iree_host_size_t)block_size;
   out_storage->map_origin = map_origin;
+  out_storage->context_capacity = context_capacity;
   out_storage->blocks_per_row =
       iree_host_size_ceil_div(context_capacity, (iree_host_size_t)block_size);
   out_storage->carry_stride = carry_stride;
@@ -373,7 +374,6 @@ void loom_serve_text_storage_fingerprint(
     loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->block_size);
     loom_serve_text_storage_hash_u64(&hash, storage->page_bytes);
     loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->carry_stride);
-    loom_serve_text_storage_hash_u64(&hash, (uint64_t)storage->feedback_split);
     loom_serve_text_storage_hash_u64(
         &hash, storage->recurrent.capacity > 0
                    ? (uint64_t)storage->recurrent.length

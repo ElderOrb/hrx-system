@@ -784,8 +784,15 @@ iree_status_t loom_serve_text_checkpoint_suspend(
 
 // Non-destructively copies a checkpoint's immutable state into a host snapshot
 // without waiting. Works on both fixed and elastic backing; the checkpoint
-// retains its device IDs and host residency state. Already-cold checkpoints
-// retain their existing host snapshot without submitting device work.
+// retains its device IDs and host residency state.
+//
+// For a resident (hot) checkpoint, the caller must await successful ALL
+// readiness on |*out_frontier| before reading
+// loom_runtime_snapshot_const_data(*out_snapshot), and must retain |checkpoint|
+// and exclude checkpoint_release, checkpoint_complete_suspend, model_trim, and
+// model_submit_reclaim until readiness completes. For an already-cold
+// checkpoint, retains the existing host snapshot and populates |*out_frontier|
+// with the current execution frontier without submitting device work.
 iree_status_t loom_serve_text_checkpoint_submit_copy(
     loom_serve_text_checkpoint_t* checkpoint,
     loom_runtime_snapshot_t** out_snapshot,

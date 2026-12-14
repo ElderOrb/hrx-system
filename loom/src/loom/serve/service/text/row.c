@@ -240,16 +240,13 @@ iree_status_t loom_serve_text_checkpoint_submit_copy(
   if (out_frontier) {
     *out_frontier = (loom_runtime_execution_frontier_t){0};
   }
-  if (!checkpoint || !checkpoint->state || !out_snapshot) {
+  if (!checkpoint || !checkpoint->state || !out_snapshot || !out_frontier) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "checkpoint copy requires valid arguments");
   }
   IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_submit_copy(
       checkpoint->state, out_snapshot));
-  if (out_frontier) {
-    *out_frontier =
-        loom_runtime_execution_frontier(checkpoint->model->execution);
-  }
+  *out_frontier = loom_runtime_execution_frontier(checkpoint->model->execution);
   return iree_ok_status();
 }
 
@@ -265,6 +262,10 @@ iree_status_t loom_serve_text_model_import_cold_checkpoint(
   if (!model) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "model must be non-null");
+  }
+  if (position > model->context_capacity) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "cold checkpoint position exceeds model context");
   }
   loom_serve_text_state_checkpoint_t* state = NULL;
   IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_create_cold(

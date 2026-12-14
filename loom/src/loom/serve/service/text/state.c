@@ -654,9 +654,13 @@ iree_status_t loom_serve_text_state_checkpoint_create_cold(
   }
   *out_checkpoint = NULL;
   if (!state || !snapshot || !position || !state->cache.capacity ||
-      !state->checkpoints.values || !state->storage.block_size) {
+      !state->storage.block_size) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "invalid cold checkpoint parameters");
+  }
+  if (position > state->storage.context_capacity) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "cold checkpoint position exceeds model context");
   }
   const uint64_t block_capacity =
       ((uint64_t)position - 1) / state->storage.block_size + 1;
@@ -674,6 +678,7 @@ iree_status_t loom_serve_text_state_checkpoint_create_cold(
   if (!state->checkpoints.pool.available) {
     return iree_ok_status();
   }
+  IREE_ASSERT(state->checkpoints.values);
   uint32_t index = 0;
   loom_runtime_block_pool_acquire(&state->checkpoints.pool, 1, &index);
   uint32_t* blocks = NULL;

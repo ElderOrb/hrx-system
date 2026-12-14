@@ -58,8 +58,8 @@ iree_status_t loom_runtime_snapshot_restore(
 iree_host_size_t loom_runtime_snapshot_size(
     const loom_runtime_snapshot_t* snapshot);
 
-// Borrowed immutable view of the packed host payload bytes. Returns an empty
-// span for NULL.
+// Borrowed immutable view of the packed host payload bytes. Returns {NULL, 0}
+// for NULL or zero-length snapshots.
 iree_const_byte_span_t loom_runtime_snapshot_const_data(
     const loom_runtime_snapshot_t* snapshot);
 

@@ -63,6 +63,8 @@ typedef struct loom_serve_text_storage_t {
   uint64_t page_bytes;
   // Byte origin of row-major page maps in each device origin table.
   iree_device_size_t map_origin;
+  // Logical attention-position ceiling per row, independent of pool capacity.
+  iree_host_size_t context_capacity;
   // Maximum logical blocks per row, independent of physical capacity.
   iree_host_size_t blocks_per_row;
   // Byte extent of one row's retained draft hidden state; zero omits carry.

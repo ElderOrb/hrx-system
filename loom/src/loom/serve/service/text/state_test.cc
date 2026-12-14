@@ -810,7 +810,8 @@ TEST_P(TextStateTest, CheckpointCopyAndImportColdAcrossStorageLayouts) {
   loom_serve_text_state_checkpoint_release(checkpoint);
   loom_serve_text_state_row_reset(row);
 
-  // Reject mismatched snapshot size and out-of-range position.
+  // Reject mismatched snapshot size and position exceeding non-block-aligned
+  // context_capacity (context_capacity=17, block_size=4 -> blocks_per_row=5).
   loom_runtime_snapshot_t* bad = nullptr;
   IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
       expected_bytes + 1, host_allocator, &bad, nullptr));
@@ -821,7 +822,27 @@ TEST_P(TextStateTest, CheckpointCopyAndImportColdAcrossStorageLayouts) {
   EXPECT_EQ(invalid, nullptr);
   loom_runtime_snapshot_release(bad);
 
-  // Import cold checkpoint and restore via row_try_restore.
+  const iree_host_size_t five_block_bytes =
+      loom_serve_text_state_snapshot_bytes(&state, 18);
+  ASSERT_EQ(five_block_bytes,
+            loom_serve_text_state_snapshot_bytes(&state, 17));
+  loom_runtime_snapshot_t* boundary = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      five_block_bytes, host_allocator, &boundary, nullptr));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        loom_serve_text_state_checkpoint_create_cold(
+                            &state, 18, 18, boundary, &invalid));
+  EXPECT_EQ(invalid, nullptr);
+  loom_serve_text_state_checkpoint_t* exact_context = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_state_checkpoint_create_cold(
+      &state, 17, 17, boundary, &exact_context));
+  ASSERT_NE(exact_context, nullptr);
+  loom_serve_text_state_checkpoint_release(exact_context);
+  loom_runtime_snapshot_release(boundary);
+
+  // Import cold checkpoint, verify cold copy does not advance the frontier,
+  // verify recurrent exhaustion in try_resume leaks zero blocks/slots, and
+  // verify cold checkpoint survives state_resize before restore.
   loom_serve_text_state_checkpoint_t* cold = nullptr;
   IREE_ASSERT_OK(
       loom_serve_text_state_checkpoint_create_cold(&state, 5, 9, copy, &cold));
@@ -830,8 +851,53 @@ TEST_P(TextStateTest, CheckpointCopyAndImportColdAcrossStorageLayouts) {
   EXPECT_EQ(cold->recurrent_slot, UINT32_MAX);
   EXPECT_EQ(cold->snapshot, copy);
 
+  const auto frontier_before_cold_copy =
+      loom_runtime_execution_frontier(execution);
+  loom_runtime_snapshot_t* cold_copy = nullptr;
+  IREE_ASSERT_OK(
+      loom_serve_text_state_checkpoint_submit_copy(cold, &cold_copy));
+  ASSERT_EQ(cold_copy, copy);
+  const auto frontier_after_cold_copy =
+      loom_runtime_execution_frontier(execution);
+  EXPECT_EQ(frontier_after_cold_copy.values[0],
+            frontier_before_cold_copy.values[0]);
+  EXPECT_EQ(frontier_after_cold_copy.values[1],
+            frontier_before_cold_copy.values[1]);
+  loom_runtime_snapshot_release(cold_copy);
+
   auto* fork = state.rows[1];
-  bool restored = false;
+  const uint32_t held_count = state.recurrent.pool.available;
+  std::vector<uint32_t> held_slots(held_count);
+  loom_runtime_block_pool_acquire(&state.recurrent.pool, held_count,
+                                  held_slots.data());
+  const uint32_t cache_live_before =
+      state.cache.pool.capacity - state.cache.pool.available;
+  bool restored = true;
+  IREE_ASSERT_OK(loom_serve_text_state_row_try_restore(fork, cold, &restored));
+  EXPECT_FALSE(restored);
+  EXPECT_EQ(cold->snapshot, copy);
+  EXPECT_EQ(cold->block_count, 0u);
+  EXPECT_EQ(cold->recurrent_slot, UINT32_MAX);
+  EXPECT_EQ(state.cache.pool.capacity - state.cache.pool.available,
+            cache_live_before);
+  EXPECT_EQ(state.recurrent.pool.available, 0u);
+  loom_runtime_block_pool_release(&state.recurrent.pool, held_count,
+                                  held_slots.data());
+
+  // Grow state row_count 2 -> 5 while cold checkpoint is still cold.
+  ASSERT_NO_FATAL_FAILURE(MakeStorage(5));
+  loom_serve_text_storage_t resized_storage = {};
+  IREE_ASSERT_OK(loom_serve_text_storage_initialize(
+      &types, results, 5, 17, 32, host_allocator, &resized_storage));
+  iree_status_t resize_status =
+      loom_serve_text_state_resize(&state, 5, &resized_storage);
+  loom_serve_text_storage_deinitialize(&resized_storage);
+  IREE_ASSERT_OK(resize_status);
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
+  loom_serve_text_state_complete_resize(&state);
+  EXPECT_EQ(cold->snapshot, copy);
+
+  restored = false;
   IREE_ASSERT_OK(loom_serve_text_state_row_try_restore(fork, cold, &restored));
   ASSERT_TRUE(restored);
   EXPECT_EQ(cold->snapshot, nullptr);

@@ -711,7 +711,10 @@ TEST(SnapshotApiTest, NullSafetyAndInvalidArguments) {
   ASSERT_NE(empty, nullptr);
   EXPECT_EQ(data, nullptr);
   EXPECT_EQ(loom_runtime_snapshot_size(empty), 0u);
-  EXPECT_EQ(loom_runtime_snapshot_const_data(empty).data_length, 0u);
+  const iree_const_byte_span_t empty_span =
+      loom_runtime_snapshot_const_data(empty);
+  EXPECT_EQ(empty_span.data, nullptr);
+  EXPECT_EQ(empty_span.data_length, 0u);
   loom_runtime_snapshot_release(empty);
 }
 
@@ -787,6 +790,66 @@ TEST_F(SnapshotTest, AllocatedHandPopulatedSnapshotRestoresToDevice) {
   ASSERT_EQ(observed.data_length, expected.size());
   EXPECT_EQ(std::memcmp(observed.data, expected.data(), expected.size()), 0);
   loom_runtime_snapshot_release(round_trip);
+}
+
+TEST_F(SnapshotTest, RestoreRejectsNullMismatchedAndOverflowingRanges) {
+  for (size_t i = 0; i < roots.size(); ++i) {
+    IREE_ASSERT_OK(loom_runtime_virtual_buffer_allocate(
+        pool, loom_runtime_pool_state_geometry(storage_owner), kSlabSize, 256,
+        &statistics, &reservations[i]));
+    roots[i] = loom_runtime_virtual_buffer_handle(reservations[i]);
+    iree_hal_buffer_retain(roots[i]);
+    IREE_ASSERT_OK(loom_runtime_retirement_track(&retirement, &roots[i],
+                                                 iree_allocator_system()));
+    IREE_ASSERT_OK(
+        loom_runtime_virtual_buffer_commit(reservations[i], 0, 4096));
+  }
+  const std::array<loom_runtime_snapshot_range_t, 2> ranges = {{
+      {0, 64, 16},
+      {1, 128, 32},
+  }};
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_runtime_snapshot_restore(nullptr, execution, roots.size(),
+                                    roots.data(), ranges.size(),
+                                    ranges.data()));
+
+  // Undersized snapshot (47 vs 48 bytes).
+  loom_runtime_snapshot_t* undersized = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      47, iree_allocator_system(), &undersized, nullptr));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_runtime_snapshot_restore(undersized, execution, roots.size(),
+                                    roots.data(), ranges.size(),
+                                    ranges.data()));
+  loom_runtime_snapshot_release(undersized);
+
+  // Oversized snapshot (49 vs 48 bytes).
+  loom_runtime_snapshot_t* oversized = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      49, iree_allocator_system(), &oversized, nullptr));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      loom_runtime_snapshot_restore(oversized, execution, roots.size(),
+                                    roots.data(), ranges.size(),
+                                    ranges.data()));
+  loom_runtime_snapshot_release(oversized);
+
+  // Overflowing range lengths.
+  loom_runtime_snapshot_t* small = nullptr;
+  IREE_ASSERT_OK(loom_runtime_snapshot_allocate(
+      16, iree_allocator_system(), &small, nullptr));
+  const std::array<loom_runtime_snapshot_range_t, 2> overflow_ranges = {{
+      {0, 0, IREE_HOST_SIZE_MAX},
+      {0, 0, 1},
+  }};
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_OUT_OF_RANGE,
+      loom_runtime_snapshot_restore(small, execution, roots.size(),
+                                    roots.data(), overflow_ranges.size(),
+                                    overflow_ranges.data()));
+  loom_runtime_snapshot_release(small);
 }
 
 }  // namespace

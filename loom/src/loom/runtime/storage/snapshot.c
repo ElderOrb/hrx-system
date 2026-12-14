@@ -155,6 +155,28 @@ iree_status_t loom_runtime_snapshot_restore(
     loom_runtime_snapshot_t* snapshot, loom_runtime_execution_t* execution,
     iree_host_size_t buffer_count, iree_hal_buffer_t* const* buffers,
     iree_host_size_t range_count, const loom_runtime_snapshot_range_t* ranges) {
+  if (!snapshot) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "snapshot must be non-null");
+  }
+  if (range_count && !ranges) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "ranges must be non-null when range_count > 0");
+  }
+  iree_host_size_t total_length = 0;
+  for (iree_host_size_t i = 0; i < range_count; ++i) {
+    if (ranges[i].length > IREE_HOST_SIZE_MAX - total_length) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "snapshot restore ranges exceed address space");
+    }
+    total_length += ranges[i].length;
+  }
+  if (total_length != snapshot->length) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "snapshot restore byte length %zu does not match snapshot size %zu",
+        total_length, snapshot->length);
+  }
   return loom_runtime_snapshot_transfer(
       snapshot, execution, buffer_count, buffers, range_count, ranges,
       IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD);
@@ -167,7 +189,7 @@ iree_host_size_t loom_runtime_snapshot_size(
 
 iree_const_byte_span_t loom_runtime_snapshot_const_data(
     const loom_runtime_snapshot_t* snapshot) {
-  if (!snapshot) {
+  if (!snapshot || !snapshot->length) {
     return iree_make_const_byte_span(NULL, 0);
   }
   return iree_make_const_byte_span(snapshot->data, snapshot->length);

@@ -691,13 +691,14 @@ TEST_F(TextStorageTest, StorageFingerprintIsDeterministicAndGeometrySensitive) {
   EXPECT_EQ(fp_base, compute(base));
   EXPECT_NE(fp_base, (std::array<uint8_t, 32>{}));
 
-  // Invariant to pool capacity, row count, context capacity, recurrent
-  // capacity/placement, and cache plane origins/strides.
+  // Invariant to pool capacity, row count, context capacity, feedback split,
+  // recurrent capacity/placement, and cache plane origins/strides.
   {
     Config resized = base;
     resized.row_count = 6;
     resized.context_capacity = 65;
     resized.pool_capacity = 128;
+    resized.feedback_split = 512;
     resized.recurrent_capacity = 10;
     resized.recurrent_origin = 16384 + 8;
     resized.r0_origin = 65536;
@@ -707,7 +708,7 @@ TEST_F(TextStorageTest, StorageFingerprintIsDeterministicAndGeometrySensitive) {
     EXPECT_EQ(compute(resized), fp_base);
   }
 
-  // Sensitive to every snapshot-layout-affecting field.
+  // Sensitive to every snapshot-layout-affecting field, including region order.
   {
     Config c = base;
     c.block_size = 8;
@@ -717,11 +718,6 @@ TEST_F(TextStorageTest, StorageFingerprintIsDeterministicAndGeometrySensitive) {
   {
     Config c = base;
     c.carry_stride = 0;
-    EXPECT_NE(compute(c), fp_base);
-  }
-  {
-    Config c = base;
-    c.feedback_split = 512;
     EXPECT_NE(compute(c), fp_base);
   }
   {
@@ -749,6 +745,17 @@ TEST_F(TextStorageTest, StorageFingerprintIsDeterministicAndGeometrySensitive) {
     Config c = base;
     c.r1_block_bytes = 32;
     EXPECT_NE(compute(c), fp_base);
+  }
+  {
+    // Swapping region 0 and region 1 preserves total page_bytes and region
+    // count, but changes packed snapshot byte order.
+    Config swapped = base;
+    std::swap(swapped.r0_alloc, swapped.r1_alloc);
+    std::swap(swapped.r0_origin, swapped.r1_origin);
+    std::swap(swapped.r0_planes, swapped.r1_planes);
+    std::swap(swapped.r0_stride, swapped.r1_stride);
+    std::swap(swapped.r0_block_bytes, swapped.r1_block_bytes);
+    EXPECT_NE(compute(swapped), fp_base);
   }
 }
 
