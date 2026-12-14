@@ -4,6 +4,9 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +21,7 @@
 #include "iree/testing/status_matchers.h"
 #include "iree/testing/temp_file.h"
 #include "loom/runtime/host/host.h"
+#include "loom/runtime/telemetry/stream.h"
 #include "loom/serve/server/registry.h"
 #include "loom/serve/server/router.h"
 #include "loom/serve/service/text/model.h"
@@ -27,6 +31,7 @@
 #include "loom/serve/testing/http_harness.h"
 #include "loom/serve/transport/http/listener.h"
 #include "loom/serve/transport/http/server.h"
+#include "loom/service/text/telemetry.h"
 
 namespace {
 
@@ -398,10 +403,9 @@ class PrefixDiskServiceTest : public PrefixServiceTest {
 
     loom_serve_text_service_t* service() const { return service_; }
 
-    std::string Complete(const std::string& prompt, size_t limit = 2,
-                         const std::string& headers = "") {
-      const std::string body =
-          SourceTextServiceTest::Request(Message("user", prompt), limit);
+    std::string CompleteMessages(const std::string& messages, size_t limit = 2,
+                                 const std::string& headers = "") {
+      const std::string body = SourceTextServiceTest::Request(messages, limit);
       const std::string request =
           "POST /v1/chat/completions HTTP/1.1\r\n"
           "Host: local\r\nContent-Type: application/json\r\n" +
@@ -414,6 +418,11 @@ class PrefixDiskServiceTest : public PrefixServiceTest {
         IREE_EXPECT_OK(http_.Read(client, /*allow_empty=*/false, &response));
       }
       return response;
+    }
+
+    std::string Complete(const std::string& prompt, size_t limit = 2,
+                         const std::string& headers = "") {
+      return CompleteMessages(Message("user", prompt), limit, headers);
     }
 
     void FlushDisk() {
@@ -491,10 +500,31 @@ class PrefixDiskServiceTest : public PrefixServiceTest {
 
   std::unique_ptr<ServiceInstance> CreateInstance(
       const loom_serve_text_service_options_t& options) {
+    return CreateInstanceWithModelOptions(ModelOptions(), options);
+  }
+
+  std::unique_ptr<ServiceInstance> CreateInstanceWithModelOptions(
+      const loom_serve_text_options_t& model_options,
+      const loom_serve_text_service_options_t& options) {
     return std::make_unique<ServiceInstance>(
-        host_, group_, device_, storage_owner_, ModelOptions(), ServerOptions(),
+        host_, group_, device_, storage_owner_, model_options, ServerOptions(),
         options, host_allocator_);
   }
+
+  // Ensures observer detaches and service frees before TearDown() destroys
+  // model_, even on fatal test assertions.
+  struct ScopedService {
+    loom_serve_text_service_t* service = nullptr;
+    loom_serve_service_t interface = {};
+    ~ScopedService() { Reset(); }
+    void Reset() {
+      if (service) {
+        interface.runtime.vtable->set_observer(interface.runtime.self, {});
+        loom_serve_text_service_free(service, IREE_STATUS_OK);
+        service = nullptr;
+      }
+    }
+  };
 
   std::vector<std::filesystem::path> FindCacheFiles() const {
     std::vector<std::filesystem::path> files;
@@ -743,10 +773,11 @@ TEST_F(PrefixDiskServiceTest,
   IREE_ASSERT_OK(loom_serve_text_model_allocate(
       device_, storage_owner_, &model_options, host_allocator_, &model_));
   auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
-  loom_serve_text_service_t* service = nullptr;
-  IREE_ASSERT_OK(loom_serve_text_service_allocate(model_, &options, nullptr,
-                                                  host_allocator_, &service));
-  const auto interface = loom_serve_text_service_interface(service);
+  ScopedService scoped;
+  IREE_ASSERT_OK(loom_serve_text_service_allocate(
+      model_, &options, nullptr, host_allocator_, &scoped.service));
+  scoped.interface = loom_serve_text_service_interface(scoped.service);
+  const auto& interface = scoped.interface;
   Observe(interface);
   const int client = Send(Request(Message("user", "abxabbxaxa"), 12));
   loom_serve_http_connection_t* connection = nullptr;
@@ -773,14 +804,379 @@ TEST_F(PrefixDiskServiceTest,
   EXPECT_EQ(interface.telemetry.counters->cancelled, 1u);
   EXPECT_EQ(interface.telemetry.counters->output_tokens, 0u);
   EXPECT_EQ(loom_serve_text_model_pool_usage(model_).pending, 0u);
-  interface.runtime.vtable->set_observer(interface.runtime.self, {});
-  loom_serve_text_service_free(service, IREE_STATUS_OK);
+  scoped.Reset();
   Read(client, /*allow_empty=*/true);
   for (iree_host_size_t i = 0; i < options.row_count; ++i) {
     loom_serve_text_row_reset_retired(loom_serve_text_model_row(model_, i));
   }
   const auto pool = loom_serve_text_model_pool_usage(model_);
   EXPECT_EQ(pool.available, pool.capacity);
+}
+
+TEST_F(PrefixDiskServiceTest,
+       ShorterRamHitUpgradesOrSkipsDiskBasedOnMinDeltaTokens) {
+  // Populate disk with both 4-token ("abxa") and 12-token ("abxabbxaxabb")
+  // entries.
+  {
+    auto seed_options =
+        DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+    auto instance = CreateInstance(seed_options);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::string initial = "abxabbxaxabbax";
+    ExpectResponse(instance->Complete(initial, 2), initial, 2, 0);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t stats = {};
+    ASSERT_TRUE(instance->Stats(&stats));
+    ASSERT_EQ(stats.entry_count, 2u);
+    instance->Stop();
+  }
+
+  // Case 1: delta >= min_delta_tokens with prefix_cache_capacity = 1 upgrades
+  // the single RAM slot from the 4-token RAM prefix to the 12-token disk entry.
+  {
+    auto options = DiskServiceOptions(/*prefix_capacity=*/1, /*chunk_size=*/4);
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Populate the single RAM slot with the 4-token prefix ("abxa").
+    const std::string short_prompt = "abxaxb";
+    ExpectResponse(instance->Complete(short_prompt, 2), short_prompt, 2, 4);
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    ASSERT_EQ(before.hits, 1u);
+
+    // Extending prompt matches 4 tokens in RAM and 12 tokens on disk
+    // (12 - 4 = 8 >= min_delta 4): replaces the unborrowed 4-token RAM slot.
+    const std::string extended = "abxabbxaxabbxx";
+    ExpectResponse(instance->Complete(extended, 2), extended, 2, 12);
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_EQ(after.hits, before.hits + 1u);
+    EXPECT_GT(after.read_bytes, before.read_bytes);
+    EXPECT_EQ(after.misses, 0u);
+    instance->Stop();
+  }
+
+  // Case 2: delta < min_delta_tokens keeps the shorter RAM prefix without
+  // issuing a disk read or recording a disk miss.
+  {
+    auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+    options.prefix_disk.min_delta_tokens = 9;
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Warm the 4-token prefix ("abxa") into RAM.
+    const std::string short_prompt = "abxaxb";
+    ExpectResponse(instance->Complete(short_prompt, 2), short_prompt, 2, 4);
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    ASSERT_EQ(before.hits, 1u);
+    ASSERT_EQ(before.misses, 0u);
+
+    // 14-token prompt matches 4 in RAM and 12 on disk (delta 8 < min_delta 9).
+    const std::string extended = "abxabbxaxabbxx";
+    ExpectResponse(instance->Complete(extended, 2), extended, 2, 4);
+    // 9-token prompt hits fast-path short-circuit (9 - 4 = 5 <= min_delta 9).
+    const std::string short_ext = "abxabbxax";
+    ExpectResponse(instance->Complete(short_ext, 2), short_ext, 2, 4);
+
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_EQ(after.hits, before.hits);
+    EXPECT_EQ(after.read_bytes, before.read_bytes);
+    EXPECT_EQ(after.misses, 0u);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest,
+       DisconnectAndStopDuringInFlightDiskRestoreCleanUpWithoutHang) {
+  {
+    auto seed_options =
+        DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+    auto instance = CreateInstance(seed_options);
+    ASSERT_FALSE(HasFatalFailure());
+    ExpectResponse(instance->Complete("abxabbxaxabbax", 2), "abxabbxaxabbax", 2,
+                   0);
+    instance->FlushDisk();
+    instance->Stop();
+  }
+
+  auto model_options = ModelOptions();
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &model_options, host_allocator_, &model_));
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+  auto* notification = loom_serve_http_server_notification(server_);
+
+  for (const bool stop_service : {false, true}) {
+    ScopedService scoped;
+    IREE_ASSERT_OK(loom_serve_text_service_allocate(
+        model_, &options, nullptr, host_allocator_, &scoped.service));
+    scoped.interface = loom_serve_text_service_interface(scoped.service);
+    const auto& interface = scoped.interface;
+    Observe(interface);
+
+    const int client = Send(Request(Message("user", "abxabbxaxabbxx"), 2));
+    loom_serve_http_connection_t* connection = nullptr;
+    ASSERT_NO_FATAL_FAILURE(Accept(client, interface, &connection));
+
+    // Advance until CPU preparation finishes and prepare_media enqueues
+    // pending->disk_restore: queued_requests == 1, batches == 0, and
+    // is_pending() is true solely due to the in-flight disk restore.
+    const auto disk_restore_queued = [&] {
+      const auto snap = interface.snapshot(interface.runtime.self);
+      return snap.queued_requests == 1u && snap.active_requests == 0u &&
+             std::string(snap.phase) == "idle" &&
+             interface.runtime.vtable->is_pending(interface.runtime.self);
+    };
+    ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, disk_restore_queued));
+    EXPECT_EQ(interface.telemetry.counters->batches, 0u);
+
+    if (!stop_service) {
+      const linger reset = {1, 0};
+      ASSERT_EQ(
+          setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+      ASSERT_EQ(close(client), 0);
+      iree_notification_await(
+          notification,
+          [](void* self) {
+            return loom_serve_http_connection_failed(
+                static_cast<loom_serve_http_connection_t*>(self));
+          },
+          connection, iree_infinite_timeout());
+    }
+
+    const auto idle = [&] {
+      return !interface.runtime.vtable->is_pending(interface.runtime.self) &&
+             !interface.runtime.vtable->is_active(interface.runtime.self) &&
+             interface.snapshot(interface.runtime.self).queued_requests == 0u;
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        AdvanceUntil(interface, idle,
+                     stop_service ? LOOM_RUNTIME_SERVICE_FLAG_STOPPING : 0));
+    EXPECT_EQ(interface.telemetry.counters->cancelled, 1u);
+    EXPECT_EQ(interface.telemetry.counters->completed, 0u);
+    EXPECT_EQ(loom_serve_text_model_pool_usage(model_).pending, 0u);
+
+    scoped.Reset();
+    if (stop_service) {
+      Read(client, /*allow_empty=*/true);
+    }
+    for (iree_host_size_t i = 0; i < options.row_count; ++i) {
+      loom_serve_text_row_reset_retired(loom_serve_text_model_row(model_, i));
+    }
+    const auto pool = loom_serve_text_model_pool_usage(model_);
+    EXPECT_EQ(pool.available, pool.capacity);
+  }
+}
+
+TEST_F(PrefixDiskServiceTest, PeerRequestOvertakesInFlightDiskRestore) {
+  {
+    auto seed_options =
+        DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+    auto instance = CreateInstance(seed_options);
+    ASSERT_FALSE(HasFatalFailure());
+    ExpectResponse(instance->Complete("abxabbxaxabbax", 2), "abxabbxaxabbax", 2,
+                   0);
+    instance->FlushDisk();
+    instance->Stop();
+  }
+
+  auto model_options = ModelOptions();
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &model_options, host_allocator_, &model_));
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+  options.admission_overtakes = 2;
+
+  ScopedService scoped;
+  IREE_ASSERT_OK(loom_serve_text_service_allocate(
+      model_, &options, nullptr, host_allocator_, &scoped.service));
+  scoped.interface = loom_serve_text_service_interface(scoped.service);
+  const auto& interface = scoped.interface;
+  Observe(interface);
+
+  const std::string disk_prompt = "abxabbxaxabbxx";
+  const std::string peer_prompt = "baxaxb";
+  const int disk_client = Send(Request(Message("user", disk_prompt), 2));
+  const int peer_client = Send(Request(Message("user", peer_prompt), 2));
+  loom_serve_http_connection_t* c1 = nullptr;
+  loom_serve_http_connection_t* c2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(disk_client, interface, &c1));
+  ASSERT_NO_FATAL_FAILURE(Accept(peer_client, interface, &c2));
+
+  const auto both_done = [&] {
+    return interface.telemetry.counters->completed == 2u &&
+           !interface.runtime.vtable->is_pending(interface.runtime.self) &&
+           !interface.runtime.vtable->is_active(interface.runtime.self) &&
+           interface.snapshot(interface.runtime.self).queued_requests == 0u;
+  };
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, both_done));
+
+  ExpectResponse(Read(disk_client), disk_prompt, 2, 12);
+  ExpectResponse(Read(peer_client), peer_prompt, 2, 0);
+
+  // Verify the peer request (id 2) was admitted first via overtaking while
+  // request 1 waited on its async NVMe disk restore.
+  std::vector<std::pair<uint64_t, uint64_t>> admissions;
+  uint64_t cursor = 0;
+  const uint64_t head =
+      loom_runtime_telemetry_stream_head(interface.telemetry.stream);
+  while (cursor < head) {
+    loom_runtime_telemetry_record_t record;
+    ASSERT_EQ(loom_runtime_telemetry_stream_read(interface.telemetry.stream,
+                                                 &cursor, &record),
+              LOOM_RUNTIME_TELEMETRY_READ_RECORD);
+    if (std::string(record.event->name) == "admit") {
+      loom_service_text_admission_record_t value = {};
+      std::memcpy(&value, record.data.words, sizeof(value));
+      admissions.emplace_back(record.request, value.overtakes);
+    }
+  }
+  ASSERT_EQ(admissions.size(), 2u);
+  EXPECT_EQ(admissions[0].first, 2u);
+  EXPECT_EQ(admissions[0].second, 1u);
+  EXPECT_EQ(admissions[1].first, 1u);
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  ASSERT_TRUE(
+      loom_serve_text_service_prefix_disk_stats(scoped.service, &stats));
+  EXPECT_EQ(stats.hits, 1u);
+  scoped.Reset();
+}
+
+TEST_F(PrefixDiskServiceTest, PressureReplayAfterColdDiskImportDoesNotLoop) {
+  auto model_options = ModelOptions();
+  model_options.pool_capacity = 16;
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/3);
+  options.prefix_disk.min_tokens = 3;
+  options.prefix_disk.min_delta_tokens = 3;
+
+  // Seed disk with a partial 2-page frontier (6 tokens).
+  {
+    auto instance = CreateInstanceWithModelOptions(model_options, options);
+    ASSERT_FALSE(HasFatalFailure());
+    ExpectResponse(instance->Complete("abxabxabb", 1), "abxabxabb", 1, 0);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t stats = {};
+    ASSERT_TRUE(instance->Stats(&stats));
+    ASSERT_GE(stats.entry_count, 1u);
+    instance->Stop();
+  }
+
+  // Fresh service with the same 16-position pool imports the cold 6-token
+  // checkpoint from disk, hits STATE_CAPACITY trying to reserve all 16
+  // positions alongside the shared partial tail, drops the optional prefix,
+  // sets replay_prefix, and finishes bit-exact without re-reading disk.
+  {
+    auto instance = CreateInstanceWithModelOptions(model_options, options);
+    ASSERT_FALSE(HasFatalFailure());
+    ExpectResponse(instance->Complete("abxabxabab", 7), "abxabxabab", 7, 0);
+    loom_serve_text_prefix_disk_stats_t stats = {};
+    ASSERT_TRUE(instance->Stats(&stats));
+    EXPECT_EQ(stats.hits, 1u);
+    EXPECT_EQ(stats.errors, 0u);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest, PromptEndTailPauseSupersedesPersistedTailOnDisk) {
+  ScopedPrefixPause pause("2", "1");
+  // chunk_size=24 exceeds each turn's pause boundary so each turn captures a
+  // single tail frontier without intermediate chunk frontiers.
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/24);
+  options.prefix_disk.min_tokens = 4;
+  options.prefix_disk.min_delta_tokens = 4;
+
+  std::string messages = Message("user", "abxabbxaxabb");
+  std::string rendered = "abxabbxaxabb";
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Turn 1: 12 tokens -> pauses at 10 (tail=true), writes first tail file.
+    const std::string r1 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r1, rendered, 2, 0);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s1 = {};
+    ASSERT_TRUE(instance->Stats(&s1));
+    EXPECT_EQ(s1.writes, 1u);
+    EXPECT_EQ(s1.entry_count, 1u);
+    const auto files1 = FindCacheFiles();
+    ASSERT_EQ(files1.size(), 1u);
+    const std::filesystem::path tail_file_1 = files1[0];
+
+    // Turn 2: replayed history (+4 tokens = 16) resumes at 10, pauses at 14
+    // (delta 4 >= min_delta 4), and supersedes tail_file_1 on disk.
+    const std::string reply1 = Content(r1) == "xx" ? "aa" : "xx";
+    messages += "," + Message("assistant", reply1) + "," + Message("user", "b");
+    rendered += reply1 + "#b";
+    const std::string r2 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r2, rendered, 2, 10);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s2 = {};
+    ASSERT_TRUE(instance->Stats(&s2));
+    EXPECT_EQ(s2.writes, 2u);
+    EXPECT_EQ(s2.entry_count, 1u);
+    EXPECT_FALSE(std::filesystem::exists(tail_file_1));
+    const auto files2 = FindCacheFiles();
+    ASSERT_EQ(files2.size(), 1u);
+    const std::filesystem::path tail_file_2 = files2[0];
+
+    // Turn 3: (+4 tokens = 20) resumes at 14, pauses at 18, supersedes
+    // tail_file_2 so disk entry_count remains bounded at 1.
+    const std::string reply2 = Content(r2) == "xx" ? "aa" : "xx";
+    messages += "," + Message("assistant", reply2) + "," + Message("user", "a");
+    rendered += reply2 + "#a";
+    const std::string r3 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r3, rendered, 2, 14);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s3 = {};
+    ASSERT_TRUE(instance->Stats(&s3));
+    EXPECT_EQ(s3.writes, 3u);
+    EXPECT_EQ(s3.entry_count, 1u);
+    EXPECT_FALSE(std::filesystem::exists(tail_file_2));
+    EXPECT_EQ(FindCacheFiles().size(), 1u);
+
+    const std::string reply3 = Content(r3) == "xx" ? "aa" : "xx";
+    messages += "," + Message("assistant", reply3) + "," + Message("user", "x");
+    rendered += reply3 + "#x";
+    instance->Stop();
+  }
+
+  // Fresh service restores the latest superseded 18-token tail frontier.
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    EXPECT_EQ(before.entry_count, 1u);
+
+    const std::string r4 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r4, rendered, 2, 18);
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_EQ(after.hits, 1u);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest, OversizedPrefixRecordsWriteDroppedWithoutFiles) {
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4);
+  options.prefix_disk.max_bytes = 64;  // Smaller than header + payload.
+  auto instance = CreateInstance(options);
+  ASSERT_FALSE(HasFatalFailure());
+
+  const std::string prompt = "abxabb";
+  ExpectResponse(instance->Complete(prompt, 2), prompt, 2, 0);
+  instance->FlushDisk();
+
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  ASSERT_TRUE(instance->Stats(&stats));
+  EXPECT_EQ(stats.writes, 0u);
+  EXPECT_GE(stats.writes_dropped, 1u);
+  EXPECT_EQ(stats.entry_count, 0u);
+  EXPECT_TRUE(FindCacheFiles().empty());
+  instance->Stop();
 }
 
 }  // namespace

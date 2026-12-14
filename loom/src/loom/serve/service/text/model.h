@@ -793,6 +793,13 @@ iree_status_t loom_serve_text_checkpoint_suspend(
 // model_submit_reclaim until readiness completes. For an already-cold
 // checkpoint, retains the existing host snapshot and populates |*out_frontier|
 // with the current execution frontier without submitting device work.
+//
+// On failure, IREE_STATUS_RESOURCE_EXHAUSTED is returned only when no device
+// transfer was queued on the model timeline (pure pre-submission host OOM), so
+// callers may safely ignore it without poisoning model execution. If any device
+// transfer was queued before a failure occurred, IREE_STATUS_ABORTED is
+// returned so the caller treats the failure as fatal and drains the timeline on
+// model teardown.
 iree_status_t loom_serve_text_checkpoint_submit_copy(
     loom_serve_text_checkpoint_t* checkpoint,
     loom_runtime_snapshot_t** out_snapshot,

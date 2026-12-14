@@ -101,12 +101,21 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_runtime_execution_frontier_t* out_frontier,
     loom_serve_text_prefix_entry_t** out_entry);
 
+// Returns whether |cache| has an empty slot or an unborrowed evictable slot
+// (including |replaceable_entry| when it has no pending borrows) so a cold
+// snapshot loaded from disk can be imported.
+bool loom_serve_text_prefix_cache_can_import(
+    const loom_serve_text_prefix_cache_t* cache,
+    const loom_serve_text_prefix_entry_t* replaceable_entry);
+
 // Imports a cold host snapshot loaded from persistent storage into the RAM
-// prefix cache without evicting |protected_entry| or any entry with pending
-// borrows. If an exact matching entry already exists in |cache|, touches and
-// returns it without importing a duplicate. Sets |*out_evicted| when an
-// existing RAM slot was evicted to make room. Returns OK with NULL |*out_entry|
-// when no RAM slot or native checkpoint slot is available.
+// prefix cache. Prefers an exact existing entry, then an empty slot, then the
+// oldest unborrowed slot other than |protected_entry|, and finally replaces
+// |protected_entry| itself when it has no pending borrows (only after
+// validating snapshot geometry and allocating host metadata). Sets
+// |*out_evicted| when an existing RAM slot was evicted to make room. Returns
+// OK with NULL |*out_entry| when no RAM slot or native checkpoint slot is
+// available.
 iree_status_t loom_serve_text_prefix_cache_import_cold(
     loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
     const loom_serve_text_chat_t* chat, uint32_t position,

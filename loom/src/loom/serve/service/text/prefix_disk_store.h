@@ -123,15 +123,32 @@ void loom_serve_text_prefix_disk_store_record_miss(
     loom_serve_text_prefix_disk_store_t* store);
 
 // Returns true if a prefix should be persisted given min_tokens, queue depth,
-// deduplication against live + in-flight entries, and min_delta_tokens from the
-// longest persisted or in-flight ancestor. If |tail| is true and the longest
-// ancestor is a persisted tail entry, writes its entry_id to
-// |*out_supersede_id| (otherwise sets |*out_supersede_id| to zero).
+// max_bytes (when expected_bytes_fn is provided), deduplication against live +
+// in-flight entries, and min_delta_tokens from the longest persisted or
+// in-flight ancestor. If |tail| is true and the longest ancestor is a persisted
+// tail entry, writes its entry_id to |*out_supersede_id| (otherwise sets
+// |*out_supersede_id| to zero). Pure query; does not mutate store statistics.
 bool loom_serve_text_prefix_disk_store_should_persist(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail,
     uint64_t* out_supersede_id);
+
+// Same pure eligibility check as should_persist, additionally reporting in
+// |*out_dropped| when a policy-eligible write was skipped solely due to write
+// queue backpressure or exceeding max_bytes (so the caller can skip device-to-
+// host DMA copy and account writes_dropped via record_write_dropped).
+bool loom_serve_text_prefix_disk_store_plan_write(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    uint64_t* out_supersede_id, bool* out_dropped);
+
+// Increments the writes_dropped counter when the caller skips or aborts a
+// policy-eligible write before enqueue_write (e.g., plan_write backpressure,
+// oversized snapshot exceeding max_bytes, or pre-transfer host OOM).
+void loom_serve_text_prefix_disk_store_record_write_dropped(
+    loom_serve_text_prefix_disk_store_t* store);
 
 // Non-blocking enqueue of an asynchronous write. Copies token IDs and media
 // digests and retains |snapshot| on acceptance. Returns false without retaining

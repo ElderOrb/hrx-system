@@ -1531,10 +1531,11 @@ static iree_status_t loom_serve_text_advance_work(
                                           captured->media.storage)
                                     : NULL;
           uint64_t supersede_id = 0;
-          if (loom_serve_text_prefix_disk_store_should_persist(
+          bool write_dropped = false;
+          if (loom_serve_text_prefix_disk_store_plan_write(
                   service->prefix_disk.store, captured->media.count,
                   media_digests, captured->count, captured->tokens,
-                  captured->tail, &supersede_id)) {
+                  captured->tail, &supersede_id, &write_dropped)) {
             loom_runtime_snapshot_t* snapshot = NULL;
             loom_runtime_execution_frontier_t frontier = {0};
             iree_status_t copy_status = loom_serve_text_checkpoint_submit_copy(
@@ -1557,15 +1558,22 @@ static iree_status_t loom_serve_text_advance_work(
                 service->prefix_disk.capturing_supersede_id = 0;
               }
             } else if (!iree_status_is_ok(copy_status)) {
-              // Host OOM during optional write-behind capture must not fail
-              // active serving; propagate genuine device/HAL failures.
+              // Pre-submission host OOM (guaranteed zero queued transfers by
+              // loom_serve_text_checkpoint_submit_copy) must not fail active
+              // serving; post-submission failures arrive as ABORTED and remain
+              // fatal so teardown drains the model timeline.
               if (iree_status_code(copy_status) ==
                   IREE_STATUS_RESOURCE_EXHAUSTED) {
                 iree_status_ignore(copy_status);
+                loom_serve_text_prefix_disk_store_record_write_dropped(
+                    service->prefix_disk.store);
               } else {
                 status = copy_status;
               }
             }
+          } else if (write_dropped) {
+            loom_serve_text_prefix_disk_store_record_write_dropped(
+                service->prefix_disk.store);
           }
         }
         if (!started_disk_capture && captured) {

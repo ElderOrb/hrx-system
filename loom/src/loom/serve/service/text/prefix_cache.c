@@ -194,6 +194,26 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   return status;
 }
 
+bool loom_serve_text_prefix_cache_can_import(
+    const loom_serve_text_prefix_cache_t* cache,
+    const loom_serve_text_prefix_entry_t* replaceable_entry) {
+  if (!cache->capacity) {
+    return false;
+  }
+  if (cache->count < cache->capacity) {
+    return true;
+  }
+  for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+    const loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
+    if (!entry->state ||
+        loom_serve_text_prefix_cache_eligible(entry, replaceable_entry)) {
+      return true;
+    }
+  }
+  return replaceable_entry && replaceable_entry->state &&
+         !replaceable_entry->pending;
+}
+
 iree_status_t loom_serve_text_prefix_cache_import_cold(
     loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
     const loom_serve_text_chat_t* chat, uint32_t position,
@@ -232,8 +252,28 @@ iree_status_t loom_serve_text_prefix_cache_import_cold(
   if (!entry) {
     entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry);
   }
+  if (!entry && protected_entry && protected_entry->state &&
+      !protected_entry->pending) {
+    for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+      if (&cache->entries[i] == protected_entry) {
+        entry = &cache->entries[i];
+        break;
+      }
+    }
+  }
   if (!entry) {
     return iree_ok_status();
+  }
+  // Validate snapshot geometry BEFORE evicting any existing RAM entry (in
+  // particular when upgrading |protected_entry| in place).
+  const iree_host_size_t expected_bytes =
+      loom_serve_text_model_snapshot_bytes(model, position);
+  if (position > loom_serve_text_model_context_capacity(model) ||
+      !expected_bytes ||
+      loom_runtime_snapshot_size(snapshot) != expected_bytes) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "cold prefix snapshot does not match model geometry");
   }
   int32_t* copy = NULL;
   IREE_RETURN_IF_ERROR(iree_allocator_clone(

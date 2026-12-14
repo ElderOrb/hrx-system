@@ -1902,4 +1902,69 @@ TEST(PrefixDiskStoreTest, WrapAroundSkipsBlockedDirectoryObstacle) {
   loom_serve_text_prefix_disk_store_destroy(store);
 }
 
+TEST(PrefixDiskStoreTest,
+     PlanWriteDistinguishesPolicyRejectionFromCapacityDrop) {
+  TempDir dir("prefix_disk_plan_write");
+  const Digest fp = MakeDigest(19);
+  auto expected_bytes = [](void*, uint32_t position) -> iree_host_size_t {
+    return static_cast<iree_host_size_t>(position) * 64u;
+  };
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 4;
+  // Fits a 4-token entry (160 + 16 + 256 = 432B) but NOT a 16-token entry
+  // (160 + 64 + 1024 = 1248B).
+  options.max_bytes = 512;
+
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), expected_bytes, nullptr, iree_allocator_system(),
+      &store));
+
+  const std::vector<int32_t> tokens = MakeTokens(16, 42);
+  uint64_t supersede_id = 0;
+  bool dropped = false;
+
+  // Below min_tokens: policy rejection, NOT a drop.
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write(
+      store, 0, nullptr, 3, tokens.data(), false, &supersede_id, &dropped));
+  EXPECT_FALSE(dropped);
+
+  // Oversized (> max_bytes) policy-eligible entry: flagged as dropped before
+  // any snapshot copy/DMA.
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write(
+      store, 0, nullptr, 16, tokens.data(), false, &supersede_id, &dropped));
+  EXPECT_TRUE(dropped);
+
+  // Pure plan_write does not mutate writes_dropped until caller records it.
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.writes_dropped, 0u);
+  loom_serve_text_prefix_disk_store_record_write_dropped(store);
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.writes_dropped, 1u);
+
+  // Fitting 4-token entry succeeds.
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write(
+      store, 0, nullptr, 4, tokens.data(), false, &supersede_id, &dropped));
+  EXPECT_FALSE(dropped);
+  loom_runtime_snapshot_t* snap4 = MakeSnapshot(4 * 64, 1);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write(
+      store, 4, 4, false, 0, 0, nullptr, tokens.data(), snap4));
+  loom_runtime_snapshot_release(snap4);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Duplicate and < min_delta_tokens remain policy rejections (dropped=false).
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write(
+      store, 0, nullptr, 4, tokens.data(), false, &supersede_id, &dropped));
+  EXPECT_FALSE(dropped);
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write(
+      store, 0, nullptr, 6, tokens.data(), false, &supersede_id, &dropped));
+  EXPECT_FALSE(dropped);
+
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
 }  // namespace

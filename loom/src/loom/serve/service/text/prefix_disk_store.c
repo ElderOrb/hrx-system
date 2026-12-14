@@ -1818,13 +1818,26 @@ void loom_serve_text_prefix_disk_store_record_miss(
   pthread_mutex_unlock(&store->mutex);
 }
 
-bool loom_serve_text_prefix_disk_store_should_persist(
+void loom_serve_text_prefix_disk_store_record_write_dropped(
+    loom_serve_text_prefix_disk_store_t* store) {
+  if (!store) {
+    return;
+  }
+  pthread_mutex_lock(&store->mutex);
+  ++store->stats.writes_dropped;
+  pthread_mutex_unlock(&store->mutex);
+}
+
+bool loom_serve_text_prefix_disk_store_plan_write(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail,
-    uint64_t* out_supersede_id) {
+    uint64_t* out_supersede_id, bool* out_dropped) {
   if (out_supersede_id) {
     *out_supersede_id = 0;
+  }
+  if (out_dropped) {
+    *out_dropped = false;
   }
   if (!store || token_count == 0 || token_count > UINT32_MAX || !tokens ||
       media_digest_count > UINT32_MAX ||
@@ -1838,10 +1851,22 @@ bool loom_serve_text_prefix_disk_store_should_persist(
       media_bytes > LOOM_PREFIX_DISK_MAX_META_BYTES - token_bytes) {
     return false;
   }
+  bool oversized = false;
+  if (store->expected_bytes_fn) {
+    const iree_host_size_t expected = store->expected_bytes_fn(
+        store->expected_bytes_ctx, (uint32_t)token_count);
+    uint64_t total_file_bytes = 0;
+    if (expected == 0 ||
+        !loom_prefix_disk_compute_file_sizes(
+            (uint32_t)token_count, (uint32_t)media_digest_count,
+            (uint64_t)expected, NULL, &total_file_bytes)) {
+      return false;
+    }
+    oversized = total_file_bytes > store->max_bytes;
+  }
 
   pthread_mutex_lock(&store->mutex);
-  if (store->stopping || token_count < store->min_tokens ||
-      store->pending_writes >= store->max_pending_writes) {
+  if (store->stopping || token_count < store->min_tokens) {
     pthread_mutex_unlock(&store->mutex);
     return false;
   }
@@ -1905,12 +1930,27 @@ bool loom_serve_text_prefix_disk_store_should_persist(
   } else if (best_count > 0 &&
              (token_count - best_count) < store->min_delta_tokens) {
     result = false;
+  } else if (oversized || store->pending_writes >= store->max_pending_writes) {
+    if (out_dropped) {
+      *out_dropped = true;
+    }
+    result = false;
   } else if (tail && best_is_persisted && best_tail && out_supersede_id) {
     *out_supersede_id = best_entry_id;
   }
 
   pthread_mutex_unlock(&store->mutex);
   return result;
+}
+
+bool loom_serve_text_prefix_disk_store_should_persist(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    uint64_t* out_supersede_id) {
+  return loom_serve_text_prefix_disk_store_plan_write(
+      store, media_digest_count, media_digests, token_count, tokens, tail,
+      out_supersede_id, NULL);
 }
 
 bool loom_serve_text_prefix_disk_store_enqueue_write(
@@ -2258,6 +2298,31 @@ bool loom_serve_text_prefix_disk_store_find(
 void loom_serve_text_prefix_disk_store_record_miss(
     loom_serve_text_prefix_disk_store_t* store) {
   (void)store;
+}
+
+void loom_serve_text_prefix_disk_store_record_write_dropped(
+    loom_serve_text_prefix_disk_store_t* store) {
+  (void)store;
+}
+
+bool loom_serve_text_prefix_disk_store_plan_write(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    uint64_t* out_supersede_id, bool* out_dropped) {
+  (void)store;
+  (void)media_digest_count;
+  (void)media_digests;
+  (void)token_count;
+  (void)tokens;
+  (void)tail;
+  if (out_supersede_id) {
+    *out_supersede_id = 0;
+  }
+  if (out_dropped) {
+    *out_dropped = false;
+  }
+  return false;
 }
 
 bool loom_serve_text_prefix_disk_store_should_persist(

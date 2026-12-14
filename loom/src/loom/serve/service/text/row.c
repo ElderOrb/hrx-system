@@ -244,9 +244,25 @@ iree_status_t loom_serve_text_checkpoint_submit_copy(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "checkpoint copy requires valid arguments");
   }
-  IREE_RETURN_IF_ERROR(loom_serve_text_state_checkpoint_submit_copy(
-      checkpoint->state, out_snapshot));
-  *out_frontier = loom_runtime_execution_frontier(checkpoint->model->execution);
+  loom_runtime_execution_t* execution = checkpoint->model->execution;
+  const loom_runtime_execution_frontier_t before =
+      loom_runtime_execution_frontier(execution);
+  iree_status_t status = loom_serve_text_state_checkpoint_submit_copy(
+      checkpoint->state, out_snapshot);
+  const loom_runtime_execution_frontier_t after =
+      loom_runtime_execution_frontier(execution);
+  if (!iree_status_is_ok(status)) {
+    if (after.values[0] != before.values[0] ||
+        after.values[1] != before.values[1]) {
+      return iree_status_join(
+          iree_make_status(
+              IREE_STATUS_ABORTED,
+              "checkpoint copy failed after queuing device transfers"),
+          status);
+    }
+    return status;
+  }
+  *out_frontier = after;
   return iree_ok_status();
 }
 

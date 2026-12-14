@@ -504,17 +504,29 @@ static iree_status_t loom_serve_text_prepare_media(
         service->pending.prepared.prefix;
     const iree_host_size_t ram_count = ram_entry ? ram_entry->count : 0;
     if (!pending->disk_restore) {
-      loom_serve_text_prefix_disk_match_t match = {0};
-      loom_serve_text_prefix_disk_find_for_chat(service, &pending->chat,
-                                                pending->input.count,
-                                                pending->input.tokens, &match);
       const iree_host_size_t min_delta =
           loom_serve_text_prefix_disk_store_min_delta_tokens(
               service->prefix_disk.store);
-      const bool use_disk =
-          match.found && match.position > ram_count &&
-          match.position < pending->input.count &&
-          (ram_count == 0 || match.position - ram_count >= min_delta);
+      const iree_host_size_t needed_delta = min_delta ? min_delta : 1;
+      // Short-circuit hot RAM hits when no strict disk prefix (< input.count)
+      // could possibly exceed ram_count by at least min_delta: zero mutex lock
+      // and zero disk index scan.
+      const bool ram_covers =
+          ram_count > 0 && (pending->input.count <= ram_count ||
+                            pending->input.count - ram_count <= needed_delta);
+      const bool can_import =
+          !ram_covers && loom_serve_text_prefix_cache_can_import(
+                             &service->prefixes, ram_entry);
+      bool use_disk = false;
+      loom_serve_text_prefix_disk_match_t match = {0};
+      if (can_import) {
+        loom_serve_text_prefix_disk_find_for_chat(
+            service, &pending->chat, pending->input.count,
+            pending->input.tokens, &match);
+        use_disk = match.found && match.position > ram_count &&
+                   match.position < pending->input.count &&
+                   (ram_count == 0 || match.position - ram_count >= min_delta);
+      }
       if (use_disk) {
         iree_status_t read_status =
             loom_serve_text_prefix_disk_store_enqueue_read(
@@ -569,6 +581,9 @@ static iree_status_t loom_serve_text_prepare_media(
         if (iree_status_is_ok(import_status) && imported) {
           service->pending.prepared.prefix = imported;
         } else {
+          if (ram_entry && !ram_entry->state) {
+            service->pending.prepared.prefix = NULL;
+          }
           iree_status_ignore(import_status);
         }
       } else {
