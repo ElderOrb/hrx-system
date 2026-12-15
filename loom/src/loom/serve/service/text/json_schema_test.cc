@@ -1078,4 +1078,28 @@ TEST(JsonSchemaTest, AllOfNullableNumericBoundsAdditionalDefaultAndValidation) {
           &prog));
 }
 
+TEST(JsonSchemaTest, JsonWrapperBoundsTrailingWhitespaceAndForcesEos) {
+  // Both json_object and json_schema (with and without thinking) must bound
+  // trailing whitespace to at most a single optional newline before EOS so
+  // models cannot loop indefinitely on whitespace after closing '}'.
+  loom_serve_text_grammar_program_t* prog = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_grammar_compile_json_object(
+      /*allow_thinking=*/false, iree_allocator_system(), &prog));
+  EXPECT_TRUE(Matches(prog, "{}"));
+  EXPECT_TRUE(Matches(prog, "{}\n"));
+  EXPECT_FALSE(Matches(prog, "{} "));
+  EXPECT_FALSE(Matches(prog, "{}\n\n"));
+  EXPECT_FALSE(Matches(prog, "{}\n\n   "));
+  loom_serve_text_grammar_program_destroy(prog);
+
+  IREE_ASSERT_OK(loom_serve_text_grammar_compile_json_schema(
+      IREE_SV(R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})"),
+      /*allow_thinking=*/true, iree_allocator_system(), &prog));
+  EXPECT_TRUE(Matches(prog, "done</think>\n\n{\"ok\":true}"));
+  EXPECT_TRUE(Matches(prog, "done</think>\n\n{\"ok\":true}\n"));
+  EXPECT_FALSE(Matches(prog, "done</think>\n\n{\"ok\":true}\n\n"));
+  EXPECT_FALSE(Matches(prog, "done</think>\n\n{\"ok\":true}   "));
+  loom_serve_text_grammar_program_destroy(prog);
+}
+
 }  // namespace

@@ -1659,6 +1659,56 @@ TEST(GrammarRandomizedTest, QwenXmlParityWithImplicitStructuralAndRootAllOf) {
   loom_serve_text_grammar_program_destroy(prog);
 }
 
+TEST(GrammarRandomizedTest, PostJsonClosingMaskTransitionsToEosOnly) {
+  TestVocab tv;
+  tv.Init({"\n\n", "   ", "\n  ", "{\"a\":1}"}, /*include_qwen_tokens=*/true);
+
+  loom_serve_text_grammar_program_t* prog = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_grammar_compile_json_schema(
+      IREE_SV(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})"),
+      /*allow_thinking=*/false, iree_allocator_system(), &prog));
+  loom_serve_text_grammar_state_t* st = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_grammar_state_create(
+      prog, iree_allocator_system(), &st));
+
+  // Feed `{"a":1}` byte-by-byte via single-byte tokens.
+  const std::string json = "{\"a\":1}";
+  for (unsigned char ch : json) {
+    IREE_ASSERT_OK(
+        loom_serve_text_grammar_advance(st, tv.index, static_cast<int32_t>(ch)));
+  }
+
+  const size_t words = tv.index->mask_words;
+  std::vector<uint32_t> mask(words, 0);
+  uint32_t allowed = 0;
+  IREE_ASSERT_OK(loom_serve_text_grammar_compute_mask(st, tv.index, mask.data(),
+                                                      &allowed));
+  // Immediately after '}': ONLY EOS and single '\n' are allowed; space, "\n\n",
+  // "   ", and "\n  " are all disallowed.
+  const int32_t eos = tv.index->eos_token;
+  auto bit = [&](int32_t id) {
+    return (mask[static_cast<size_t>(id) / 32] >>
+            (static_cast<size_t>(id) % 32)) &
+           1u;
+  };
+  EXPECT_EQ(bit(eos), 1u);
+  EXPECT_EQ(bit(static_cast<int32_t>('\n')), 1u);
+  EXPECT_EQ(bit(static_cast<int32_t>(' ')), 0u);
+  EXPECT_EQ(allowed, 2u);
+
+  // After one trailing '\n', mask MUST be strictly EOS-only (allowed == 1).
+  IREE_ASSERT_OK(loom_serve_text_grammar_advance(st, tv.index,
+                                                 static_cast<int32_t>('\n')));
+  IREE_ASSERT_OK(loom_serve_text_grammar_compute_mask(st, tv.index, mask.data(),
+                                                      &allowed));
+  EXPECT_EQ(allowed, 1u);
+  EXPECT_EQ(bit(eos), 1u);
+  EXPECT_EQ(bit(static_cast<int32_t>('\n')), 0u);
+
+  loom_serve_text_grammar_state_destroy(st);
+  loom_serve_text_grammar_program_destroy(prog);
+}
+
 //===----------------------------------------------------------------------===//
 // 248,077-Token Qwen-Scale Bitmask Latency Benchmark
 //===----------------------------------------------------------------------===//

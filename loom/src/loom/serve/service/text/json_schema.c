@@ -3793,7 +3793,9 @@ static iree_status_t loom_compile_schema_node(loom_schema_compiler_t* c,
   return iree_ok_status();
 }
 
-// Wraps |body_rule| with optional thinking prefix and surrounding JSON ws.
+// Wraps |body_rule| with optional thinking prefix, optional leading JSON ws,
+// and at most one optional trailing newline before EOS (never unbounded ws*,
+// which would allow models to loop on whitespace after closing '}').
 static iree_status_t loom_finalize_with_wrapper(
     loom_schema_compiler_t* c, uint32_t body_rule, bool allow_thinking,
     bool trim_ws_around_body, loom_serve_text_grammar_program_t** out_program) {
@@ -3801,7 +3803,11 @@ static iree_status_t loom_finalize_with_wrapper(
   IREE_RETURN_IF_ERROR(
       loom_serve_text_grammar_builder_alloc_rule(&c->builder, &root));
   uint32_t ws = 0;
-  IREE_RETURN_IF_ERROR(loom_get_rule_ws(c, &ws));
+  uint32_t opt_nl = 0;
+  if (trim_ws_around_body) {
+    IREE_RETURN_IF_ERROR(loom_get_rule_ws(c, &ws));
+    IREE_RETURN_IF_ERROR(loom_get_rule_opt_nl(c, &opt_nl));
+  }
 
   loom_serve_text_grammar_elem_t seq[4];
   iree_host_size_t n = 0;
@@ -3814,7 +3820,7 @@ static iree_status_t loom_finalize_with_wrapper(
   }
   seq[n++] = loom_serve_text_grammar_elem_rule_ref(body_rule);
   if (trim_ws_around_body) {
-    seq[n++] = loom_serve_text_grammar_elem_rule_ref(ws);
+    seq[n++] = loom_serve_text_grammar_elem_rule_ref(opt_nl);
   }
   IREE_RETURN_IF_ERROR(
       loom_serve_text_grammar_builder_add_alt(&c->builder, root, seq, n));
