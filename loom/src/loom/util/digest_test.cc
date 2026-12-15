@@ -63,4 +63,40 @@ TEST(DigestTest, IncrementalInputMatchesCompleteBytes) {
   EXPECT_TRUE(loom_sha256_equal(&expected, &actual));
 }
 
+TEST(DigestTest, LongFipsVectorAndUnalignedMultiBlockInputs) {
+  // NIST FIPS 180-4 long vector: 1,000,000 repetitions of 'a'.
+  std::string million_a(1000000, 'a');
+  EXPECT_EQ(Hex(Digest(iree_make_string_view(million_a.data(),
+                                             million_a.size()))),
+            "cdc76e5c9914fb9281a1c7e284d73e67"
+            "f1809a48a497200e046d39ccc7112cd0");
+
+  // Unaligned buffer + varied chunk boundaries across multi-block fast path.
+  std::string buf(4096 + 17, '\0');
+  for (size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<char>((i * 131 + 17) & 0xff);
+  }
+  const iree_const_byte_span_t unaligned =
+      iree_make_const_byte_span(buf.data() + 3, 4096 + 11);
+  loom_sha256_t oneshot;
+  loom_sha256_compute(unaligned, &oneshot);
+
+  loom_sha256_state_t streamed;
+  loom_sha256_initialize(&streamed);
+  size_t pos = 0;
+  const size_t steps[] = {1, 63, 64, 65, 191, 512, 1000};
+  size_t step_idx = 0;
+  while (pos < unaligned.data_length) {
+    const size_t take =
+        std::min(steps[step_idx++ % (sizeof(steps) / sizeof(steps[0]))],
+                 unaligned.data_length - pos);
+    loom_sha256_update(
+        &streamed, iree_make_const_byte_span(unaligned.data + pos, take));
+    pos += take;
+  }
+  loom_sha256_t actual;
+  loom_sha256_finalize(&streamed, &actual);
+  EXPECT_TRUE(loom_sha256_equal(&oneshot, &actual));
+}
+
 }  // namespace
