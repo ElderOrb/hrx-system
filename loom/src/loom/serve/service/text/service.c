@@ -13,6 +13,7 @@
 #include "iree/base/internal/arena.h"
 #include "iree/base/threading/mutex.h"
 #include "loom/runtime/device/device.h"
+#include "loom/runtime/host/clock.h"
 #include "loom/runtime/host/host.h"
 #include "loom/runtime/host/readiness.h"
 #include "loom/runtime/storage/snapshot.h"
@@ -27,6 +28,8 @@
 #include "loom/serve/service/text/checkpoint_registry.h"
 #include "loom/serve/service/text/checkpoint_request.h"
 #include "loom/serve/service/text/consumer.h"
+#include "loom/serve/service/text/context_http.h"
+#include "loom/serve/service/text/context_registry.h"
 #include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/http.h"
@@ -116,8 +119,10 @@ static void loom_serve_text_request_cancel(loom_serve_text_service_t* service,
   const iree_status_code_t code =
       failure_code ? failure_code : session->request.diagnostic.code;
   loom_serve_text_chat_completion_deinitialize(&session->completion);
-  if (session->mode == LOOM_SERVE_TEXT_MODE_ENCODE) {
-    // A partially committed append cannot be retried under its old identity.
+  if (session->mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.context_create) {
+    // A partially committed append or prefill-only context cannot be retried
+    // under its old identity.
     loom_serve_text_telemetry_session_end(&service->telemetry,
                                           &session->lifetime);
   }
@@ -134,6 +139,10 @@ static void loom_serve_text_request_finish(loom_serve_text_service_t* service,
                                             : LOOM_SERVICE_TELEMETRY_COMPLETED);
   const loom_serve_text_consumer_t consumer = session->request.consumer;
   const iree_status_code_t code = session->request.diagnostic.code;
+  if (session->request.context_create) {
+    loom_serve_text_telemetry_session_end(&service->telemetry,
+                                          &session->lifetime);
+  }
   loom_serve_text_request_release(service, session);
   consumer.vtable->end(consumer.self, true, code);
 }
@@ -214,7 +223,8 @@ iree_status_t loom_serve_text_service_try_open(
       loom_serve_text_telemetry_begin(&service->telemetry);
   loom_serve_text_pending_push(service, consumer,
                                iree_string_builder_view(&input->body),
-                               input->session, checkpoint, NULL, receipt);
+                               input->session, checkpoint, NULL, NULL, NULL,
+                               receipt);
   return iree_ok_status();
 }
 
@@ -269,10 +279,152 @@ static iree_status_t loom_serve_text_enqueue(
         .receipt = receipt};
     return iree_ok_status();
   }
-  const bool input_count = iree_string_view_equal(
-      request->path, IREE_SV("/v1/chat/completions/input_tokens"));
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
+  const bool contexts_endpoint =
+      iree_string_view_equal(request->path, IREE_SV("/v1/contexts")) ||
+      iree_string_view_starts_with(request->path, IREE_SV("/v1/contexts/"));
+  if (contexts_endpoint) {
+    if (encodes) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 409, "Conflict",
+          iree_make_status(
+              IREE_STATUS_FAILED_PRECONDITION,
+              "composable contexts are not supported on known-input sequence "
+              "models"),
+          service->host_allocator);
+    }
+    loom_serve_text_context_route_t route;
+    iree_status_t route_status =
+        loom_serve_text_context_http_parse_route(request, &route);
+    if (!iree_status_is_ok(route_status)) {
+      return loom_serve_text_http_reject(&service->telemetry, connection,
+                                         receipt, 400, "Bad Request",
+                                         route_status, service->host_allocator);
+    }
+    if (route.action != LOOM_SERVE_TEXT_CONTEXT_ACTION_CREATE) {
+      return loom_serve_text_context_http_handle_sync(
+          &service->contexts, service->name, &route, connection,
+          &service->telemetry, receipt, service->host_allocator);
+    }
+    iree_string_view_t content_type;
+    if (!loom_serve_http_request_lookup_header(request, IREE_SV("Content-Type"),
+                                               &content_type) ||
+        !(iree_string_view_equal_case(content_type,
+                                      IREE_SV("application/json")) ||
+          iree_string_view_equal_case(
+              content_type, IREE_SV("application/json; charset=utf-8")))) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 415,
+          "Unsupported Media Type",
+          iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                           "Content-Type must be application/json"),
+          service->host_allocator);
+    }
+    if (!service->prefixes.capacity) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 409, "Conflict",
+          iree_make_status(
+              IREE_STATUS_FAILED_PRECONDITION,
+              "composable contexts require prefix_cache_capacity > 0"),
+          service->host_allocator);
+    }
+    loom_serve_text_context_create_request_t create_req;
+    iree_status_t parse_status = loom_serve_text_context_http_parse_create(
+        request->body, service->name, receipt.serial, service->host_allocator,
+        &create_req);
+    if (!iree_status_is_ok(parse_status)) {
+      return loom_serve_text_http_reject(&service->telemetry, connection,
+                                         receipt, 400, "Bad Request",
+                                         parse_status, service->host_allocator);
+    }
+    const iree_string_view_t create_id = iree_make_cstring_view(create_req.id);
+    bool duplicate_id =
+        loom_serve_text_context_registry_find(&service->contexts, create_id) !=
+        NULL;
+    iree_host_size_t inflight_creates = 0;
+    for (iree_host_size_t i = 0; i < service->pending.count; ++i) {
+      const loom_serve_text_context_create_t* pending_create =
+          service->pending.values[i]->context_create;
+      if (pending_create) {
+        ++inflight_creates;
+        duplicate_id |= iree_string_view_equal(
+            create_id, iree_make_cstring_view(pending_create->id));
+      }
+    }
+    for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+      const loom_serve_text_session_t* active = service->sessions[i];
+      if (active->request.consumer.self && active->request.context_create) {
+        ++inflight_creates;
+        duplicate_id |= iree_string_view_equal(
+            create_id,
+            iree_make_cstring_view(active->request.context_create->id));
+      }
+    }
+    if (duplicate_id) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 409, "Conflict",
+          iree_make_status(IREE_STATUS_ALREADY_EXISTS,
+                           "context '%.*s' already exists", (int)create_id.size,
+                           create_id.data),
+          service->host_allocator);
+    }
+    if (service->contexts.count + inflight_creates >=
+        service->contexts.capacity) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 503, "Service Unavailable",
+          iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                           "context registry is full"),
+          service->host_allocator);
+    }
+    if (service->pending.count == service->pending.capacity) {
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 503, "Service Unavailable",
+          iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                           "pending request queue is full"),
+          service->host_allocator);
+    }
+    loom_serve_text_context_create_t* context_create = NULL;
+    char* prefill_body = NULL;
+    iree_host_size_t prefill_body_size = 0;
+    iree_status_t prep_status = loom_serve_text_context_http_prepare_create(
+        &service->contexts, &create_req, service->name, service->host_allocator,
+        &context_create, &prefill_body, &prefill_body_size);
+    if (!iree_status_is_ok(prep_status)) {
+      const bool missing = iree_status_is_not_found(prep_status);
+      const bool invalid = iree_status_is_invalid_argument(prep_status);
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt,
+          missing   ? 404
+          : invalid ? 400
+                    : 503,
+          missing   ? "Not Found"
+          : invalid ? "Bad Request"
+                    : "Service Unavailable",
+          prep_status, service->host_allocator);
+    }
+    loom_serve_text_consumer_t consumer;
+    iree_status_t consumer_status =
+        loom_serve_text_http_context_consumer_allocate(
+            connection, &service->telemetry, receipt, service->host_allocator,
+            &consumer);
+    if (!iree_status_is_ok(consumer_status)) {
+      iree_allocator_free(service->host_allocator, prefill_body);
+      loom_serve_text_context_create_free(service->host_allocator,
+                                          context_create);
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt, 503, "Service Unavailable",
+          consumer_status, service->host_allocator);
+    }
+    loom_serve_text_pending_push(
+        service, consumer,
+        iree_make_string_view(prefill_body, prefill_body_size),
+        iree_string_view_empty(), NULL, NULL, prefill_body, context_create,
+        receipt);
+    return iree_ok_status();
+  }
+  const bool input_count = iree_string_view_equal(
+      request->path, IREE_SV("/v1/chat/completions/input_tokens"));
   const bool sequence_endpoint =
       iree_string_view_equal(request->path, IREE_SV("/v1/sequences"));
   if (!iree_string_view_equal(request->method, IREE_SV("POST")) ||
@@ -366,17 +518,47 @@ static iree_status_t loom_serve_text_enqueue(
                          "pending request queue is full"),
         service->host_allocator);
   }
+  char* composed_body = NULL;
+  iree_host_size_t composed_body_size = 0;
+  if (!encodes) {
+    iree_string_view_t context_header = iree_string_view_empty();
+    const bool has_context_header = loom_serve_http_request_lookup_header(
+        request, IREE_SV("X-Loom-Context"), &context_header);
+    iree_status_t compose_status =
+        loom_serve_text_context_registry_maybe_compose_chat_request(
+            &service->contexts, has_context_header, context_header,
+            request->body, service->host_allocator, &composed_body,
+            &composed_body_size);
+    if (!iree_status_is_ok(compose_status)) {
+      const bool missing = iree_status_is_not_found(compose_status);
+      const bool invalid = iree_status_is_invalid_argument(compose_status);
+      return loom_serve_text_http_reject(
+          &service->telemetry, connection, receipt,
+          missing   ? 404
+          : invalid ? 400
+                    : 503,
+          missing   ? "Not Found"
+          : invalid ? "Bad Request"
+                    : "Service Unavailable",
+          compose_status, service->host_allocator);
+    }
+  }
   loom_serve_text_consumer_t consumer;
   status = loom_serve_text_http_consumer_allocate(
       connection, &service->telemetry, receipt, encodes,
       service->host_allocator, &consumer);
   if (!iree_status_is_ok(status)) {
+    iree_allocator_free(service->host_allocator, composed_body);
     return loom_serve_text_http_reject(&service->telemetry, connection, receipt,
                                        503, "Service Unavailable", status,
                                        service->host_allocator);
   }
-  loom_serve_text_pending_push(service, consumer, request->body, name,
-                               checkpoint, encodes ? &sequence : NULL, receipt);
+  const iree_string_view_t body =
+      composed_body ? iree_make_string_view(composed_body, composed_body_size)
+                    : request->body;
+  loom_serve_text_pending_push(service, consumer, body, name, checkpoint,
+                               encodes ? &sequence : NULL, composed_body, NULL,
+                               receipt);
   return iree_ok_status();
 }
 
@@ -405,6 +587,7 @@ static iree_host_size_t loom_serve_text_prefix_tail_pause(
   const iree_host_size_t tail = service->prefix_pause.tail;
   if (!tail || !service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.context_create ||
       session->request.chat.images.count ||
       session->request.retained_count != session->request.input.origin ||
       session->request.input.count <= tail) {
@@ -426,6 +609,7 @@ static iree_host_size_t loom_serve_text_prefix_breakpoint_pause(
     const loom_serve_text_session_t* session) {
   if (!service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.context_create ||
       session->request.retained_count != session->request.input.origin ||
       !session->request.input.breakpoint_count) {
     return 0;
@@ -437,7 +621,7 @@ static iree_host_size_t loom_serve_text_prefix_breakpoint_pause(
   for (iree_host_size_t i = 0; i < session->request.input.breakpoint_count;
        ++i) {
     const iree_host_size_t bp = session->request.input.breakpoints[i];
-    if (bp > current && bp >= service->pool.geometry.block_size && bp < total) {
+    if (bp > current && bp > 0 && bp < total) {
       return bp - session->request.input.origin;
     }
   }
@@ -643,6 +827,10 @@ static void loom_serve_text_fail_admitted_session(
     loom_serve_text_telemetry_request_end(&service->telemetry, session,
                                           LOOM_SERVICE_TELEMETRY_FAILED);
     const loom_serve_text_consumer_t consumer = session->request.consumer;
+    if (session->request.context_create) {
+      loom_serve_text_telemetry_session_end(&service->telemetry,
+                                            &session->lifetime);
+    }
     loom_serve_text_request_release(service, session);
     iree_status_ignore(consumer.vtable->reject(consumer.self, reason));
   } else {
@@ -695,6 +883,7 @@ static iree_status_t loom_serve_text_submit_epoch(
             session->request.chat.max_tokens - session->request.output_count,
         .position = loom_serve_text_row_position(session->row),
         .token = prefill ? 0 : loom_serve_text_row_token(session->row),
+        .prefill_only = session->request.context_create != NULL,
     };
   }
   loom_serve_text_continuation_t continuation;
@@ -829,7 +1018,8 @@ static void loom_serve_text_publish_epoch(loom_serve_text_service_t* service) {
           session->request.media,
           session->request.input.origin + session->request.input.offset);
       if (session->request.input.offset == session->request.input.count) {
-        if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
+        if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+            !session->request.context_create) {
           session->request.phase = LOOM_SERVE_TEXT_REQUEST_DECODE;
         }
       }
@@ -898,7 +1088,8 @@ static void loom_serve_text_complete_output(
       memcpy(record.data.words, &telemetry_payload, sizeof(telemetry_payload));
       loom_runtime_telemetry_stream_append(service->telemetry.stream, &record);
     }
-    if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_FINISHING) {
+    if (session->request.phase == LOOM_SERVE_TEXT_REQUEST_FINISHING &&
+        !session->request.context_create) {
       loom_serve_text_row_release_reservation(session->row);
       service->pool.trim.pending = true;
     }
@@ -909,6 +1100,62 @@ static void loom_serve_text_complete_output(
 
 // Output processing borrows the VM only after any captured prefix has retired.
 static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
+  for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+    loom_serve_text_session_t* session =
+        service->sessions[service->epoch.spans[i].row_index];
+    if (!session->request.context_create ||
+        session->request.input.offset != session->request.input.count) {
+      continue;
+    }
+    if (!session->request.consumer.vtable->is_open(
+            session->request.consumer.self)) {
+      loom_serve_text_request_cancel(service, session);
+      loom_serve_text_row_reset_retired(session->row);
+      continue;
+    }
+    const loom_serve_text_context_create_t* create =
+        session->request.context_create;
+    const iree_host_size_t token_count =
+        session->request.input.origin + session->request.input.count;
+    const iree_string_view_t id = iree_make_cstring_view(create->id);
+    const iree_string_view_t parent = iree_make_cstring_view(create->parent);
+    const loom_serve_text_context_insert_t insert = {
+        .id = id,
+        .parent = parent,
+        .created_unix_seconds = loom_runtime_clock_now_unix_seconds(),
+        .token_count = token_count,
+        .persisted = create->persisted,
+        .messages_json = iree_make_string_view(create->messages_json,
+                                               create->messages_json_size),
+        .tools_json = iree_make_string_view(create->tools_json,
+                                            create->tools_json_size),
+        .has_enable_thinking = create->has_enable_thinking,
+        .enable_thinking = create->enable_thinking,
+    };
+    iree_status_t status =
+        loom_serve_text_context_registry_insert(&service->contexts, &insert);
+    if (!iree_status_is_ok(status)) {
+      loom_serve_text_fail_admitted_session(service, session, status,
+                                            /*reset_row=*/true);
+      continue;
+    }
+    status = session->request.consumer.vtable->complete_context(
+        session->request.consumer.self, service->name, id, parent, token_count,
+        session->request.retained_count, create->persisted);
+    if (!iree_status_is_ok(status)) {
+      iree_status_ignore(
+          loom_serve_text_context_registry_remove(&service->contexts, id));
+      loom_serve_text_fail_admitted_session(service, session, status,
+                                            /*reset_row=*/true);
+      continue;
+    }
+    session->request.publication.pending = true;
+    session->request.finish_reason = "stop";
+    session->request.phase = LOOM_SERVE_TEXT_REQUEST_FINISHING;
+    loom_serve_text_chat_completion_deinitialize(&session->completion);
+    loom_serve_text_row_reset_retired(session->row);
+    service->pool.trim.pending = true;
+  }
   bool has_output = service->capture != NULL;
   for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
     has_output |= service->epoch.results[i].output_count != 0;
@@ -924,8 +1171,12 @@ static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
 
 iree_status_t loom_serve_text_start_prefix_disk_capture(
     loom_serve_text_service_t* service,
-    loom_serve_text_prefix_entry_t* captured, bool* out_started) {
+    loom_serve_text_prefix_entry_t* captured, bool* out_started,
+    bool* out_already_persisted) {
   *out_started = false;
+  if (out_already_persisted) {
+    *out_already_persisted = false;
+  }
   if (!service->prefix_disk.store || !captured || !captured->state ||
       (!captured->pinned && captured->from_disk)) {
     return iree_ok_status();
@@ -943,6 +1194,10 @@ iree_status_t loom_serve_text_start_prefix_disk_capture(
     if (write_dropped) {
       loom_serve_text_prefix_disk_store_record_write_dropped(
           service->prefix_disk.store);
+    } else if (out_already_persisted && captured->pinned && !service->stopping &&
+               loom_serve_text_model_snapshot_bytes(
+                   service->model, (uint32_t)captured->count) > 0) {
+      *out_already_persisted = true;
     }
     return iree_ok_status();
   }
@@ -1001,21 +1256,28 @@ static iree_status_t loom_serve_text_capture_prefix(
   }
   iree_status_t status = iree_ok_status();
   const iree_host_size_t start = service->prefix_capture_cursor;
-  // Pass 0: capture every eligible row retiring on an explicit cache_control
-  // breakpoint, resuming from `prefix_capture_cursor`.
+  // Pass 0: capture every eligible row retiring on a completed prefill-only
+  // context creation or an explicit cache_control breakpoint, resuming from
+  // `prefix_capture_cursor`.
   for (iree_host_size_t i = start;
        i < service->epoch.count && iree_status_is_ok(status); ++i) {
     loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
     const iree_host_size_t count =
         session->request.input.origin + session->request.input.offset;
+    const bool context_final =
+        session->request.context_create != NULL &&
+        session->request.input.offset == session->request.input.count;
+    const bool breakpoint =
+        !session->request.context_create &&
+        loom_serve_text_is_cache_breakpoint(session, count);
     if (!service->epoch.prefill[i] ||
         session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
         session->request.retained_count != session->request.input.origin ||
-        count < service->pool.geometry.block_size ||
+        count == 0 ||
         !session->request.consumer.vtable->is_open(
             session->request.consumer.self) ||
-        !loom_serve_text_is_cache_breakpoint(session, count)) {
+        (!context_final && !breakpoint)) {
       continue;
     }
     service->prefix_capture_cursor = i + 1;
@@ -1033,24 +1295,48 @@ static iree_status_t loom_serve_text_capture_prefix(
       if (service->prefix_disk.store && captured) {
         ++captured->pending;
         service->prefix_disk.capturing_entry = captured;
+        service->prefix_disk.capturing_context_session =
+            context_final ? session : NULL;
       }
       loom_serve_text_observe(service, "prefix_capture");
       status = loom_serve_text_await_work(service, TEXT_WORK_PREFIX);
       if (!iree_status_is_ok(status) && service->prefix_disk.capturing_entry) {
         --service->prefix_disk.capturing_entry->pending;
         service->prefix_disk.capturing_entry = NULL;
+        service->prefix_disk.capturing_context_session = NULL;
       }
       return status;
     }
-    if (iree_status_is_ok(status) && captured && captured->pinned &&
-        service->prefix_disk.store) {
-      // An existing unpinned RAM entry was promoted to pinned in place; its
-      // checkpoint is already retired, so schedule NVMe persistence directly.
-      bool started_disk_capture = false;
-      status = loom_serve_text_start_prefix_disk_capture(service, captured,
-                                                         &started_disk_capture);
-      if (started_disk_capture || !iree_status_is_ok(status)) {
-        return status;
+    if (iree_status_is_ok(status) && service->prefix_disk.store) {
+      loom_serve_text_prefix_entry_t* disk_entry =
+          (captured && captured->pinned) ? captured : NULL;
+      if (!disk_entry && context_final) {
+        loom_serve_text_prefix_entry_t* existing =
+            loom_serve_text_prefix_cache_find(
+                &service->prefixes, &session->request.chat, count + 1,
+                iree_vm_buffer_const_data(session->request.input.storage));
+        if (existing && existing->count == count && existing->pinned) {
+          disk_entry = existing;
+        }
+      }
+      if (disk_entry) {
+        // An existing RAM entry was promoted to pinned in place or already
+        // matched a pinned entry; schedule or confirm NVMe persistence directly.
+        bool started_disk_capture = false;
+        bool already_persisted = false;
+        status = loom_serve_text_start_prefix_disk_capture(
+            service, disk_entry, &started_disk_capture, &already_persisted);
+        if (started_disk_capture) {
+          service->prefix_disk.capturing_context_session =
+              context_final ? session : NULL;
+          return status;
+        }
+        if (!iree_status_is_ok(status)) {
+          return status;
+        }
+        if (already_persisted && context_final) {
+          session->request.context_create->persisted = true;
+        }
       }
     }
   }
@@ -1068,6 +1354,7 @@ static iree_status_t loom_serve_text_capture_prefix(
         session->request.input.origin + session->request.input.offset;
     if (!service->epoch.prefill[i] ||
         session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
+        session->request.context_create ||
         session->request.retained_count != session->request.input.origin ||
         count < service->pool.geometry.block_size ||
         !session->request.consumer.vtable->is_open(
@@ -1224,6 +1511,11 @@ static iree_status_t loom_serve_text_service_initialize(
           (service->cache.capacity ? service->cache.capacity + 1 : 0) -
           service->prefixes.capacity,
       service->host_allocator, &service->checkpoints));
+  IREE_RETURN_IF_ERROR(loom_serve_text_context_registry_initialize(
+      service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE
+          ? 0
+          : LOOM_SERVE_TEXT_MAX_CONTEXTS,
+      service->host_allocator, &service->contexts));
   IREE_RETURN_IF_ERROR(loom_serve_text_session_cache_initialize(
       service->cache.capacity, service->host_allocator, &service->cache));
   IREE_RETURN_IF_ERROR(loom_serve_text_prefix_cache_initialize(
@@ -1281,11 +1573,13 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
                                            &service->telemetry);
   loom_serve_text_checkpoint_registry_reset(&service->checkpoints,
                                             terminal_code);
+  loom_serve_text_context_registry_reset(&service->contexts);
   loom_serve_text_session_cache_reset(&service->cache, &service->telemetry,
                                       terminal_code);
   loom_runtime_snapshot_release(service->prefix_disk.capturing_snapshot);
   service->prefix_disk.capturing_snapshot = NULL;
   service->prefix_disk.capturing_entry = NULL;
+  service->prefix_disk.capturing_context_session = NULL;
   service->prefix_disk.capturing_supersede_id = 0;
   service->prefix_capture_cursor = 0;
   loom_serve_text_prefix_cache_reset(&service->prefixes, terminal_code);
@@ -1359,6 +1653,7 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
   loom_serve_text_pending_queue_deinitialize(&service->pending);
   loom_serve_text_input_count_deinitialize(&service->input_counts);
   loom_serve_text_checkpoint_registry_deinitialize(&service->checkpoints);
+  loom_serve_text_context_registry_deinitialize(&service->contexts);
   loom_serve_text_session_cache_deinitialize(&service->cache);
   loom_serve_text_prefix_cache_deinitialize(&service->prefixes);
   loom_serve_text_epoch_deinitialize(&service->epoch);
@@ -1724,18 +2019,30 @@ static iree_status_t loom_serve_text_advance_work(
                                  sizeof(record));
         loom_serve_text_prefix_entry_t* captured =
             service->prefix_disk.capturing_entry;
+        loom_serve_text_session_t* ctx_session =
+            service->prefix_disk.capturing_context_session;
         service->prefix_disk.capturing_entry = NULL;
+        service->prefix_disk.capturing_context_session = NULL;
         bool started_disk_capture = false;
+        bool already_persisted = false;
         if (!iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) &&
             captured) {
           status = loom_serve_text_start_prefix_disk_capture(
-              service, captured, &started_disk_capture);
+              service, captured, &started_disk_capture, &already_persisted);
         }
         if (captured) {
           --captured->pending;
         }
-        if (started_disk_capture || !iree_status_is_ok(status)) {
+        if (started_disk_capture) {
+          service->prefix_disk.capturing_context_session = ctx_session;
           break;
+        }
+        if (!iree_status_is_ok(status)) {
+          break;
+        }
+        if (already_persisted && ctx_session &&
+            ctx_session->request.context_create) {
+          ctx_session->request.context_create->persisted = true;
         }
         if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
           service->epoch.count = 0;
@@ -1754,11 +2061,14 @@ static iree_status_t loom_serve_text_advance_work(
       case TEXT_WORK_PREFIX_DISK_CAPTURE: {
         loom_serve_text_prefix_entry_t* captured =
             service->prefix_disk.capturing_entry;
+        loom_serve_text_session_t* ctx_session =
+            service->prefix_disk.capturing_context_session;
         loom_runtime_snapshot_t* snapshot =
             service->prefix_disk.capturing_snapshot;
         const uint64_t supersede_id =
             service->prefix_disk.capturing_supersede_id;
         service->prefix_disk.capturing_entry = NULL;
+        service->prefix_disk.capturing_context_session = NULL;
         service->prefix_disk.capturing_snapshot = NULL;
         service->prefix_disk.capturing_supersede_id = 0;
         if (captured) {
@@ -1775,12 +2085,17 @@ static iree_status_t loom_serve_text_advance_work(
                     ? (const uint8_t*)iree_vm_buffer_const_data(
                           captured->media.storage)
                     : NULL;
-            (void)loom_serve_text_prefix_disk_store_enqueue_write_pinned(
-                service->prefix_disk.store, position,
-                loom_serve_text_checkpoint_source_position(captured->state),
-                captured->tail, captured->pinned, supersede_id,
-                captured->media.count, media_digests, captured->tokens,
-                snapshot);
+            const bool enqueued =
+                loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+                    service->prefix_disk.store, position,
+                    loom_serve_text_checkpoint_source_position(captured->state),
+                    captured->tail, captured->pinned, supersede_id,
+                    captured->media.count, media_digests, captured->tokens,
+                    snapshot);
+            if (enqueued && ctx_session &&
+                ctx_session->request.context_create) {
+              ctx_session->request.context_create->persisted = true;
+            }
           }
         }
         loom_runtime_snapshot_release(snapshot);

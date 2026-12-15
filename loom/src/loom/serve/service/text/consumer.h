@@ -76,6 +76,12 @@ typedef struct loom_serve_text_consumer_vtable_t {
   iree_status_t (*append_tool_delta)(
       void* self, const loom_serve_text_chat_response_t* response,
       iree_string_view_t delta);
+  // Optional. Stages a 201 Created JSON response for a completed prefill-only
+  // POST /v1/contexts request on the owner thread.
+  iree_status_t (*complete_context)(
+      void* self, iree_string_view_t model_name, iree_string_view_t id,
+      iree_string_view_t parent, iree_host_size_t token_count,
+      iree_host_size_t cached_tokens, bool persisted);
 } loom_serve_text_consumer_vtable_t;
 
 // Compact movable ownership. Immutable operations are shared by each delivery

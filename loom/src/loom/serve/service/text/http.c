@@ -327,7 +327,8 @@ static iree_status_t loom_serve_text_http_reject_consumer(
   } else if (iree_status_is_not_found(failure)) {
     code = 404;
     reason = "Not Found";
-  } else if (iree_status_is_failed_precondition(failure)) {
+  } else if (iree_status_is_already_exists(failure) ||
+             iree_status_is_failed_precondition(failure)) {
     code = 409;
     reason = "Conflict";
   } else if (iree_status_is_resource_exhausted(failure) ||
@@ -380,6 +381,45 @@ static const loom_serve_text_consumer_vtable_t
         .end = loom_serve_text_http_end,
 };
 
+static iree_status_t loom_serve_text_http_complete_context(
+    void* self, iree_string_view_t model_name, iree_string_view_t id,
+    iree_string_view_t parent, iree_host_size_t token_count,
+    iree_host_size_t cached_tokens, bool persisted) {
+  loom_serve_text_http_consumer_t* consumer = self;
+  iree_string_builder_reset(&consumer->packet);
+  IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+      &consumer->packet,
+      "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n"
+      "Connection: close\r\n\r\n{\"id\":"));
+  IREE_RETURN_IF_ERROR(loom_serve_text_http_quote(&consumer->packet, id));
+  IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+      &consumer->packet, ",\"object\":\"context\",\"model\":"));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_http_quote(&consumer->packet, model_name));
+  IREE_RETURN_IF_ERROR(
+      iree_string_builder_append_cstring(&consumer->packet, ",\"parent\":"));
+  if (parent.size) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_http_quote(&consumer->packet, parent));
+  } else {
+    IREE_RETURN_IF_ERROR(
+        iree_string_builder_append_cstring(&consumer->packet, "null"));
+  }
+  return iree_string_builder_append_format(
+      &consumer->packet,
+      ",\"token_count\":%zu,\"cached_tokens\":%zu,\"persisted\":%s}",
+      token_count, cached_tokens, persisted ? "true" : "false");
+}
+
+static const loom_serve_text_consumer_vtable_t
+    loom_serve_text_http_context_vtable = {
+        .is_open = loom_serve_text_http_open,
+        .is_blocked = loom_serve_text_http_blocked,
+        .publish = loom_serve_text_http_publish,
+        .reject = loom_serve_text_http_reject_consumer,
+        .end = loom_serve_text_http_end,
+        .complete_context = loom_serve_text_http_complete_context,
+};
+
 iree_status_t loom_serve_text_http_consumer_allocate(
     loom_serve_http_connection_t* connection,
     loom_serve_text_telemetry_t* telemetry, loom_serve_text_receipt_t receipt,
@@ -398,6 +438,26 @@ iree_status_t loom_serve_text_http_consumer_allocate(
       .self = consumer,
       .vtable = sequence ? &loom_serve_text_http_sequence_vtable
                          : &loom_serve_text_http_vtable,
+  };
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_http_context_consumer_allocate(
+    loom_serve_http_connection_t* connection,
+    loom_serve_text_telemetry_t* telemetry, loom_serve_text_receipt_t receipt,
+    iree_allocator_t host_allocator, loom_serve_text_consumer_t* out_consumer) {
+  *out_consumer = (loom_serve_text_consumer_t){0};
+  loom_serve_text_http_consumer_t* consumer = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(host_allocator, sizeof(*consumer),
+                                             (void**)&consumer));
+  consumer->host_allocator = host_allocator;
+  consumer->connection = connection;
+  consumer->telemetry = telemetry;
+  consumer->receipt = receipt;
+  iree_string_builder_initialize(host_allocator, &consumer->packet);
+  *out_consumer = (loom_serve_text_consumer_t){
+      .self = consumer,
+      .vtable = &loom_serve_text_http_context_vtable,
   };
   return iree_ok_status();
 }

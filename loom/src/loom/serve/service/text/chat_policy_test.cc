@@ -1602,4 +1602,51 @@ func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buf
   loom_runtime_package_release(local_package);
 }
 
+TEST_F(SourceChatPolicyTest, ChatInitializePrefixOmitsChatEnd) {
+  const loom_runtime_sources_t portable_sources = {
+      .control = IREE_SV("portable_chat.loom"),
+      .package = package_,
+  };
+  loom_runtime_compilation_report_t report = {};
+  loom_serve_test_text_policy_t* portable_owner = nullptr;
+  IREE_ASSERT_OK(loom_serve_test_text_policy_allocate(
+      &portable_sources, IREE_SV("tokenizer.json"), IREE_SV("{}"), &report,
+      host_allocator_, &portable_owner));
+  const auto* portable_policy =
+      loom_serve_test_text_policy_chat(portable_owner);
+
+  const std::string prefix_body =
+      R"({"model":"portable-chat","messages":[{"role":"user","content":"ab"}]})";
+  const std::string full_body =
+      R"({"model":"portable-chat","messages":[{"role":"user","content":"ab"},{"role":"user","content":"xa"}]})";
+
+  loom_serve_text_chat_t prefix_chat = {};
+  IREE_ASSERT_OK(loom_serve_text_chat_initialize_prefix(
+      portable_policy, portable_policy->name,
+      iree_make_cstring_view(prefix_body.c_str()), 1, host_allocator_,
+      &prefix_chat));
+  loom_serve_text_chat_t full_chat = {};
+  IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+      portable_policy, portable_policy->name,
+      iree_make_cstring_view(full_body.c_str()), 2, 4, host_allocator_,
+      &full_chat));
+
+  // Prefix rendering must omit portable_chat.loom's chat_end ("assistant: "),
+  // so it is a strict byte-for-byte prefix of any chat appending more messages.
+  const iree_string_view_t prefix_prompt =
+      iree_string_builder_view(&prefix_chat.prompt);
+  const iree_string_view_t full_prompt =
+      iree_string_builder_view(&full_chat.prompt);
+  EXPECT_TRUE(iree_string_view_equal(prefix_prompt, IREE_SV("user: ab\n")));
+  EXPECT_TRUE(iree_string_view_equal(
+      full_prompt, IREE_SV("user: ab\nuser: xa\nassistant: ")));
+  EXPECT_TRUE(iree_string_view_starts_with(full_prompt, prefix_prompt));
+  EXPECT_EQ(prefix_chat.max_tokens, 1u);
+  EXPECT_NE(prefix_chat.options, nullptr);
+
+  loom_serve_text_chat_deinitialize(&full_chat);
+  loom_serve_text_chat_deinitialize(&prefix_chat);
+  loom_serve_test_text_policy_free(portable_owner);
+}
+
 }  // namespace

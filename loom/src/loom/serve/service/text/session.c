@@ -91,6 +91,9 @@ void loom_serve_text_session_release_request(
   loom_serve_text_media_request_free(session->request.media);
   loom_serve_text_chat_deinitialize(&session->request.chat);
   loom_serve_text_sequence_deinitialize(&session->request.sequence);
+  iree_allocator_free(session->host_allocator, session->request.owned_body);
+  loom_serve_text_context_create_free(session->host_allocator,
+                                      session->request.context_create);
   iree_tokenizer_decode_state_deinitialize(session->decoder);
   session->decoder = NULL;
   iree_vm_buffer_release(session->request.input.storage);
@@ -142,6 +145,9 @@ iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,
         session->request.consumer.self,
         iree_make_cstring_view(session->lifetime.name),
         session->request.retained_count);
+  }
+  if (session->request.context_create) {
+    return iree_ok_status();
   }
   IREE_RETURN_IF_ERROR(iree_tokenizer_decode_state_initialize(
       tokenizer, IREE_TOKENIZER_DECODE_FLAG_SKIP_SPECIAL_TOKENS,

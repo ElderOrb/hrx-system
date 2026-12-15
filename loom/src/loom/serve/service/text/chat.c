@@ -1681,7 +1681,8 @@ static iree_status_t loom_serve_text_chat_tool_limit(
 }
 
 static iree_status_t loom_serve_text_chat_request_render(
-    iree_string_view_t body, loom_serve_text_chat_history_t* history) {
+    iree_string_view_t body, loom_serve_text_chat_history_t* history,
+    bool prefix_only) {
   if (!iree_unicode_utf8_validate(body)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "chat JSON must be UTF-8");
@@ -1775,6 +1776,12 @@ static iree_status_t loom_serve_text_chat_request_render(
       fields[1].value, loom_serve_text_chat_history_message, history);
   IREE_TRACE_ZONE_END(z_messages);
   IREE_RETURN_IF_ERROR(status);
+  if (prefix_only) {
+    history->chat->max_tokens = 1;
+    history->chat->output.initial_state = 0;
+    history->chat->output.state = 0;
+    return iree_ok_status();
+  }
   IREE_TRACE_ZONE_BEGIN_NAMED(z_end, "loom_serve_text_chat_end");
   status = loom_serve_text_chat_render(
       history->chat->policy, history->chat->policy->chat_end, 0, NULL, 1,
@@ -1819,16 +1826,16 @@ static iree_status_t loom_serve_text_chat_resolve_options(
   return status;
 }
 
-iree_status_t loom_serve_text_chat_initialize(
+static iree_status_t loom_serve_text_chat_initialize_impl(
     const loom_serve_text_chat_policy_t* policy, iree_string_view_t model_name,
     iree_string_view_t body, uint64_t request_id,
-    iree_host_size_t default_max_tokens, iree_allocator_t host_allocator,
-    loom_serve_text_chat_t* out_chat) {
+    iree_host_size_t default_max_tokens, bool prefix_only,
+    iree_allocator_t host_allocator, loom_serve_text_chat_t* out_chat) {
   IREE_TRACE_ZONE_BEGIN(z0);
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, body.size);
   memset(out_chat, 0, sizeof(*out_chat));
   out_chat->policy = policy;
-  out_chat->max_tokens = default_max_tokens;
+  out_chat->max_tokens = prefix_only ? 1 : default_max_tokens;
   out_chat->host_allocator = host_allocator;
   iree_string_builder_initialize(host_allocator, &out_chat->prompt);
   iree_string_builder_initialize(host_allocator,
@@ -1845,7 +1852,8 @@ iree_status_t loom_serve_text_chat_initialize(
   iree_string_builder_initialize(host_allocator, &history.reasoning);
   iree_string_builder_initialize(host_allocator, &history.calls);
   IREE_TRACE_ZONE_BEGIN_NAMED(z_render, "loom_serve_text_chat_request_render");
-  iree_status_t status = loom_serve_text_chat_request_render(body, &history);
+  iree_status_t status =
+      loom_serve_text_chat_request_render(body, &history, prefix_only);
   IREE_TRACE_ZONE_END(z_render);
   if (iree_status_is_ok(status)) {
     IREE_TRACE_ZONE_BEGIN_NAMED(z_options,
@@ -1864,6 +1872,25 @@ iree_status_t loom_serve_text_chat_initialize(
     loom_serve_text_chat_deinitialize(out_chat);
   }
   IREE_RETURN_AND_END_ZONE(z0, status);
+}
+
+iree_status_t loom_serve_text_chat_initialize(
+    const loom_serve_text_chat_policy_t* policy, iree_string_view_t model_name,
+    iree_string_view_t body, uint64_t request_id,
+    iree_host_size_t default_max_tokens, iree_allocator_t host_allocator,
+    loom_serve_text_chat_t* out_chat) {
+  return loom_serve_text_chat_initialize_impl(
+      policy, model_name, body, request_id, default_max_tokens,
+      /*prefix_only=*/false, host_allocator, out_chat);
+}
+
+iree_status_t loom_serve_text_chat_initialize_prefix(
+    const loom_serve_text_chat_policy_t* policy, iree_string_view_t model_name,
+    iree_string_view_t body, uint64_t request_id,
+    iree_allocator_t host_allocator, loom_serve_text_chat_t* out_chat) {
+  return loom_serve_text_chat_initialize_impl(
+      policy, model_name, body, request_id, /*default_max_tokens=*/1,
+      /*prefix_only=*/true, host_allocator, out_chat);
 }
 
 void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat) {

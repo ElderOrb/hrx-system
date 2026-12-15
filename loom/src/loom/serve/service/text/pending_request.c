@@ -35,6 +35,10 @@ iree_status_t loom_serve_text_pending_request_prepare(
   IREE_RETURN_IF_ERROR(loom_serve_text_input_prepare(
       &request->chat, prefix, request->checkpoint != NULL, capacity,
       loom_serve_text_model_tokenizer(model), &request->input, host_allocator));
+  if (request->context_create && request->input.count == 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "context must tokenize to at least one token");
+  }
   const iree_host_size_t reservation = loom_serve_text_request_reservation(
       capacity, request->input.retained_count + request->input.count,
       request->chat.max_tokens, loom_serve_text_model_draft_depth(model),
@@ -64,6 +68,10 @@ static iree_status_t loom_serve_text_pending_request_release(
   request->media = NULL;
   loom_serve_text_chat_deinitialize(&request->chat);
   loom_serve_text_sequence_deinitialize(&request->sequence);
+  iree_allocator_free(host_allocator, request->owned_body);
+  request->owned_body = NULL;
+  loom_serve_text_context_create_free(host_allocator, request->context_create);
+  request->context_create = NULL;
   loom_serve_text_input_deinitialize(&request->input, host_allocator);
   return status;
 }

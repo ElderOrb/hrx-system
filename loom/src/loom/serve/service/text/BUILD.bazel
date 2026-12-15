@@ -1019,6 +1019,7 @@ loom_cc_library(
     deps = [
         ":chat",
         ":consumer",
+        ":context_registry",
         ":media_projector",
         ":model",
         ":sequence",
@@ -1058,6 +1059,52 @@ loom_cc_library(
         "//loom/src/loom/runtime/execution",
         "//runtime/src/iree/base",
         "//runtime/src/iree/vm",
+    ],
+)
+
+loom_cc_library(
+    name = "context_registry",
+    srcs = ["context_registry.c"],
+    hdrs = ["context_registry.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/base/internal:unicode",
+    ],
+)
+
+loom_cc_library(
+    name = "context_http",
+    srcs = ["context_http.c"],
+    hdrs = ["context_http.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":chat_fields",
+        ":context_registry",
+        ":http",
+        ":session",
+        ":telemetry",
+        "//loom/src/loom/serve/transport/http:request",
+        "//loom/src/loom/serve/transport/http:server",
+        "//loom/src/loom/service/telemetry:record",
+        "//loom/src/loom/util:json",
+        "//loom/src/loom/util:stream",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/base/internal:unicode",
+    ],
+)
+
+loom_cc_test(
+    name = "context_registry_test",
+    srcs = ["context_registry_test.cc"],
+    deps = [
+        ":context_registry",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
     ],
 )
 
@@ -1346,6 +1393,7 @@ loom_cc_library(
         ":chat",
         ":checkpoint_registry",
         ":consumer",
+        ":context_registry",
         ":input",
         ":media_projector",
         ":model",
@@ -1370,6 +1418,7 @@ loom_cc_library(
         ":chat",
         ":checkpoint_registry",
         ":consumer",
+        ":context_registry",
         ":input",
         ":media_projector",
         ":model",
@@ -1425,6 +1474,8 @@ loom_cc_library(
         ":checkpoint_registry",
         ":checkpoint_request",
         ":consumer",
+        ":context_http",
+        ":context_registry",
         ":epoch",
         ":heartbeat",
         ":http",
@@ -1449,6 +1500,7 @@ loom_cc_library(
         "//loom/src/loom/runtime/execution",
         "//loom/src/loom/runtime/execution:wait",
         "//loom/src/loom/runtime/host",
+        "//loom/src/loom/runtime/host:clock",
         "//loom/src/loom/runtime/host:readiness",
         "//loom/src/loom/runtime/host:timer",
         "//loom/src/loom/runtime/npu:xdna_offload",
@@ -1530,6 +1582,32 @@ loom_cc_test(
         "//loom/src/loom/tooling/target/cpu/serve:test_device",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
+loom_cc_test(
+    name = "composable_context_service_test",
+    srcs = ["composable_context_service_test.cc"],
+    data = TEXT_SOURCES,
+    env = {
+        "LOOM_SERVE_TEST_MODEL_SOURCE": "$(rootpath //loom/src/loom/serve/fixture/text:prepare.loom)",
+    },
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:x86_task_hal",
+    ]) + _SOURCE_TEST_COMPATIBILITY,
+    deps = [
+        ":model",
+        ":prefix_disk_store",
+        ":service",
+        ":source_service_fixture",
+        "//loom/src/loom/serve/server:registry",
+        "//loom/src/loom/serve/server:router",
+        "//loom/src/loom/tooling/target/cpu/serve:test_compiler",
+        "//loom/src/loom/tooling/target/cpu/serve:test_device",
+        "//runtime/src/iree/base",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
         "//runtime/src/iree/testing:temp_file",

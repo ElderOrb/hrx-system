@@ -211,6 +211,15 @@ iree_status_t loom_serve_text_chat_initialize(
     iree_string_view_t body, uint64_t request_id,
     iree_host_size_t default_max_tokens, iree_allocator_t host_allocator,
     loom_serve_text_chat_t* out_chat);
+
+// Validates and renders a composable-context prefix through chat_begin and
+// chat_message for all messages WITHOUT calling chat_end (so no assistant
+// generation header is appended). Sets max_tokens = 1 for prefill-only KV
+// reservation sizing and resolves request_options for row binding.
+iree_status_t loom_serve_text_chat_initialize_prefix(
+    const loom_serve_text_chat_policy_t* policy, iree_string_view_t model_name,
+    iree_string_view_t body, uint64_t request_id,
+    iree_allocator_t host_allocator, loom_serve_text_chat_t* out_chat);
 void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat);
 
 // Source output phase. Final text releases incomplete marker prefixes; complete

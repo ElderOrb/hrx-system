@@ -1519,6 +1519,11 @@ static iree_status_t loom_serve_router_accept(
   }
   const bool checkpoint =
       iree_string_view_starts_with(path, IREE_SV("/v1/checkpoints/"));
+  const bool contexts_root =
+      iree_string_view_equal(path, IREE_SV("/v1/contexts"));
+  const bool contexts_item =
+      iree_string_view_starts_with(path, IREE_SV("/v1/contexts/"));
+  const bool context_endpoint = contexts_root || contexts_item;
   const bool drain = iree_string_view_equal(path, IREE_SV("/v1/models/drain"));
   const bool undrain =
       iree_string_view_equal(path, IREE_SV("/v1/models/undrain"));
@@ -1531,9 +1536,13 @@ static iree_status_t loom_serve_router_accept(
   const bool pin = iree_string_view_equal(path, IREE_SV("/v1/models/pin"));
   const bool unpin = iree_string_view_equal(path, IREE_SV("/v1/models/unpin"));
   const bool post = iree_string_view_equal(request->method, IREE_SV("POST"));
-  if ((!checkpoint && !post) ||
-      (checkpoint && !post &&
-       !iree_string_view_equal(request->method, IREE_SV("DELETE")))) {
+  const bool del = iree_string_view_equal(request->method, IREE_SV("DELETE"));
+  const bool method_allowed =
+      checkpoint     ? (post || del)
+      : contexts_root ? (post || get)
+      : contexts_item ? (get || del)
+                      : post;
+  if (!method_allowed) {
     return loom_serve_http_response_reject(
         router->server, connection, 404, "Not Found",
         IREE_SV("unknown service endpoint"), output);
@@ -1551,13 +1560,15 @@ static iree_status_t loom_serve_router_accept(
   bool has_name;
   loom_serve_removal_t removal = LOOM_SERVE_REMOVAL_DRAIN;
   loom_serve_model_component_t component = LOOM_SERVE_MODEL_COMPONENT_PRIMARY;
-  if (checkpoint) {
+  if (checkpoint || (context_endpoint && !post)) {
     has_name = loom_serve_http_request_lookup_header(
         request, IREE_SV("X-Loom-Model"), &name);
     if (!has_name && loom_serve_registry_count(router->driver.registry) != 1) {
       return loom_serve_http_response_reject(
           router->server, connection, 400, "Bad Request",
-          IREE_SV("checkpoint operations require X-Loom-Model"), output);
+          checkpoint ? IREE_SV("checkpoint operations require X-Loom-Model")
+                     : IREE_SV("context operations require X-Loom-Model"),
+          output);
     }
   } else {
     iree_status_t status = loom_serve_router_read_model(
@@ -1656,11 +1667,12 @@ static iree_status_t loom_serve_router_accept(
           state->service.kind == LOOM_SERVICE_KIND_SPEECH &&
           iree_string_view_equal(path, IREE_SV("/v1/audio/voices/remove"));
       if (voice_removal ||
-          (checkpoint && !post &&
+          ((checkpoint || context_endpoint) && !post &&
            (state->service.kind == LOOM_SERVICE_KIND_TEXT ||
             state->service.kind == LOOM_SERVICE_KIND_SEQUENCE))) {
-        // Deletion releases retained state without opening inference. The
-        // owning modality validates and retires its retained references.
+        // Inspection/deletion reads or releases retained state without opening
+        // inference. The owning modality validates and retires its retained
+        // references.
         if (state->phase != LOOM_SERVE_REGISTRATION_READY) {
           return loom_serve_http_response_reject(
               router->server, connection, 404, "Not Found",
@@ -1683,6 +1695,7 @@ static iree_status_t loom_serve_router_accept(
             post &&
             (iree_string_view_equal(
                  path, iree_make_cstring_view(state->service.endpoint)) ||
+             (state->service.kind == LOOM_SERVICE_KIND_TEXT && contexts_root) ||
              (state->service.kind == LOOM_SERVICE_KIND_SPEECH &&
               iree_string_view_equal(path, IREE_SV("/v1/audio/voices"))));
         router->held.values[router->held.count++] =

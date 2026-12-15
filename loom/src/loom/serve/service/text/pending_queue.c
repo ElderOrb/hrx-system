@@ -90,7 +90,8 @@ void loom_serve_text_pending_queue_push(
     loom_serve_text_pending_queue_t* queue, loom_serve_text_consumer_t consumer,
     iree_string_view_t body, iree_string_view_t name,
     loom_serve_text_checkpoint_entry_t* checkpoint,
-    const loom_serve_text_sequence_t* sequence,
+    const loom_serve_text_sequence_t* sequence, char* owned_body,
+    loom_serve_text_context_create_t* context_create,
     loom_serve_text_receipt_t receipt) {
   if (checkpoint) {
     ++checkpoint->pending;
@@ -99,6 +100,8 @@ void loom_serve_text_pending_queue_push(
   *pending = (loom_serve_text_pending_request_t){
       .consumer = consumer,
       .body = body,
+      .owned_body = owned_body,
+      .context_create = context_create,
       .name = name,
       .checkpoint = checkpoint,
       .receipt = receipt,
@@ -114,6 +117,9 @@ loom_serve_text_input_prefix_t loom_serve_text_pending_queue_prefix(
     const loom_serve_text_pending_queue_t* queue,
     const loom_serve_text_session_t* session) {
   const loom_serve_text_pending_request_t* request = queue->prepared.request;
+  if (request->context_create) {
+    return (loom_serve_text_input_prefix_t){0};
+  }
   const loom_serve_text_checkpoint_entry_t* pinned = request->checkpoint;
   const loom_serve_text_session_cache_entry_t* cached = queue->prepared.cached;
   const loom_serve_text_checkpoint_entry_t* endpoint = pinned ? pinned
@@ -159,15 +165,23 @@ iree_status_t loom_serve_text_pending_queue_prepare(
   const bool encodes =
       loom_serve_text_model_mode(queue->model) == LOOM_SERVE_TEXT_MODE_ENCODE;
   if (!encodes && !pending->chat.policy) {
-    status = loom_serve_text_chat_initialize(
-        loom_serve_text_model_chat_policy(queue->model), name, pending->body,
-        pending->receipt.serial, default_max_tokens, queue->host_allocator,
-        &pending->chat);
+    status = pending->context_create
+                 ? loom_serve_text_chat_initialize_prefix(
+                       loom_serve_text_model_chat_policy(queue->model), name,
+                       pending->body, pending->receipt.serial,
+                       queue->host_allocator, &pending->chat)
+                 : loom_serve_text_chat_initialize(
+                       loom_serve_text_model_chat_policy(queue->model), name,
+                       pending->body, pending->receipt.serial,
+                       default_max_tokens, queue->host_allocator,
+                       &pending->chat);
   }
   if (iree_status_is_ok(status)) {
     loom_serve_text_session_t* session = loom_serve_text_session_select(
         row_count, sessions, pending->name,
-        pending->checkpoint || encodes ? NULL : &pending->chat);
+        pending->checkpoint || encodes || pending->context_create
+            ? NULL
+            : &pending->chat);
     queue->prepared.resolved_session = session;
     status = loom_serve_text_pending_request_prepare(
         pending, queue->model,
@@ -211,6 +225,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
   }
   session->request.input.storage = pending->input.token_storage;
   pending->input.token_storage = NULL;
+  pending->owned_body = NULL;
+  pending->context_create = NULL;
   loom_serve_text_input_deinitialize(&pending->input, queue->host_allocator);
   loom_serve_text_pending_queue_remove(queue, queue->admission.cursor);
   if (!request.name.size ||
@@ -236,6 +252,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
   ++session->lifetime.counters.requests;
   session->request.counters.requests = 1;
   session->request.consumer = request.consumer;
+  session->request.owned_body = request.owned_body;
+  session->request.context_create = request.context_create;
   session->request.chat = request.chat;
   session->request.sequence = request.sequence;
   session->request.media = request.media;

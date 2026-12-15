@@ -12,6 +12,7 @@
 #include "loom/runtime/host/readiness.h"
 #include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/service/text/checkpoint_request.h"
+#include "loom/serve/service/text/context_registry.h"
 #include "loom/serve/service/text/epoch.h"
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/input_count.h"
@@ -144,6 +145,8 @@ struct loom_serve_text_service_t {
   } pool;
   // Named native endpoints and their immutable host continuation state.
   loom_serve_text_checkpoint_registry_t checkpoints;
+  // Named composable context layers backed by pinned prefix cache entries.
+  loom_serve_text_context_registry_t contexts;
   // Evictable idle histories, independent of execution rows and explicit pins.
   loom_serve_text_session_cache_t cache;
   // Shared consumed-token frontiers, independent of completed chat histories.
@@ -155,6 +158,7 @@ struct loom_serve_text_service_t {
   struct {
     loom_serve_text_prefix_disk_store_t* store;
     loom_serve_text_prefix_entry_t* capturing_entry;
+    loom_serve_text_session_t* capturing_context_session;
     loom_runtime_snapshot_t* capturing_snapshot;
     uint64_t capturing_supersede_id;
   } prefix_disk;
@@ -200,9 +204,11 @@ void loom_serve_text_observe(loom_serve_text_service_t* service,
 // Plans and starts an asynchronous snapshot copy for NVMe write-behind of an
 // already-retired RAM prefix cache entry. When `*out_started` is true,
 // `captured->pending` is incremented and `TEXT_WORK_PREFIX_DISK_CAPTURE` is
-// armed on `service`.
+// armed on `service`. When `out_already_persisted` is non-null, sets it to true
+// if a pinned entry is already persisted or queued in the disk store.
 iree_status_t loom_serve_text_start_prefix_disk_capture(
     loom_serve_text_service_t* service,
-    loom_serve_text_prefix_entry_t* captured, bool* out_started);
+    loom_serve_text_prefix_entry_t* captured, bool* out_started,
+    bool* out_already_persisted);
 
 #endif  // LOOM_SERVE_SERVICE_TEXT_SERVICE_OWNER_H_

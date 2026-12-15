@@ -89,7 +89,8 @@ void loom_serve_text_pending_queue_push(
     loom_serve_text_pending_queue_t* queue, loom_serve_text_consumer_t consumer,
     iree_string_view_t body, iree_string_view_t name,
     loom_serve_text_checkpoint_entry_t* checkpoint,
-    const loom_serve_text_sequence_t* sequence,
+    const loom_serve_text_sequence_t* sequence, char* owned_body,
+    loom_serve_text_context_create_t* context_create,
     loom_serve_text_receipt_t receipt);
 
 // Resolves the selected request's exact completed frontier without acquiring

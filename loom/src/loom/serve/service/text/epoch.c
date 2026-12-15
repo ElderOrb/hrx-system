@@ -112,7 +112,7 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
             remaining_input, 1,
             row->input_pause ? row->input_pause - span->token_count : 0};
       }
-    } else {
+    } else if (!row->prefill_only) {
       const iree_host_size_t minimum_consumed =
           output_limits[i] ? 1 : span->token_count;
       // The first selected result consumes at least one output. Another
@@ -151,7 +151,8 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
     const iree_host_size_t row = spans[first].row_index;
     const bool speculative = ready[first].minimum_count > 1;
     const bool select =
-        speculative || scheduled[i].token_count == ready[first].token_count;
+        !rows[first].prefill_only &&
+        (speculative || scheduled[i].token_count == ready[first].token_count);
     next_spans[i] = (loom_serve_text_span_t){
         .row_index = row,
         .token_count = scheduled[i].token_count,
@@ -218,6 +219,7 @@ iree_host_size_t loom_serve_text_epoch_prepare(
     epoch->prefill[i] = prefill;
     const bool select =
         options->model_mode == LOOM_SERVE_TEXT_MODE_GENERATE &&
+        !input->prefill_only &&
         (!prefill || scheduled[i].token_count == input->input_count);
     positions[i] = input->position;
     if (!prefill) {

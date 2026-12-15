@@ -11,6 +11,7 @@
 #include "iree/vm/buffer.h"
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/consumer.h"
+#include "loom/serve/service/text/context_registry.h"
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/sequence.h"
@@ -82,7 +83,11 @@ typedef struct loom_serve_text_session_t {
   struct {
     // Input lifetime and output delivery, consumed after request borrowers.
     loom_serve_text_consumer_t consumer;
-    // Validated chat borrowing the consumer-owned request body.
+    // Optional owned composed/synthetic JSON body backing chat tool/image views.
+    char* owned_body;
+    // Optional owned metadata for an in-flight prefill-only POST /v1/contexts.
+    loom_serve_text_context_create_t* context_create;
+    // Validated chat borrowing the consumer-owned or owned_body request body.
     loom_serve_text_chat_t chat;
     // Headless known-input policy, exclusive of chat and transferred at admit.
     loom_serve_text_sequence_t sequence;

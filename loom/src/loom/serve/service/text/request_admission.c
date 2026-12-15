@@ -390,7 +390,9 @@ static bool loom_serve_text_begin_preparation_at(
   }
   loom_serve_text_session_t* session = loom_serve_text_session_select(
       service->row_count, service->sessions, pending->name,
-      pending->chat.policy && !pending->checkpoint ? &pending->chat : NULL);
+      pending->chat.policy && !pending->checkpoint && !pending->context_create
+          ? &pending->chat
+          : NULL);
   if (!session) {
     return loom_serve_text_service_capacity_begin(service);
   }
@@ -514,7 +516,8 @@ static iree_status_t loom_serve_text_prepare_media(
       // breakpoints still short-circuit when ram_count already covers up to
       // input.count - 1, and otherwise check disk so pinned composable layers
       // below min_delta can be restored.
-      const bool has_breakpoints = pending->input.breakpoint_count > 0;
+      const bool has_breakpoints = pending->input.breakpoint_count > 0 ||
+                                   pending->context_create != NULL;
       const iree_host_size_t cover_delta = has_breakpoints ? 1 : needed_delta;
       const bool ram_covers =
           ram_count > 0 &&
@@ -802,8 +805,8 @@ static iree_status_t loom_serve_text_admit_request(
       service->prefix_disk.store &&
       service->completion.work == TEXT_WORK_NONE) {
     bool started_disk_capture = false;
-    status = loom_serve_text_start_prefix_disk_capture(service, hit,
-                                                       &started_disk_capture);
+    status = loom_serve_text_start_prefix_disk_capture(
+        service, hit, &started_disk_capture, NULL);
   }
   return status;
 }
@@ -997,10 +1000,12 @@ void loom_serve_text_pending_push(
     loom_serve_text_service_t* service, loom_serve_text_consumer_t consumer,
     iree_string_view_t body, iree_string_view_t name,
     loom_serve_text_checkpoint_entry_t* checkpoint,
-    const loom_serve_text_sequence_t* sequence,
+    const loom_serve_text_sequence_t* sequence, char* owned_body,
+    loom_serve_text_context_create_t* context_create,
     loom_serve_text_receipt_t receipt) {
   loom_serve_text_pending_queue_push(&service->pending, consumer, body, name,
-                                     checkpoint, sequence, receipt);
+                                     checkpoint, sequence, owned_body,
+                                     context_create, receipt);
   loom_serve_text_pending_observe(service);
 }
 

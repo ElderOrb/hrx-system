@@ -103,6 +103,8 @@ typedef struct loom_serve_text_epoch_row_t {
   iree_host_size_t position;
   // Selected but unconsumed anchor for a decode row.
   int32_t token;
+  // Prefill-only request (POST /v1/contexts): never selects an output token.
+  bool prefill_only;
 } loom_serve_text_epoch_row_t;
 
 // One immutable cohort and its completed feedback. The owner retains this

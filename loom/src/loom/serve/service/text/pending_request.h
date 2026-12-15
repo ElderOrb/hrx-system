@@ -9,6 +9,7 @@
 
 #include "loom/serve/service/text/checkpoint_registry.h"
 #include "loom/serve/service/text/consumer.h"
+#include "loom/serve/service/text/context_registry.h"
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/pending_continuation.h"
@@ -28,6 +29,10 @@ typedef struct loom_serve_text_pending_request_t {
   loom_serve_text_consumer_t consumer;
   // Raw JSON retained until source rendering completes.
   iree_string_view_t body;
+  // Optional owned composed/synthetic JSON body transferred at admission.
+  char* owned_body;
+  // Optional owned metadata for an in-flight prefill-only POST /v1/contexts.
+  loom_serve_text_context_create_t* context_create;
   // Canonical prompt/tool descriptors; null policy means not yet rendered.
   loom_serve_text_chat_t chat;
   // Known-input identity and source policy, exclusive of chat.
