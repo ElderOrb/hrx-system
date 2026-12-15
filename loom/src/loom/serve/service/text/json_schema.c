@@ -90,44 +90,41 @@ static iree_status_t loom_append_json_quoted_string(
   IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(builder, "\""));
   for (iree_host_size_t i = 0; i < raw_utf8.size; ++i) {
     const uint8_t c = (uint8_t)raw_utf8.data[i];
+    const char* escaped = NULL;
     switch (c) {
       case '"':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\\""));
+        escaped = "\\\"";
         break;
       case '\\':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\\\"));
+        escaped = "\\\\";
         break;
       case '\b':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\b"));
+        escaped = "\\b";
         break;
       case '\f':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\f"));
+        escaped = "\\f";
         break;
       case '\n':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\n"));
+        escaped = "\\n";
         break;
       case '\r':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\r"));
+        escaped = "\\r";
         break;
       case '\t':
-        IREE_RETURN_IF_ERROR(
-            iree_string_builder_append_cstring(builder, "\\t"));
+        escaped = "\\t";
         break;
       default:
-        if (c < 0x20u || (escape_lt && c == '<')) {
-          IREE_RETURN_IF_ERROR(
-              iree_string_builder_append_format(builder, "\\u%04x", c));
-        } else {
-          IREE_RETURN_IF_ERROR(iree_string_builder_append_string(
-              builder, iree_make_string_view((const char*)&raw_utf8.data[i], 1)));
-        }
         break;
+    }
+    if (escaped) {
+      IREE_RETURN_IF_ERROR(
+          iree_string_builder_append_cstring(builder, escaped));
+    } else if (c < 0x20u || (escape_lt && c == '<')) {
+      IREE_RETURN_IF_ERROR(
+          iree_string_builder_append_format(builder, "\\u%04x", c));
+    } else {
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_string(
+          builder, iree_make_string_view((const char*)&raw_utf8.data[i], 1)));
     }
   }
   return iree_string_builder_append_cstring(builder, "\"");
@@ -895,41 +892,39 @@ static iree_status_t loom_regex_make_literal_char(
       loom_serve_text_grammar_builder_alloc_rule(&p->c->builder, &r));
   loom_serve_text_grammar_elem_t elem;
   if (!p->xml_mode) {
+    const char* escaped = NULL;
     switch (ch) {
       case '"':
-        IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-            &p->c->builder, IREE_SV("\\\""), &elem));
+        escaped = "\\\"";
         break;
       case '\\':
-        IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-            &p->c->builder, IREE_SV("\\\\"), &elem));
+        escaped = "\\\\";
         break;
       case '\n':
-        IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-            &p->c->builder, IREE_SV("\\n"), &elem));
+        escaped = "\\n";
         break;
       case '\r':
-        IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-            &p->c->builder, IREE_SV("\\r"), &elem));
+        escaped = "\\r";
         break;
       case '\t':
-        IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-            &p->c->builder, IREE_SV("\\t"), &elem));
+        escaped = "\\t";
         break;
-      default: {
-        if (ch < 0x20u || (p->c->forbid_xml_param_close && ch == '<')) {
-          char ubuf[8];
-          int n = snprintf(ubuf, sizeof(ubuf), "\\u%04x", ch);
-          IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-              &p->c->builder, iree_make_string_view(ubuf, (iree_host_size_t)n),
-              &elem));
-        } else {
-          char c = (char)ch;
-          IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
-              &p->c->builder, iree_make_string_view(&c, 1), &elem));
-        }
+      default:
         break;
-      }
+    }
+    if (escaped) {
+      IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
+          &p->c->builder, iree_make_cstring_view(escaped), &elem));
+    } else if (ch < 0x20u || (p->c->forbid_xml_param_close && ch == '<')) {
+      char ubuf[8];
+      int n = snprintf(ubuf, sizeof(ubuf), "\\u%04x", ch);
+      IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
+          &p->c->builder, iree_make_string_view(ubuf, (iree_host_size_t)n),
+          &elem));
+    } else {
+      char c = (char)ch;
+      IREE_RETURN_IF_ERROR(loom_serve_text_grammar_builder_make_literal(
+          &p->c->builder, iree_make_string_view(&c, 1), &elem));
     }
   } else {
     if (ch == 0u) {
