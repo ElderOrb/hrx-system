@@ -101,6 +101,10 @@ typedef struct loom_serve_text_session_t {
       iree_host_size_t origin;
       // Appended input tokens already consumed by prefill.
       iree_host_size_t offset;
+      // Full-prompt absolute token indices for explicit cache_control
+      // breakpoints, transferred from prepared input at admission.
+      iree_host_size_t breakpoint_count;
+      iree_host_size_t breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
     } input;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;

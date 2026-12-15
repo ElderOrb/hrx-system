@@ -37,6 +37,10 @@ typedef struct loom_serve_text_prefix_entry_t {
   // Imported as a cold checkpoint from persistent disk storage; avoids
   // triggering redundant write-behind capture back to disk.
   bool from_disk;
+  // Captured at an explicit composable-context cache_control breakpoint.
+  // Protected from tail takeover and preferred over unpinned entries during
+  // LRU eviction.
+  bool pinned;
 } loom_serve_text_prefix_entry_t;
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -96,7 +100,7 @@ void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start, bool tail,
+    iree_host_size_t extension_start, bool tail, bool pinned,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier,
     loom_serve_text_prefix_entry_t** out_entry);
@@ -119,7 +123,7 @@ bool loom_serve_text_prefix_cache_can_import(
 iree_status_t loom_serve_text_prefix_cache_import_cold(
     loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
     const loom_serve_text_chat_t* chat, uint32_t position,
-    uint32_t source_position, bool tail, const int32_t* tokens,
+    uint32_t source_position, bool tail, bool pinned, const int32_t* tokens,
     loom_runtime_snapshot_t* snapshot,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_serve_text_prefix_entry_t** out_entry);

@@ -66,6 +66,7 @@ typedef struct loom_serve_text_prefix_disk_match_t {
   uint32_t position;
   uint32_t source_position;
   bool tail;
+  bool pinned;
 } loom_serve_text_prefix_disk_match_t;
 
 typedef struct loom_serve_text_prefix_disk_store_t
@@ -144,6 +145,15 @@ bool loom_serve_text_prefix_disk_store_plan_write(
     iree_host_size_t token_count, const int32_t* tokens, bool tail,
     uint64_t* out_supersede_id, bool* out_dropped);
 
+// Variant of plan_write supporting explicit composable-context |pinned| layers.
+// When |pinned| is true, min_tokens and min_delta_tokens thresholds are
+// bypassed and tail superseding is disabled.
+bool loom_serve_text_prefix_disk_store_plan_write_pinned(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
+    uint64_t* out_supersede_id, bool* out_dropped);
+
 // Increments the writes_dropped counter when the caller skips or aborts a
 // policy-eligible write before enqueue_write (e.g., plan_write backpressure,
 // oversized snapshot exceeding max_bytes, or pre-transfer host OOM).
@@ -158,6 +168,12 @@ void loom_serve_text_prefix_disk_store_record_write_dropped(
 bool loom_serve_text_prefix_disk_store_enqueue_write(
     loom_serve_text_prefix_disk_store_t* store, uint32_t position,
     uint32_t source_position, bool tail, uint64_t supersede_id,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    const int32_t* tokens, loom_runtime_snapshot_t* snapshot);
+
+bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+    loom_serve_text_prefix_disk_store_t* store, uint32_t position,
+    uint32_t source_position, bool tail, bool pinned, uint64_t supersede_id,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     const int32_t* tokens, loom_runtime_snapshot_t* snapshot);
 
@@ -181,6 +197,11 @@ iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
     loom_serve_text_prefix_disk_read_t* read,
     loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
     uint32_t* out_source_position, bool* out_tail);
+
+iree_status_t loom_serve_text_prefix_disk_read_take_snapshot_pinned(
+    loom_serve_text_prefix_disk_read_t* read,
+    loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
+    uint32_t* out_source_position, bool* out_tail, bool* out_pinned);
 
 // Marks |read| cancelled, clears its wake callback (synchronizing with any
 // in-progress callback invocation so wake_fn is guaranteed never to run after

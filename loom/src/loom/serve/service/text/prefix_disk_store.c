@@ -45,6 +45,9 @@ loom_serve_text_prefix_disk_options_default(void) {
 #define LOOM_PREFIX_DISK_MAGIC_BYTES 8u
 #define LOOM_PREFIX_DISK_VERSION 1u
 #define LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER (1u << 0)
+#define LOOM_PREFIX_DISK_FLAG_PINNED (1u << 1)
+#define LOOM_PREFIX_DISK_VALID_FLAGS \
+  (LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER | LOOM_PREFIX_DISK_FLAG_PINNED)
 #define LOOM_PREFIX_DISK_HEADER_BYTES 160u
 #define LOOM_PREFIX_DISK_MAX_META_BYTES ((uint64_t)64ull * 1024ull * 1024ull)
 #define LOOM_PREFIX_DISK_SUFFIX ".loomkv"
@@ -59,6 +62,7 @@ typedef struct loom_prefix_disk_entry_t {
   uint32_t position;
   uint32_t source_position;
   bool tail;
+  bool pinned;
   bool removed;
   bool corrupt;
   uint32_t active_reads;
@@ -79,6 +83,7 @@ typedef struct loom_prefix_disk_write_job_t {
   uint32_t position;
   uint32_t source_position;
   bool tail;
+  bool pinned;
   uint64_t supersede_id;
   uint32_t media_digest_count;
   uint8_t* media_digests;
@@ -101,6 +106,7 @@ struct loom_serve_text_prefix_disk_read_t {
   uint32_t position;
   uint32_t source_position;
   bool tail;
+  bool pinned;
   loom_serve_text_prefix_disk_wake_fn_t wake_fn;
   void* wake_ctx;
 };
@@ -619,15 +625,27 @@ static void loom_prefix_disk_evict_locked(
   while (store->stored_bytes_saturated ||
          store->stats.stored_bytes > store->max_bytes) {
     loom_prefix_disk_entry_t* victim = NULL;
-    // Pass 1: oldest unpinned live entry.
+    // Pass 1: oldest non-pinned live entry with no active reads.
     for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
-      if (e == protected_entry || e->removed || e->active_reads > 0) continue;
+      if (e == protected_entry || e->removed || e->active_reads > 0 ||
+          e->pinned) {
+        continue;
+      }
       if (!victim || e->last_used_serial < victim->last_used_serial) {
         victim = e;
       }
     }
-    // Pass 2: fallback to oldest pinned live entry (file remains on disk in
-    // retired list until active_reads drains to zero).
+    // Pass 2: oldest pinned live entry with no active reads.
+    if (!victim) {
+      for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
+        if (e == protected_entry || e->removed || e->active_reads > 0) continue;
+        if (!victim || e->last_used_serial < victim->last_used_serial) {
+          victim = e;
+        }
+      }
+    }
+    // Pass 3: fallback to oldest live entry with active reads (file remains on
+    // disk in retired list until active_reads drains to zero).
     if (!victim) {
       for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
         if (e == protected_entry || e->removed) continue;
@@ -879,7 +897,7 @@ static iree_status_t loom_prefix_disk_scan_directory(
       if (memcmp(header, LOOM_PREFIX_DISK_MAGIC,
                  LOOM_PREFIX_DISK_MAGIC_BYTES) != 0 ||
           version != LOOM_PREFIX_DISK_VERSION ||
-          (flags & ~LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER) != 0 ||
+          (flags & ~LOOM_PREFIX_DISK_VALID_FLAGS) != 0 ||
           !reserved_zero || position == 0 || token_count != position ||
           memcmp(header + 64, store->model_fingerprint,
                  LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES) != 0 ||
@@ -993,6 +1011,7 @@ static iree_status_t loom_prefix_disk_scan_directory(
     entry->position = position;
     entry->source_position = source_position;
     entry->tail = (flags & LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER) != 0;
+    entry->pinned = (flags & LOOM_PREFIX_DISK_FLAG_PINNED) != 0;
     entry->payload_bytes = payload_bytes;
     entry->file_bytes = file_bytes;
     entry->created_ns = created_ns;
@@ -1093,7 +1112,7 @@ static iree_status_t loom_prefix_disk_scan_directory(
 static void loom_prefix_disk_execute_read(
     loom_serve_text_prefix_disk_store_t* store,
     loom_prefix_disk_read_job_t* rjob, uint64_t entry_id, uint32_t position,
-    uint32_t source_position, bool tail, uint64_t payload_bytes,
+    uint32_t source_position, bool tail, bool pinned, uint64_t payload_bytes,
     uint64_t file_bytes, uint64_t payload_offset,
     loom_sha256_t expected_payload_sha, bool already_corrupt) {
   loom_serve_text_prefix_disk_read_t* read = rjob->read;
@@ -1295,6 +1314,7 @@ static void loom_prefix_disk_execute_read(
     read->position = position;
     read->source_position = source_position;
     read->tail = tail;
+    read->pinned = pinned;
     iree_atomic_store(&read->completed, 1, iree_memory_order_release);
     if (read->wake_fn) {
       read->wake_fn(read->wake_ctx);
@@ -1371,8 +1391,10 @@ static void loom_prefix_disk_execute_write(
     memset(header, 0, sizeof(header));
     memcpy(header, LOOM_PREFIX_DISK_MAGIC, LOOM_PREFIX_DISK_MAGIC_BYTES);
     iree_unaligned_store_le_u32(header + 8, LOOM_PREFIX_DISK_VERSION);
-    iree_unaligned_store_le_u32(
-        header + 12, wjob->tail ? LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER : 0u);
+    const uint32_t header_flags =
+        (wjob->tail ? LOOM_PREFIX_DISK_FLAG_TAIL_FRONTIER : 0u) |
+        (wjob->pinned ? LOOM_PREFIX_DISK_FLAG_PINNED : 0u);
+    iree_unaligned_store_le_u32(header + 12, header_flags);
     iree_unaligned_store_le_u32(header + 16, wjob->position);
     iree_unaligned_store_le_u32(header + 20, wjob->source_position);
     iree_unaligned_store_le_u32(header + 24, wjob->position);
@@ -1468,6 +1490,7 @@ static void loom_prefix_disk_execute_write(
     new_entry->position = wjob->position;
     new_entry->source_position = wjob->source_position;
     new_entry->tail = wjob->tail;
+    new_entry->pinned = wjob->pinned;
     new_entry->payload_bytes = wjob->payload_bytes;
     new_entry->file_bytes = wjob->file_bytes;
     new_entry->created_ns = created_ns;
@@ -1537,6 +1560,7 @@ static void* loom_prefix_disk_worker_main(void* arg) {
       const uint32_t position = entry->position;
       const uint32_t source_position = entry->source_position;
       const bool tail = entry->tail;
+      const bool pinned = entry->pinned;
       const uint64_t payload_bytes = entry->payload_bytes;
       const uint64_t file_bytes = entry->file_bytes;
       const uint64_t payload_offset =
@@ -1549,9 +1573,9 @@ static void* loom_prefix_disk_worker_main(void* arg) {
       pthread_mutex_unlock(&store->mutex);
 
       loom_prefix_disk_execute_read(store, rjob, entry_id, position,
-                                    source_position, tail, payload_bytes,
-                                    file_bytes, payload_offset, payload_sha,
-                                    already_corrupt);
+                                    source_position, tail, pinned,
+                                    payload_bytes, file_bytes, payload_offset,
+                                    payload_sha, already_corrupt);
       continue;
     }
 
@@ -1782,7 +1806,9 @@ bool loom_serve_text_prefix_disk_store_find(
        e = e->next) {
     if (e->removed) continue;
     if ((iree_host_size_t)e->token_count >= token_count) continue;
-    if ((iree_host_size_t)e->token_count < store->min_tokens) continue;
+    if (!e->pinned && (iree_host_size_t)e->token_count < store->min_tokens) {
+      continue;
+    }
     if (best && e->token_count <= best->token_count) continue;
     if (!loom_prefix_disk_media_equal(e->media_digest_count, e->media_digests,
                                       media_digest_count, media_digests)) {
@@ -1804,6 +1830,7 @@ bool loom_serve_text_prefix_disk_store_find(
       out_match->position = best->position;
       out_match->source_position = best->source_position;
       out_match->tail = best->tail;
+      out_match->pinned = best->pinned;
     }
   }
   pthread_mutex_unlock(&store->mutex);
@@ -1828,10 +1855,10 @@ void loom_serve_text_prefix_disk_store_record_write_dropped(
   pthread_mutex_unlock(&store->mutex);
 }
 
-bool loom_serve_text_prefix_disk_store_plan_write(
+bool loom_serve_text_prefix_disk_store_plan_write_pinned(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
     uint64_t* out_supersede_id, bool* out_dropped) {
   if (out_supersede_id) {
     *out_supersede_id = 0;
@@ -1866,7 +1893,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
   }
 
   pthread_mutex_lock(&store->mutex);
-  if (store->stopping || token_count < store->min_tokens) {
+  if (store->stopping || (!pinned && token_count < store->min_tokens)) {
     pthread_mutex_unlock(&store->mutex);
     return false;
   }
@@ -1875,6 +1902,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
   iree_host_size_t best_count = 0;
   bool best_is_persisted = false;
   bool best_tail = false;
+  bool best_pinned = false;
   uint64_t best_entry_id = 0;
 
   for (const loom_prefix_disk_entry_t* e = store->entries_head; e;
@@ -1893,6 +1921,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
     best_count = e->token_count;
     best_is_persisted = true;
     best_tail = e->tail;
+    best_pinned = e->pinned;
     best_entry_id = e->entry_id;
   }
 
@@ -1907,6 +1936,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
       best_count = j->position;
       best_is_persisted = false;
       best_tail = j->tail;
+      best_pinned = j->pinned;
       best_entry_id = 0;
     }
   }
@@ -1920,6 +1950,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
       best_count = j->position;
       best_is_persisted = false;
       best_tail = j->tail;
+      best_pinned = j->pinned;
       best_entry_id = 0;
     }
   }
@@ -1927,7 +1958,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
   bool result = true;
   if (best_count == token_count) {
     result = false;
-  } else if (best_count > 0 &&
+  } else if (!pinned && best_count > 0 &&
              (token_count - best_count) < store->min_delta_tokens) {
     result = false;
   } else if (oversized || store->pending_writes >= store->max_pending_writes) {
@@ -1935,7 +1966,8 @@ bool loom_serve_text_prefix_disk_store_plan_write(
       *out_dropped = true;
     }
     result = false;
-  } else if (tail && best_is_persisted && best_tail && out_supersede_id) {
+  } else if (tail && !pinned && best_is_persisted && best_tail &&
+             !best_pinned && out_supersede_id) {
     *out_supersede_id = best_entry_id;
   }
 
@@ -1943,19 +1975,29 @@ bool loom_serve_text_prefix_disk_store_plan_write(
   return result;
 }
 
+bool loom_serve_text_prefix_disk_store_plan_write(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    uint64_t* out_supersede_id, bool* out_dropped) {
+  return loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, media_digest_count, media_digests, token_count, tokens, tail,
+      /*pinned=*/false, out_supersede_id, out_dropped);
+}
+
 bool loom_serve_text_prefix_disk_store_should_persist(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail,
     uint64_t* out_supersede_id) {
-  return loom_serve_text_prefix_disk_store_plan_write(
+  return loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, media_digest_count, media_digests, token_count, tokens, tail,
-      out_supersede_id, NULL);
+      /*pinned=*/false, out_supersede_id, NULL);
 }
 
-bool loom_serve_text_prefix_disk_store_enqueue_write(
+bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
     loom_serve_text_prefix_disk_store_t* store, uint32_t position,
-    uint32_t source_position, bool tail, uint64_t supersede_id,
+    uint32_t source_position, bool tail, bool pinned, uint64_t supersede_id,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
   if (!store || position == 0 || !tokens || !snapshot ||
@@ -2031,8 +2073,9 @@ bool loom_serve_text_prefix_disk_store_enqueue_write(
 
   wjob->position = position;
   wjob->source_position = source_position;
-  wjob->tail = tail;
-  wjob->supersede_id = supersede_id;
+  wjob->tail = pinned ? false : tail;
+  wjob->pinned = pinned;
+  wjob->supersede_id = pinned ? 0 : supersede_id;
   wjob->media_digest_count = (uint32_t)media_digest_count;
   wjob->payload_bytes = payload_bytes;
   wjob->file_bytes = total_file_bytes;
@@ -2070,6 +2113,16 @@ bool loom_serve_text_prefix_disk_store_enqueue_write(
   pthread_cond_signal(&store->work_cv);
   pthread_mutex_unlock(&store->mutex);
   return true;
+}
+
+bool loom_serve_text_prefix_disk_store_enqueue_write(
+    loom_serve_text_prefix_disk_store_t* store, uint32_t position,
+    uint32_t source_position, bool tail, uint64_t supersede_id,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
+  return loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, position, source_position, tail, /*pinned=*/false, supersede_id,
+      media_digest_count, media_digests, tokens, snapshot);
 }
 
 iree_status_t loom_serve_text_prefix_disk_store_enqueue_read(
@@ -2155,14 +2208,15 @@ bool loom_serve_text_prefix_disk_read_is_complete(
                           iree_memory_order_acquire) != 0;
 }
 
-iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
+iree_status_t loom_serve_text_prefix_disk_read_take_snapshot_pinned(
     loom_serve_text_prefix_disk_read_t* read,
     loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
-    uint32_t* out_source_position, bool* out_tail) {
+    uint32_t* out_source_position, bool* out_tail, bool* out_pinned) {
   if (out_snapshot) *out_snapshot = NULL;
   if (out_position) *out_position = 0;
   if (out_source_position) *out_source_position = 0;
   if (out_tail) *out_tail = false;
+  if (out_pinned) *out_pinned = false;
   if (!read || !out_snapshot) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "read and out_snapshot must be non-null");
@@ -2187,6 +2241,7 @@ iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
   const uint32_t position = read->position;
   const uint32_t source_position = read->source_position;
   const bool tail = read->tail;
+  const bool pinned = read->pinned;
   pthread_mutex_unlock(&read->mutex);
 
   if (iree_status_is_ok(status)) {
@@ -2194,10 +2249,19 @@ iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
     if (out_position) *out_position = position;
     if (out_source_position) *out_source_position = source_position;
     if (out_tail) *out_tail = tail;
+    if (out_pinned) *out_pinned = pinned;
   } else {
     loom_runtime_snapshot_release(snapshot);
   }
   return status;
+}
+
+iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
+    loom_serve_text_prefix_disk_read_t* read,
+    loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
+    uint32_t* out_source_position, bool* out_tail) {
+  return loom_serve_text_prefix_disk_read_take_snapshot_pinned(
+      read, out_snapshot, out_position, out_source_position, out_tail, NULL);
 }
 
 void loom_serve_text_prefix_disk_read_cancel_and_release(
@@ -2305,10 +2369,10 @@ void loom_serve_text_prefix_disk_store_record_write_dropped(
   (void)store;
 }
 
-bool loom_serve_text_prefix_disk_store_plan_write(
+bool loom_serve_text_prefix_disk_store_plan_write_pinned(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
     uint64_t* out_supersede_id, bool* out_dropped) {
   (void)store;
   (void)media_digest_count;
@@ -2316,6 +2380,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
   (void)token_count;
   (void)tokens;
   (void)tail;
+  (void)pinned;
   if (out_supersede_id) {
     *out_supersede_id = 0;
   }
@@ -2323,6 +2388,16 @@ bool loom_serve_text_prefix_disk_store_plan_write(
     *out_dropped = false;
   }
   return false;
+}
+
+bool loom_serve_text_prefix_disk_store_plan_write(
+    loom_serve_text_prefix_disk_store_t* store,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    iree_host_size_t token_count, const int32_t* tokens, bool tail,
+    uint64_t* out_supersede_id, bool* out_dropped) {
+  return loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, media_digest_count, media_digests, token_count, tokens, tail,
+      /*pinned=*/false, out_supersede_id, out_dropped);
 }
 
 bool loom_serve_text_prefix_disk_store_should_persist(
@@ -2340,21 +2415,32 @@ bool loom_serve_text_prefix_disk_store_should_persist(
   return false;
 }
 
-bool loom_serve_text_prefix_disk_store_enqueue_write(
+bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
     loom_serve_text_prefix_disk_store_t* store, uint32_t position,
-    uint32_t source_position, bool tail, uint64_t supersede_id,
+    uint32_t source_position, bool tail, bool pinned, uint64_t supersede_id,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
   (void)store;
   (void)position;
   (void)source_position;
   (void)tail;
+  (void)pinned;
   (void)supersede_id;
   (void)media_digest_count;
   (void)media_digests;
   (void)tokens;
   (void)snapshot;
   return false;
+}
+
+bool loom_serve_text_prefix_disk_store_enqueue_write(
+    loom_serve_text_prefix_disk_store_t* store, uint32_t position,
+    uint32_t source_position, bool tail, uint64_t supersede_id,
+    iree_host_size_t media_digest_count, const uint8_t* media_digests,
+    const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
+  return loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, position, source_position, tail, /*pinned=*/false, supersede_id,
+      media_digest_count, media_digests, tokens, snapshot);
 }
 
 iree_status_t loom_serve_text_prefix_disk_store_enqueue_read(
@@ -2376,17 +2462,26 @@ bool loom_serve_text_prefix_disk_read_is_complete(
   return false;
 }
 
-iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
+iree_status_t loom_serve_text_prefix_disk_read_take_snapshot_pinned(
     loom_serve_text_prefix_disk_read_t* read,
     loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
-    uint32_t* out_source_position, bool* out_tail) {
+    uint32_t* out_source_position, bool* out_tail, bool* out_pinned) {
   (void)read;
   if (out_snapshot) *out_snapshot = NULL;
   if (out_position) *out_position = 0;
   if (out_source_position) *out_source_position = 0;
   if (out_tail) *out_tail = false;
+  if (out_pinned) *out_pinned = false;
   return iree_make_status(IREE_STATUS_UNAVAILABLE,
                           "POSIX prefix disk store is unavailable on Windows");
+}
+
+iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
+    loom_serve_text_prefix_disk_read_t* read,
+    loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
+    uint32_t* out_source_position, bool* out_tail) {
+  return loom_serve_text_prefix_disk_read_take_snapshot_pinned(
+      read, out_snapshot, out_position, out_source_position, out_tail, NULL);
 }
 
 void loom_serve_text_prefix_disk_read_cancel_and_release(

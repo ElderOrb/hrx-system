@@ -94,15 +94,24 @@ void loom_serve_text_prefix_cache_select_reclaimable(
 static loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_oldest(
     loom_serve_text_prefix_cache_t* cache,
     const loom_serve_text_prefix_entry_t* protected_entry) {
-  loom_serve_text_prefix_entry_t* oldest = NULL;
+  loom_serve_text_prefix_entry_t* oldest_unpinned = NULL;
+  loom_serve_text_prefix_entry_t* oldest_pinned = NULL;
   for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
-    if (loom_serve_text_prefix_cache_eligible(entry, protected_entry) &&
-        (!oldest || entry->serial < oldest->serial)) {
-      oldest = entry;
+    if (!loom_serve_text_prefix_cache_eligible(entry, protected_entry)) {
+      continue;
+    }
+    if (entry->pinned) {
+      if (!oldest_pinned || entry->serial < oldest_pinned->serial) {
+        oldest_pinned = entry;
+      }
+    } else {
+      if (!oldest_unpinned || entry->serial < oldest_unpinned->serial) {
+        oldest_unpinned = entry;
+      }
     }
   }
-  return oldest;
+  return oldest_unpinned ? oldest_unpinned : oldest_pinned;
 }
 
 bool loom_serve_text_prefix_cache_evict(
@@ -120,7 +129,7 @@ bool loom_serve_text_prefix_cache_evict(
 iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t extension_start, bool tail,
+    iree_host_size_t extension_start, bool tail, bool pinned,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier,
     loom_serve_text_prefix_entry_t** out_entry) {
@@ -133,13 +142,21 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   loom_serve_text_prefix_entry_t* ancestor =
       loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
   loom_serve_text_prefix_entry_t* entry = NULL;
-  if (tail) {
+  if (pinned) {
+    if (ancestor && ancestor->count == count) {
+      ancestor->pinned = true;
+      ancestor->tail = false;
+      loom_serve_text_prefix_cache_touch(cache, ancestor);
+      return iree_ok_status();
+    }
+  } else if (tail) {
     if (ancestor && ancestor->count == count) {
       return iree_ok_status();
     }
     // The previous turn's prompt-end frontier is covered by this one; reusing
     // its record keeps one growing conversation from filling the table.
-    if (ancestor && ancestor->tail &&
+    // Never overwrite a pinned composable-context breakpoint.
+    if (ancestor && ancestor->tail && !ancestor->pinned &&
         loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
       entry = ancestor;
     }
@@ -154,7 +171,11 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     }
   }
   if (!entry) {
-    entry = loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+    loom_serve_text_prefix_entry_t* candidate =
+        loom_serve_text_prefix_cache_oldest(cache, protected_entry);
+    if (candidate && (!candidate->pinned || pinned || !ancestor)) {
+      entry = candidate;
+    }
   }
   if (!entry) {
     return iree_ok_status();
@@ -180,7 +201,8 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->tokens = copy;
     entry->count = count;
     entry->media = media;
-    entry->tail = tail;
+    entry->tail = pinned ? false : tail;
+    entry->pinned = pinned;
     entry->from_disk = false;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;
@@ -217,7 +239,7 @@ bool loom_serve_text_prefix_cache_can_import(
 iree_status_t loom_serve_text_prefix_cache_import_cold(
     loom_serve_text_prefix_cache_t* cache, loom_serve_text_model_t* model,
     const loom_serve_text_chat_t* chat, uint32_t position,
-    uint32_t source_position, bool tail, const int32_t* tokens,
+    uint32_t source_position, bool tail, bool pinned, const int32_t* tokens,
     loom_runtime_snapshot_t* snapshot,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_serve_text_prefix_entry_t** out_entry) {
@@ -238,6 +260,10 @@ iree_status_t loom_serve_text_prefix_cache_import_cold(
         loom_serve_text_chat_media_identity_equal_chat(&existing->media,
                                                        chat) &&
         !memcmp(existing->tokens, tokens, count * sizeof(*tokens))) {
+      existing->pinned |= pinned;
+      if (existing->pinned) {
+        existing->tail = false;
+      }
       loom_serve_text_prefix_cache_touch(cache, existing);
       *out_entry = existing;
       return iree_ok_status();
@@ -300,7 +326,8 @@ iree_status_t loom_serve_text_prefix_cache_import_cold(
     entry->count = count;
     entry->media = media;
     entry->pending = 0;
-    entry->tail = tail;
+    entry->tail = pinned ? false : tail;
+    entry->pinned = pinned;
     entry->from_disk = true;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;

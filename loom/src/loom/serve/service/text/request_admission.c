@@ -510,10 +510,14 @@ static iree_status_t loom_serve_text_prepare_media(
       const iree_host_size_t needed_delta = min_delta ? min_delta : 1;
       // Short-circuit hot RAM hits when no strict disk prefix (< input.count)
       // could possibly exceed ram_count by at least min_delta: zero mutex lock
-      // and zero disk index scan.
+      // and zero disk index scan. Requests carrying explicit cache_control
+      // breakpoints check disk so pinned composable layers below min_delta can
+      // still be restored.
+      const bool has_breakpoints = pending->input.breakpoint_count > 0;
       const bool ram_covers =
-          ram_count > 0 && (pending->input.count <= ram_count ||
-                            pending->input.count - ram_count <= needed_delta);
+          !has_breakpoints && ram_count > 0 &&
+          (pending->input.count <= ram_count ||
+           pending->input.count - ram_count <= needed_delta);
       const bool can_import =
           !ram_covers && loom_serve_text_prefix_cache_can_import(
                              &service->prefixes, ram_entry);
@@ -525,7 +529,8 @@ static iree_status_t loom_serve_text_prepare_media(
             pending->input.tokens, &match);
         use_disk = match.found && match.position > ram_count &&
                    match.position < pending->input.count &&
-                   (ram_count == 0 || match.position - ram_count >= min_delta);
+                   (ram_count == 0 || match.pinned ||
+                    match.position - ram_count >= min_delta);
       }
       if (use_disk) {
         iree_status_t read_status =
@@ -560,10 +565,11 @@ static iree_status_t loom_serve_text_prepare_media(
       uint32_t position = 0;
       uint32_t source_position = 0;
       bool tail = false;
+      bool pinned = false;
       iree_status_t read_status =
-          loom_serve_text_prefix_disk_read_take_snapshot(
+          loom_serve_text_prefix_disk_read_take_snapshot_pinned(
               pending->disk_restore, &snapshot, &position, &source_position,
-              &tail);
+              &tail, &pinned);
       loom_serve_text_prefix_disk_read_cancel_and_release(
           pending->disk_restore);
       pending->disk_restore = NULL;
@@ -574,8 +580,8 @@ static iree_status_t loom_serve_text_prepare_media(
         loom_serve_text_prefix_entry_t* imported = NULL;
         iree_status_t import_status = loom_serve_text_prefix_cache_import_cold(
             &service->prefixes, service->model, &pending->chat, position,
-            source_position, tail, pending->input.tokens, snapshot, ram_entry,
-            &evicted, &imported);
+            source_position, tail, pinned, pending->input.tokens, snapshot,
+            ram_entry, &evicted, &imported);
         loom_runtime_snapshot_release(snapshot);
         service->pool.trim.pending |= evicted;
         if (iree_status_is_ok(import_status) && imported) {

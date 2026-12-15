@@ -211,6 +211,108 @@ static iree_status_t loom_serve_text_chat_video_options_read(
   return iree_ok_status();
 }
 
+static void loom_serve_text_chat_record_cache_breakpoint(
+    loom_serve_text_chat_t* chat, iree_host_size_t byte_offset) {
+  if (!byte_offset) {
+    return;
+  }
+  if (chat->cache_breakpoints.count > 0 &&
+      byte_offset <=
+          chat->cache_breakpoints
+              .byte_offsets[chat->cache_breakpoints.count - 1]) {
+    return;
+  }
+  if (chat->cache_breakpoints.count >= LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS) {
+    return;
+  }
+  chat->cache_breakpoints.byte_offsets[chat->cache_breakpoints.count++] =
+      byte_offset;
+}
+
+static bool loom_serve_text_chat_has_ephemeral_cache_control(
+    const loom_serve_text_chat_field_t* field) {
+  if (!field->value.data || field->type != IREE_JSON_VALUE_TYPE_OBJECT) {
+    return false;
+  }
+  loom_serve_text_chat_field_t fields[] = {{"type", LOOM_SERVE_TEXT_CHAT_ANY}};
+  iree_status_t status = loom_serve_text_chat_fields_read(
+      field->value, IREE_ARRAYSIZE(fields), fields,
+      LOOM_SERVE_TEXT_CHAT_FIELDS_IGNORE_UNKNOWN);
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    return false;
+  }
+  if (!fields[0].value.data || fields[0].type != IREE_JSON_VALUE_TYPE_STRING) {
+    return false;
+  }
+  iree_host_size_t length = 0;
+  status = iree_json_unescape_string(fields[0].value, 0, NULL, &length);
+  if (!iree_status_is_ok(status) || length != 9) {
+    iree_status_ignore(status);
+    return false;
+  }
+  char buffer[9];
+  status = iree_json_unescape_string(fields[0].value, sizeof(buffer), buffer,
+                                     &length);
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    return false;
+  }
+  return length == 9 && memcmp(buffer, "ephemeral", 9) == 0;
+}
+
+static bool loom_serve_text_chat_find_content_substring(
+    iree_string_view_t prompt, iree_string_view_t needle,
+    iree_host_size_t range_begin, iree_host_size_t range_end,
+    iree_host_size_t* out_pos) {
+  if (!needle.size || range_end > prompt.size || range_begin > range_end ||
+      needle.size > range_end - range_begin) {
+    return false;
+  }
+  const iree_host_size_t limit = range_end - needle.size;
+  bool has_first = false;
+  iree_host_size_t first_pos = 0;
+  bool has_start = false;
+  for (iree_host_size_t pos = range_begin; pos <= limit; ++pos) {
+    if (memcmp(prompt.data + pos, needle.data, needle.size) != 0) {
+      continue;
+    }
+    if (!has_first) {
+      has_first = true;
+      first_pos = pos;
+    }
+    if (pos == range_begin) {
+      has_start = true;
+      continue;
+    }
+    const bool after_newline = prompt.data[pos - 1] == '\n';
+    const bool after_colon_space = pos >= range_begin + 2 &&
+                                   prompt.data[pos - 2] == ':' &&
+                                   prompt.data[pos - 1] == ' ';
+    if (after_newline || after_colon_space) {
+      *out_pos = pos;
+      return true;
+    }
+  }
+  if (has_start) {
+    *out_pos = range_begin;
+    return true;
+  }
+  if (has_first) {
+    *out_pos = first_pos;
+    return true;
+  }
+  return false;
+}
+
+typedef struct loom_serve_text_chat_part_breakpoint_t {
+  iree_host_size_t part_index;
+  loom_serve_text_chat_content_kind_t kind;
+  iree_host_size_t text_offset;
+  iree_host_size_t text_end;
+  iree_host_size_t image_end;
+} loom_serve_text_chat_part_breakpoint_t;
+
 typedef struct loom_serve_text_chat_content_t {
   // Request receiving inspected image descriptors.
   loom_serve_text_chat_t* chat;
@@ -228,6 +330,9 @@ typedef struct loom_serve_text_chat_content_t {
   iree_host_size_t first_image;
   // Number of complete records in records.
   iree_host_size_t count;
+  // Optional bounded collector for per-part cache_control marks.
+  loom_serve_text_chat_part_breakpoint_t* breakpoints;
+  iree_host_size_t* breakpoint_count;
 } loom_serve_text_chat_content_t;
 
 static iree_status_t loom_serve_text_chat_content_record(
@@ -500,10 +605,13 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
       {"type", LOOM_SERVE_TEXT_CHAT_STRING},
       {"text", LOOM_SERVE_TEXT_CHAT_STRING},
       {"image_url", LOOM_SERVE_TEXT_CHAT_OBJECT},
-      {"video_url", LOOM_SERVE_TEXT_CHAT_OBJECT}};
+      {"video_url", LOOM_SERVE_TEXT_CHAT_OBJECT},
+      {"cache_control", LOOM_SERVE_TEXT_CHAT_ANY}};
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
       value, IREE_ARRAYSIZE(fields), fields));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
+  const bool has_cache_control =
+      loom_serve_text_chat_has_ephemeral_cache_control(&fields[4]);
   if (iree_string_view_equal(fields[0].value, IREE_SV("text"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[1]));
     if (fields[2].value.data || fields[3].value.data) {
@@ -522,9 +630,21 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
                               "decoded chat content exceeds 4 GiB");
     }
     const iree_host_size_t length = content->text->size - offset;
-    return loom_serve_text_chat_content_record(
+    IREE_RETURN_IF_ERROR(loom_serve_text_chat_content_record(
         content, LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT, offset, (uint32_t)length, 0,
-        0, LOOM_SERVE_TEXT_CHAT_IMAGE_DETAIL_AUTO);
+        0, LOOM_SERVE_TEXT_CHAT_IMAGE_DETAIL_AUTO));
+    if (has_cache_control && content->breakpoints &&
+        *content->breakpoint_count < LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS) {
+      content->breakpoints[(*content->breakpoint_count)++] =
+          (loom_serve_text_chat_part_breakpoint_t){
+              .part_index = index,
+              .kind = LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT,
+              .text_offset = offset,
+              .text_end = content->text->size,
+              .image_end = content->chat->images.count,
+          };
+    }
+    return iree_ok_status();
   }
   if (iree_string_view_equal(fields[0].value, IREE_SV("image_url"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[2]));
@@ -533,7 +653,20 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
           IREE_STATUS_INVALID_ARGUMENT,
           "image content parts cannot contain text or video_url");
     }
-    return loom_serve_text_chat_image_part(content, index, fields[2].value);
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_chat_image_part(content, index, fields[2].value));
+    if (has_cache_control && content->breakpoints &&
+        *content->breakpoint_count < LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS) {
+      content->breakpoints[(*content->breakpoint_count)++] =
+          (loom_serve_text_chat_part_breakpoint_t){
+              .part_index = index,
+              .kind = LOOM_SERVE_TEXT_CHAT_CONTENT_IMAGE,
+              .text_offset = content->text->size,
+              .text_end = content->text->size,
+              .image_end = content->chat->images.count,
+          };
+    }
+    return iree_ok_status();
   }
   if (iree_string_view_equal(fields[0].value, IREE_SV("video_url"))) {
     IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[3]));
@@ -542,7 +675,20 @@ static iree_status_t loom_serve_text_chat_ordered_content_part(
           IREE_STATUS_INVALID_ARGUMENT,
           "video content parts cannot contain text or image_url");
     }
-    return loom_serve_text_chat_video_part(content, index, fields[3].value);
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_chat_video_part(content, index, fields[3].value));
+    if (has_cache_control && content->breakpoints &&
+        *content->breakpoint_count < LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS) {
+      content->breakpoints[(*content->breakpoint_count)++] =
+          (loom_serve_text_chat_part_breakpoint_t){
+              .part_index = index,
+              .kind = LOOM_SERVE_TEXT_CHAT_CONTENT_VIDEO,
+              .text_offset = content->text->size,
+              .text_end = content->text->size,
+              .image_end = content->chat->images.count,
+          };
+    }
+    return iree_ok_status();
   }
   return iree_make_status(
       IREE_STATUS_INVALID_ARGUMENT,
@@ -554,25 +700,31 @@ static iree_status_t loom_serve_text_chat_ordered_content(
     iree_host_size_t message_ordinal,
     const loom_serve_text_chat_video_options_t* video,
     iree_string_builder_t* text, iree_string_builder_t* records,
-    iree_string_builder_t* frames, iree_host_size_t* out_count) {
+    iree_string_builder_t* frames, iree_host_size_t* out_count,
+    loom_serve_text_chat_part_breakpoint_t* part_breakpoints,
+    iree_host_size_t* out_part_breakpoint_count) {
   iree_string_builder_reset(text);
   iree_string_builder_reset(records);
   iree_string_builder_reset(frames);
   *out_count = 0;
+  *out_part_breakpoint_count = 0;
   if (!field->value.data || field->type == IREE_JSON_VALUE_TYPE_NULL) {
     return iree_ok_status();
   }
   if (field->type == IREE_JSON_VALUE_TYPE_STRING) {
     return loom_serve_text_chat_append_decoded(text, field->value);
   }
-  loom_serve_text_chat_content_t content = {.chat = chat,
-                                            .video = video,
-                                            .message_ordinal = message_ordinal,
-                                            .text = text,
-                                            .records = records,
-                                            .frames = frames,
-                                            .first_image = chat->images.count,
-                                            .count = 0};
+  loom_serve_text_chat_content_t content = {
+      .chat = chat,
+      .video = video,
+      .message_ordinal = message_ordinal,
+      .text = text,
+      .records = records,
+      .frames = frames,
+      .first_image = chat->images.count,
+      .count = 0,
+      .breakpoints = part_breakpoints,
+      .breakpoint_count = out_part_breakpoint_count};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_array_typed(
       field->value, loom_serve_text_chat_ordered_content_part, &content));
   *out_count = content.count;
@@ -1183,6 +1335,8 @@ typedef struct loom_serve_text_chat_history_t {
   iree_string_builder_t calls;
   // Source-owned rendering state, with no native interpretation.
   int64_t state;
+  // Any tool entry in tools[] carried ephemeral cache_control.
+  bool tools_cache_control;
 } loom_serve_text_chat_history_t;
 
 static iree_status_t loom_serve_text_chat_history_tool(
@@ -1216,6 +1370,126 @@ static iree_status_t loom_serve_text_chat_history_tool(
                                               history->chat->host_allocator);
 }
 
+static void loom_serve_text_chat_resolve_part_breakpoints(
+    loom_serve_text_chat_t* chat, iree_host_size_t prompt_before,
+    iree_host_size_t prompt_after, iree_host_size_t first_projection,
+    iree_string_view_t decoded_text, iree_host_size_t content_count,
+    iree_host_size_t part_bp_count,
+    const loom_serve_text_chat_part_breakpoint_t* part_bps) {
+  if (!part_bp_count) {
+    return;
+  }
+  const iree_string_view_t prompt = iree_string_builder_view(&chat->prompt);
+  if (chat->projections.count == first_projection && decoded_text.size > 0) {
+    iree_host_size_t full_pos = 0;
+    if (loom_serve_text_chat_find_content_substring(
+            prompt, decoded_text, prompt_before, prompt_after, &full_pos)) {
+      for (iree_host_size_t i = 0; i < part_bp_count; ++i) {
+        if (part_bps[i].part_index + 1 == content_count) {
+          loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
+        } else {
+          loom_serve_text_chat_record_cache_breakpoint(
+              chat, full_pos + part_bps[i].text_end);
+        }
+      }
+      return;
+    }
+  }
+  iree_host_size_t search_pos = prompt_before;
+  iree_host_size_t search_text_pos = 0;
+  for (iree_host_size_t i = 0; i < part_bp_count; ++i) {
+    const loom_serve_text_chat_part_breakpoint_t* bp = &part_bps[i];
+    if (bp->part_index + 1 == content_count) {
+      loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
+      search_pos = prompt_after;
+      search_text_pos = bp->text_end;
+      continue;
+    }
+    if (bp->kind != LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT) {
+      bool matched = false;
+      iree_host_size_t marker_end = prompt_after;
+      for (iree_host_size_t p = first_projection; p < chat->projections.count;
+           ++p) {
+        const loom_serve_text_media_projection_t* proj =
+            &chat->projections.values[p];
+        if ((iree_host_size_t)proj->image_begin + proj->image_count <=
+            bp->image_end) {
+          marker_end = (iree_host_size_t)proj->marker_offset +
+                       proj->marker_length;
+          matched = true;
+        }
+      }
+      if (matched && marker_end >= search_pos && marker_end <= prompt_after) {
+        search_pos = marker_end;
+        search_text_pos = bp->text_end;
+        loom_serve_text_chat_record_cache_breakpoint(chat, marker_end);
+      } else {
+        loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
+      }
+      continue;
+    }
+    iree_host_size_t range_begin = search_pos;
+    iree_host_size_t range_end = prompt_after;
+    iree_host_size_t run_text_start = search_text_pos;
+    for (iree_host_size_t p = first_projection; p < chat->projections.count;
+         ++p) {
+      const loom_serve_text_media_projection_t* proj =
+          &chat->projections.values[p];
+      if ((iree_host_size_t)proj->image_begin + proj->image_count <=
+          bp->image_end) {
+        const iree_host_size_t proj_end =
+            (iree_host_size_t)proj->marker_offset + proj->marker_length;
+        if (proj_end > range_begin && proj_end <= prompt_after) {
+          range_begin = proj_end;
+          if (proj->image_begin < chat->images.count &&
+              chat->images.values[proj->image_begin].text_offset >
+                  run_text_start) {
+            run_text_start = chat->images.values[proj->image_begin].text_offset;
+          }
+        }
+      } else if ((iree_host_size_t)proj->image_begin >= bp->image_end) {
+        if ((iree_host_size_t)proj->marker_offset < range_end) {
+          range_end = (iree_host_size_t)proj->marker_offset;
+        }
+        break;
+      }
+    }
+    iree_host_size_t match_pos = 0;
+    bool matched_text = false;
+    if (bp->text_end > run_text_start) {
+      const iree_string_view_t run_slice = iree_string_view_substr(
+          decoded_text, run_text_start, bp->text_end - run_text_start);
+      if (loom_serve_text_chat_find_content_substring(
+              prompt, run_slice, range_begin, range_end, &match_pos)) {
+        const iree_host_size_t end_pos = match_pos + run_slice.size;
+        search_pos = end_pos;
+        search_text_pos = bp->text_end;
+        loom_serve_text_chat_record_cache_breakpoint(chat, end_pos);
+        matched_text = true;
+      }
+    }
+    if (!matched_text) {
+      const iree_string_view_t slice = iree_string_view_substr(
+          decoded_text, bp->text_offset, bp->text_end - bp->text_offset);
+      if (slice.size > 0 &&
+          loom_serve_text_chat_find_content_substring(
+              prompt, slice, range_begin, range_end, &match_pos)) {
+        const iree_host_size_t end_pos = match_pos + slice.size;
+        search_pos = end_pos;
+        search_text_pos = bp->text_end;
+        loom_serve_text_chat_record_cache_breakpoint(chat, end_pos);
+      } else if (!slice.size && range_begin > prompt_before &&
+                 range_begin <= range_end) {
+        search_pos = range_begin;
+        search_text_pos = bp->text_end;
+        loom_serve_text_chat_record_cache_breakpoint(chat, range_begin);
+      } else {
+        loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
+      }
+    }
+  }
+}
+
 static iree_status_t loom_serve_text_chat_history_message(
     void* user_data, iree_host_size_t index, iree_json_value_type_t type,
     iree_string_view_t value) {
@@ -1232,15 +1506,30 @@ static iree_status_t loom_serve_text_chat_history_message(
        LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
       {"tool_calls", LOOM_SERVE_TEXT_CHAT_ARRAY | LOOM_SERVE_TEXT_CHAT_NULL},
       {"tool_call_id", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
-      {"name", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL}};
+      {"name", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"cache_control", LOOM_SERVE_TEXT_CHAT_ANY}};
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
       value, IREE_ARRAYSIZE(fields), fields));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
+  const bool message_cache_control =
+      loom_serve_text_chat_has_ephemeral_cache_control(&fields[6]);
+  const bool is_system =
+      iree_string_view_equal(fields[0].value, IREE_SV("system"));
+  const iree_host_size_t prompt_before =
+      iree_string_builder_size(&history->chat->prompt);
+  if (index == 0 && history->tools_cache_control && !is_system) {
+    loom_serve_text_chat_record_cache_breakpoint(history->chat, prompt_before);
+  }
   const iree_host_size_t first_image = history->chat->images.count;
+  const iree_host_size_t first_projection = history->chat->projections.count;
   iree_host_size_t content_count = 0;
+  loom_serve_text_chat_part_breakpoint_t
+      part_breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
+  iree_host_size_t part_breakpoint_count = 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_ordered_content(
       &fields[1], history->chat, index, &history->video, &history->scratch,
-      &history->content_records, &history->frame_records, &content_count));
+      &history->content_records, &history->frame_records, &content_count,
+      part_breakpoints, &part_breakpoint_count));
   IREE_RETURN_IF_ERROR(
       loom_serve_text_chat_text_content(&fields[2], &history->reasoning));
   iree_string_builder_reset(&history->calls);
@@ -1261,10 +1550,23 @@ static iree_status_t loom_serve_text_chat_history_message(
                                  (fields[3].value.data ? 2 : 0) |
                                  (fields[4].value.data ? 4 : 0),
                              (int64_t)content_count};
-  return loom_serve_text_chat_render_message(
+  IREE_RETURN_IF_ERROR(loom_serve_text_chat_render_message(
       history->chat->policy, IREE_ARRAYSIZE(inputs), inputs,
       IREE_ARRAYSIZE(scalars), scalars, first_image, history->chat,
-      &history->state);
+      &history->state));
+  const iree_host_size_t prompt_after =
+      iree_string_builder_size(&history->chat->prompt);
+  if (part_breakpoint_count) {
+    loom_serve_text_chat_resolve_part_breakpoints(
+        history->chat, prompt_before, prompt_after, first_projection,
+        iree_string_builder_view(&history->scratch), content_count,
+        part_breakpoint_count, part_breakpoints);
+  }
+  if (message_cache_control ||
+      (index == 0 && history->tools_cache_control && is_system)) {
+    loom_serve_text_chat_record_cache_breakpoint(history->chat, prompt_after);
+  }
+  return iree_ok_status();
 }
 
 static iree_status_t loom_serve_text_chat_tool_limit(
@@ -1274,6 +1576,22 @@ static iree_status_t loom_serve_text_chat_tool_limit(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "tools must contain at most %d entries",
                             LOOM_SERVE_TEXT_CHAT_MAX_TOOL_COUNT);
+  }
+  bool* tools_cache_control = (bool*)user_data;
+  if (tools_cache_control && !*tools_cache_control &&
+      type == IREE_JSON_VALUE_TYPE_OBJECT) {
+    loom_serve_text_chat_field_t fields[] = {
+        {"cache_control", LOOM_SERVE_TEXT_CHAT_ANY}};
+    iree_status_t status = loom_serve_text_chat_fields_read(
+        value, IREE_ARRAYSIZE(fields), fields,
+        LOOM_SERVE_TEXT_CHAT_FIELDS_IGNORE_UNKNOWN);
+    if (iree_status_is_ok(status)) {
+      if (loom_serve_text_chat_has_ephemeral_cache_control(&fields[0])) {
+        *tools_cache_control = true;
+      }
+    } else {
+      iree_status_ignore(status);
+    }
   }
   return iree_ok_status();
 }
@@ -1358,7 +1676,8 @@ static iree_status_t loom_serve_text_chat_request_render(
   history->chat->tool_schemas =
       fields[3].value.data ? fields[3].value : IREE_SV("[]");
   IREE_RETURN_IF_ERROR(iree_json_enumerate_array_typed(
-      history->chat->tool_schemas, loom_serve_text_chat_tool_limit, NULL));
+      history->chat->tool_schemas, loom_serve_text_chat_tool_limit,
+      &history->tools_cache_control));
   const iree_string_view_t inputs[] = {body, history->chat->tool_schemas};
   IREE_TRACE_ZONE_BEGIN_NAMED(z_begin, "loom_serve_text_chat_begin");
   iree_status_t status = loom_serve_text_chat_render(

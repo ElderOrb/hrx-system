@@ -7,6 +7,7 @@
 #ifndef LOOM_SERVE_SERVICE_TEXT_INPUT_H_
 #define LOOM_SERVE_SERVICE_TEXT_INPUT_H_
 
+#include "iree/tokenizer/tokenizer.h"
 #include "loom/serve/service/text/chat.h"
 
 #ifdef __cplusplus
@@ -44,6 +45,10 @@ typedef struct loom_serve_text_input_t {
   iree_vm_buffer_t* history;
   // Consumed native positions preceding tokens.
   iree_host_size_t retained_count;
+  // Strictly increasing full-prompt absolute token indices for explicit
+  // cache_control breakpoints, in (retained_count, retained_count + count).
+  iree_host_size_t breakpoint_count;
+  iree_host_size_t breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
 } loom_serve_text_input_t;
 
 // Releases compact tokens, media spans and the host history reference; accepts
@@ -65,7 +70,8 @@ bool loom_serve_text_input_is_current(const loom_serve_text_input_t* input,
 iree_status_t loom_serve_text_input_prepare(
     const loom_serve_text_chat_t* chat, loom_serve_text_input_prefix_t prefix,
     bool require_prefix, iree_host_size_t context_capacity,
-    loom_serve_text_input_t* input, iree_allocator_t host_allocator);
+    const iree_tokenizer_t* tokenizer, loom_serve_text_input_t* input,
+    iree_allocator_t host_allocator);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -403,7 +403,9 @@ TEST_F(SourceChatPolicyTest,
   constexpr iree_host_size_t kContextCapacity = 1024 * 1024;
   iree::vm::testing::CountingAllocator allocator;
   IREE_ASSERT_OK(loom_serve_text_input_prepare(
-      &next, prefix, true, kContextCapacity, &input, allocator.allocator()));
+      &next, prefix, true, kContextCapacity,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      allocator.allocator()));
   EXPECT_EQ(input.retained_count, 1u);
   EXPECT_EQ(std::vector<int32_t>(input.tokens, input.tokens + input.count),
             (std::vector<int32_t>{1, 3, 2}));
@@ -411,15 +413,19 @@ TEST_F(SourceChatPolicyTest,
   const int32_t* prepared = input.tokens;
   const auto allocation_count = allocator.allocation_count();
   IREE_ASSERT_OK(loom_serve_text_input_prepare(
-      &next, prefix, true, kContextCapacity, &input, allocator.allocator()));
+      &next, prefix, true, kContextCapacity,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      allocator.allocator()));
   EXPECT_EQ(input.tokens, prepared);
   EXPECT_EQ(allocator.allocation_count(), allocation_count);
   // The same full prompt exceeds this smaller context with or without reuse.
   // Diagnostics count retained input too, not merely the newly encoded suffix.
   for (const auto limited_prefix : {prefix, loom_serve_text_input_prefix_t{}}) {
     loom_serve_text_input_t limited = {};
-    auto failure = loom_serve_text_input_prepare(&next, limited_prefix, false,
-                                                 6, &limited, host_allocator_);
+    auto failure = loom_serve_text_input_prepare(
+        &next, limited_prefix, false, 6,
+        loom_serve_test_text_policy_tokenizer(policy_owner_), &limited,
+        host_allocator_);
     EXPECT_EQ(iree_status_code(failure), IREE_STATUS_OUT_OF_RANGE);
     const auto message = iree_status_message(failure);
     EXPECT_EQ(std::string(message.data, message.size),
@@ -433,14 +439,18 @@ TEST_F(SourceChatPolicyTest,
   }
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_text_input_prepare(&next, {}, true, kContextCapacity, &input,
-                                    allocator.allocator()));
+      loom_serve_text_input_prepare(
+          &next, {}, true, kContextCapacity,
+          loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+          allocator.allocator()));
   EXPECT_EQ(input.tokens, prepared);
   completion.reusable = false;
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_text_input_prepare(&next, prefix, true, kContextCapacity,
-                                    &input, allocator.allocator()));
+      loom_serve_text_input_prepare(
+          &next, prefix, true, kContextCapacity,
+          loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+          allocator.allocator()));
   EXPECT_FALSE(loom_serve_text_input_is_current(&input, &next, prefix));
   completion.reusable = true;
   loom_serve_text_chat_completion_deinitialize(&completion);
@@ -448,7 +458,9 @@ TEST_F(SourceChatPolicyTest,
   // identity remains valid, but its suffix cannot be replayed as a fresh row.
   EXPECT_NE(input.history, nullptr);
   IREE_ASSERT_OK(loom_serve_text_input_prepare(
-      &next, {}, false, kContextCapacity, &input, allocator.allocator()));
+      &next, {}, false, kContextCapacity,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      allocator.allocator()));
   EXPECT_EQ(input.retained_count, 0u);
   EXPECT_EQ(input.history, nullptr);
   EXPECT_EQ(std::vector<int32_t>(input.tokens, input.tokens + input.count),
@@ -485,8 +497,10 @@ TEST_F(SourceChatPolicyTest, OrderedImagesReachSourceDefinedInputSpans) {
                                      IREE_SV("axbx")));
   loom_serve_text_input_t input = {};
   iree::vm::testing::CountingAllocator allocator;
-  IREE_ASSERT_OK(loom_serve_text_input_prepare(&chat, {}, false, 96, &input,
-                                               allocator.allocator()));
+  IREE_ASSERT_OK(loom_serve_text_input_prepare(
+      &chat, {}, false, 96,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      allocator.allocator()));
   EXPECT_EQ(std::vector<int32_t>(input.tokens, input.tokens + input.count),
             (std::vector<int32_t>{0, 2, 1, 2}));
   ASSERT_EQ(input.media_span_count, 2u);
@@ -506,8 +520,10 @@ TEST_F(SourceChatPolicyTest, OrderedImagesReachSourceDefinedInputSpans) {
     iree::vm::testing::CountingAllocator failing(ordinal);
     IREE_EXPECT_STATUS_IS(
         IREE_STATUS_RESOURCE_EXHAUSTED,
-        loom_serve_text_input_prepare(&chat, {}, false, 96, &input,
-                                      failing.allocator()));
+        loom_serve_text_input_prepare(
+            &chat, {}, false, 96,
+            loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+            failing.allocator()));
     EXPECT_EQ(input.token_storage, nullptr);
     EXPECT_EQ(input.tokens, nullptr);
     EXPECT_EQ(input.count, 0u);
@@ -589,8 +605,10 @@ TEST_F(SourceChatPolicyTest, TimestampedFramesReachSourceAsOneOrderedPart) {
   EXPECT_LE(pixels[2], 5u);
   loom_serve_media_image_input_deinitialize(&decoded);
   loom_serve_text_input_t input = {};
-  IREE_ASSERT_OK(loom_serve_text_input_prepare(&chat, {}, false, 16, &input,
-                                               host_allocator_));
+  IREE_ASSERT_OK(loom_serve_text_input_prepare(
+      &chat, {}, false, 16,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      host_allocator_));
   ASSERT_EQ(input.media_span_count, 2u);
   EXPECT_EQ(input.media_spans[1].projection_index, 1u);
   EXPECT_EQ(input.media_spans[1].input_offset, 1u);
@@ -799,21 +817,29 @@ TEST_F(SourceChatPolicyTest, RetainedHistoryRequiresExactOrderedMedia) {
       .boundary = LOOM_SERVE_TEXT_CHAT_BOUNDARY_OPEN,
   };
   loom_serve_text_input_t input = {};
-  IREE_ASSERT_OK(loom_serve_text_input_prepare(&matching, prefix, true, 96,
-                                               &input, host_allocator_));
+  IREE_ASSERT_OK(loom_serve_text_input_prepare(
+      &matching, prefix, true, 96,
+      loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+      host_allocator_));
   EXPECT_EQ(input.retained_count, 1u);
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_text_input_prepare(&different_image, prefix, true, 96, &input,
-                                    host_allocator_));
+      loom_serve_text_input_prepare(
+          &different_image, prefix, true, 96,
+          loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+          host_allocator_));
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_text_input_prepare(&different_detail, prefix, true, 96, &input,
-                                    host_allocator_));
+      loom_serve_text_input_prepare(
+          &different_detail, prefix, true, 96,
+          loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+          host_allocator_));
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
-      loom_serve_text_input_prepare(&different_placement, prefix, true, 96,
-                                    &input, host_allocator_));
+      loom_serve_text_input_prepare(
+          &different_placement, prefix, true, 96,
+          loom_serve_test_text_policy_tokenizer(policy_owner_), &input,
+          host_allocator_));
 
   loom_serve_text_input_deinitialize(&input, host_allocator_);
   loom_serve_text_chat_completion_deinitialize(&retained);
@@ -824,6 +850,243 @@ TEST_F(SourceChatPolicyTest, RetainedHistoryRequiresExactOrderedMedia) {
   loom_serve_text_chat_deinitialize(&different_image);
   loom_serve_text_chat_deinitialize(&matching);
   loom_serve_text_chat_deinitialize(&first);
+}
+
+TEST_F(SourceChatPolicyTest, CacheControlParsingMessagesToolsAndContentParts) {
+  const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
+  const auto* tokenizer = loom_serve_test_text_policy_tokenizer(policy_owner_);
+
+  // 1. No cache_control -> zero breakpoints.
+  {
+    const std::string body = Request(Message("user", "abxabb"), 4);
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(body.c_str()), 1, 4,
+        host_allocator_, &chat));
+    EXPECT_EQ(chat.cache_breakpoints.count, 0u);
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 2. Empty {}, null, unknown type, and non-object cache_control are accepted
+  // gracefully without recording breakpoints; extra fields like ttl work.
+  {
+    const std::string body =
+        R"({"model":"fixture-text","messages":[)"
+        R"({"role":"user","content":"ab","cache_control":{}},)"
+        R"({"role":"user","content":"xa","cache_control":null},)"
+        R"({"role":"user","content":"bb","cache_control":{"type":"other"}},)"
+        R"({"role":"user","content":"ax","cache_control":false},)"
+        R"({"role":"user","content":"ba","cache_control":{"type":"ephemeral","ttl":"5m"}},)"
+        R"({"role":"user","content":"xx"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(body.c_str()), 2, 4,
+        host_allocator_, &chat));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 10u);
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 3. Tools cache_control: without system message (marks after chat_begin) and
+  // with message 0 system (marks after combined tools+system block,
+  // deduplicated with message 0 cache_control).
+  {
+    const std::string no_sys =
+        R"({"model":"fixture-text","tools":[{"type":"function","function":{"name":"f"},"cache_control":{"type":"ephemeral"}}],)"
+        R"("messages":[{"role":"user","content":"abxa"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(no_sys.c_str()), 3, 4,
+        host_allocator_, &chat));
+    EXPECT_TRUE(iree_string_view_equal(iree_string_builder_view(&chat.prompt),
+                                       IREE_SV("#abxa")));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 1u);
+    loom_serve_text_chat_deinitialize(&chat);
+
+    const std::string with_sys =
+        R"({"model":"fixture-text","tools":[{"type":"function","function":{"name":"f"},"cache_control":{"type":"ephemeral"}}],)"
+        R"("messages":[{"role":"system","content":"abx","cache_control":{"type":"ephemeral"}},{"role":"user","content":"abb"}]})";
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(with_sys.c_str()), 4, 4,
+        host_allocator_, &chat));
+    EXPECT_TRUE(iree_string_view_equal(iree_string_builder_view(&chat.prompt),
+                                       IREE_SV("#abxabb")));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 4u);
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 4. Content parts: non-last text part, last text part (deduplicated with
+  // message cache_control), and role-prefix collision safety on portable_chat.
+  {
+    const std::string body =
+        R"({"model":"fixture-text","messages":[)"
+        R"({"role":"user","content":[)"
+        R"({"type":"text","text":"abxa","cache_control":{"type":"ephemeral"}},)"
+        R"({"type":"text","text":"bbxa","cache_control":{"type":"ephemeral"}})"
+        R"(],"cache_control":{"type":"ephemeral"}},)"
+        R"({"role":"user","content":"xabb"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(body.c_str()), 5, 4,
+        host_allocator_, &chat));
+    ASSERT_EQ(chat.cache_breakpoints.count, 2u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 4u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[1], 8u);
+    loom_serve_text_input_t input = {};
+    IREE_ASSERT_OK(loom_serve_text_input_prepare(
+        &chat, {}, false, 96, tokenizer, &input, host_allocator_));
+    ASSERT_EQ(input.breakpoint_count, 2u);
+    EXPECT_EQ(input.breakpoints[0], 4u);
+    EXPECT_EQ(input.breakpoints[1], 8u);
+    loom_serve_text_input_deinitialize(&input, host_allocator_);
+
+    // Null tokenizer skips breakpoint mapping cleanly.
+    IREE_ASSERT_OK(loom_serve_text_input_prepare(
+        &chat, {}, false, 96, nullptr, &input, host_allocator_));
+    EXPECT_EQ(input.breakpoint_count, 0u);
+    loom_serve_text_input_deinitialize(&input, host_allocator_);
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 5. Role-prefix collision test with portable_chat.loom ("assistant: as\n").
+  {
+    const loom_runtime_sources_t portable_sources = {
+        .control = IREE_SV("portable_chat.loom"),
+        .package = package_,
+    };
+    loom_runtime_compilation_report_t report = {};
+    loom_serve_test_text_policy_t* portable_owner = nullptr;
+    IREE_ASSERT_OK(loom_serve_test_text_policy_allocate(
+        &portable_sources, IREE_SV("tokenizer.json"), IREE_SV("{}"), &report,
+        host_allocator_, &portable_owner));
+    const auto* portable_policy =
+        loom_serve_test_text_policy_chat(portable_owner);
+    const std::string body =
+        R"({"model":"portable-chat","messages":[)"
+        R"({"role":"assistant","content":[)"
+        R"({"type":"text","text":"a","cache_control":{"type":"ephemeral"}},)"
+        R"({"type":"text","text":"s"})"
+        R"(]}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        portable_policy, portable_policy->name,
+        iree_make_cstring_view(body.c_str()), 6, 4, host_allocator_, &chat));
+    // Prompt is "assistant: as\nassistant: ". Part 0 ("a") ends at byte 12,
+    // NOT byte 1 inside "assistant".
+    EXPECT_TRUE(iree_string_view_equal(iree_string_builder_view(&chat.prompt),
+                                       IREE_SV("assistant: as\nassistant: ")));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 12u);
+    loom_serve_text_chat_deinitialize(&chat);
+    loom_serve_test_text_policy_free(portable_owner);
+  }
+
+  // 6. Cap at LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS (8), silently ignoring
+  // additional breakpoints.
+  {
+    std::string messages;
+    for (int i = 0; i < LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS + 3; ++i) {
+      if (i > 0) messages += ",";
+      messages += R"({"role":"user","content":"ab","cache_control":{"type":"ephemeral"}})";
+    }
+    const std::string body = Request(messages, 4);
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(body.c_str()), 7, 4,
+        host_allocator_, &chat));
+    ASSERT_EQ(chat.cache_breakpoints.count,
+              static_cast<iree_host_size_t>(
+                  LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS));
+    for (iree_host_size_t i = 0; i < chat.cache_breakpoints.count; ++i) {
+      EXPECT_EQ(chat.cache_breakpoints.byte_offsets[i], (i + 1) * 2);
+    }
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+}
+
+TEST_F(SourceChatPolicyTest, CacheControlMapsBpeMergeAndMediaSpanCleanly) {
+  // 1. BPE merge crossing a byte breakpoint backs off to the strictly contained
+  // token boundary so the cached prefix is 100% token-identical to full
+  // prefill.
+  {
+    const loom_runtime_sources_t merging_sources = {
+        .control = IREE_SV("control.loom"),
+        .package = package_,
+    };
+    loom_runtime_compilation_report_t report = {};
+    loom_serve_test_text_policy_t* merging_owner = nullptr;
+    IREE_ASSERT_OK(loom_serve_test_text_policy_allocate(
+        &merging_sources, IREE_SV("tokenizer_merging.json"), IREE_SV("{}"),
+        &report, host_allocator_, &merging_owner));
+    const auto* merging_policy =
+        loom_serve_test_text_policy_chat(merging_owner);
+    const auto* merging_tokenizer =
+        loom_serve_test_text_policy_tokenizer(merging_owner);
+
+    // tokenizer_merging.json merges "a" + "b" -> token 2 ("ab").
+    // Prompt "aaaba" tokenizes as [0("a"), 0("a"), 2("ab"), 0("a")] (4 tokens).
+    // Breakpoint at byte 3 splits token 2 ("ab") -> backs off to token index 2
+    // ("aa"). Breakpoint at byte 4 aligns with token index 3 ("aaab").
+    const std::string body =
+        R"({"model":"fixture-text","messages":[)"
+        R"({"role":"user","content":"aaa","cache_control":{"type":"ephemeral"}},)"
+        R"({"role":"user","content":"b","cache_control":{"type":"ephemeral"}},)"
+        R"({"role":"user","content":"a"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        merging_policy, merging_policy->name,
+        iree_make_cstring_view(body.c_str()), 1, 4, host_allocator_, &chat));
+    ASSERT_EQ(chat.cache_breakpoints.count, 2u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 3u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[1], 4u);
+
+    loom_serve_text_input_t input = {};
+    IREE_ASSERT_OK(loom_serve_text_input_prepare(
+        &chat, {}, false, 96, merging_tokenizer, &input, host_allocator_));
+    EXPECT_EQ(std::vector<int32_t>(input.tokens, input.tokens + input.count),
+              (std::vector<int32_t>{0, 0, 2, 0}));
+    ASSERT_EQ(input.breakpoint_count, 2u);
+    EXPECT_EQ(input.breakpoints[0], 2u);
+    EXPECT_EQ(input.breakpoints[1], 3u);
+    loom_serve_text_input_deinitialize(&input, host_allocator_);
+    loom_serve_text_chat_deinitialize(&chat);
+    loom_serve_test_text_policy_free(merging_owner);
+  }
+
+  // 2. Image content part with cache_control maps to the exact token frontier
+  // immediately after the media span, never inside it.
+  if (loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    const auto* policy = loom_serve_test_text_policy_chat(policy_owner_);
+    const auto* tokenizer =
+        loom_serve_test_text_policy_tokenizer(policy_owner_);
+    const std::string body =
+        R"({"model":"fixture-text","messages":[{"role":"user","content":[)"
+        R"({"type":"text","text":"abx"},)"
+        R"({"type":"image_url","cache_control":{"type":"ephemeral"},"image_url":{"url":"data:image/x-portable-arbitrarymap;base64,)" +
+        std::string(kPam) +
+        R"(","detail":"high"}},)"
+        R"({"type":"text","text":"abbx"}]}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        policy, policy->name, iree_make_cstring_view(body.c_str()), 2, 4,
+        host_allocator_, &chat));
+    EXPECT_TRUE(iree_string_view_equal(iree_string_builder_view(&chat.prompt),
+                                       IREE_SV("abxxabbx")));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 4u);
+    loom_serve_text_input_t input = {};
+    IREE_ASSERT_OK(loom_serve_text_input_prepare(
+        &chat, {}, false, 96, tokenizer, &input, host_allocator_));
+    ASSERT_EQ(input.media_span_count, 1u);
+    EXPECT_EQ(input.media_spans[0].input_offset, 3u);
+    EXPECT_EQ(input.media_spans[0].input_count, 1u);
+    ASSERT_EQ(input.breakpoint_count, 1u);
+    EXPECT_EQ(input.breakpoints[0], 4u);
+    loom_serve_text_input_deinitialize(&input, host_allocator_);
+    loom_serve_text_chat_deinitialize(&chat);
+  }
 }
 
 }  // namespace

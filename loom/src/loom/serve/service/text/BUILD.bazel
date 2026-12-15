@@ -593,6 +593,7 @@ loom_cc_library(
     deps = [
         ":chat",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/tokenizer",
         "//runtime/src/iree/vm",
     ],
 )
@@ -636,6 +637,7 @@ iree_c_embed_data(
         "//loom/src/loom/serve/fixture/text:control.loom",
         "//loom/src/loom/serve/fixture/text:portable_chat.loom",
         "//loom/src/loom/serve/fixture/text:tokenizer.json",
+        "//loom/src/loom/serve/fixture/text:tokenizer_merging.json",
     ],
     c_file_output = "chat_policy_data.c",
     flatten = True,

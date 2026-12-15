@@ -23,6 +23,10 @@ extern "C" {
 // record set created from pathologically small JSON objects.
 #define LOOM_SERVE_TEXT_CHAT_MAX_CONTENT_PART_COUNT 4096
 
+// Maximum number of explicit composable-context cache_control breakpoints
+// tracked per chat request.
+#define LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS 8
+
 // Cold-resolved chat functions in the model's shared source VM. The model
 // serializes calls and outlives every request borrowing this policy.
 typedef struct loom_serve_text_chat_policy_t {
@@ -186,6 +190,12 @@ typedef struct loom_serve_text_chat_t {
     // Owned concatenated source-private preprocessing metadata.
     iree_string_builder_t metadata;
   } projections;
+  // Strictly increasing prompt byte offsets marked with ephemeral
+  // cache_control (tools, messages, or content parts). Zero when unused.
+  struct {
+    iree_host_size_t count;
+    iree_host_size_t byte_offsets[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
+  } cache_breakpoints;
 } loom_serve_text_chat_t;
 
 // Validates and renders the supported chat request. Unknown execution options

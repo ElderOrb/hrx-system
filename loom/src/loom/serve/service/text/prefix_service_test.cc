@@ -1587,4 +1587,167 @@ TEST_F(PrefixDiskServiceTest, OversizedPrefixRecordsWriteDroppedWithoutFiles) {
   instance->Stop();
 }
 
+std::string CachedMessage(const std::string& role, const std::string& content) {
+  return "{\"role\":\"" + role + "\",\"content\":\"" + content +
+         "\",\"cache_control\":{\"type\":\"ephemeral\"}}";
+}
+
+TEST_F(PrefixDiskServiceTest, ComposableContextMultiBreakpointCapturesAndBranches) {
+  auto model_options = ModelOptions();
+  model_options.checkpoint_capacity = 4;
+  auto options = DiskServiceOptions(/*prefix_capacity=*/3, /*chunk_size=*/24,
+                                    /*enable_disk=*/false);
+  auto instance = CreateInstanceWithModelOptions(model_options, options);
+  ASSERT_FALSE(HasFatalFailure());
+
+  const std::string layer0 = CachedMessage("user", "abxa");
+  const std::string layer1a = CachedMessage("user", "bbxa");
+  const std::string layer1b = CachedMessage("user", "xxba");
+
+  // Request 1: [Layer 0 (4), Layer 1A (8), Turn 1 (12)] with chunk_size=24 so
+  // only explicit cache_control breakpoints pause and pin layers 4 and 8.
+  ExpectResponse(
+      instance->CompleteMessages(
+          layer0 + "," + layer1a + "," + Message("user", "xabb"), 2),
+      "abxabbxaxabb", 2, 0);
+
+  // Branching request: [Layer 0, Layer 1B, Turn 1] hits pinned Layer 0 (4) and
+  // pins Layer 1B (8) in the spare slot without evicting Layer 1A.
+  ExpectResponse(
+      instance->CompleteMessages(
+          layer0 + "," + layer1b + "," + Message("user", "abab"), 2),
+      "abxaxxbaabab", 2, 4);
+
+  // Continuing branch A hits pinned Layer 1A (8).
+  ExpectResponse(
+      instance->CompleteMessages(
+          layer0 + "," + layer1a + "," + Message("user", "aaaa"), 2),
+      "abxabbxaaaaa", 2, 8);
+
+  // Continuing branch B hits pinned Layer 1B (8).
+  ExpectResponse(
+      instance->CompleteMessages(
+          layer0 + "," + layer1b + "," + Message("user", "bbbb"), 2),
+      "abxaxxbabbbb", 2, 8);
+
+  instance->Stop();
+}
+
+TEST_F(PrefixDiskServiceTest,
+       ComposableContextPinnedProtectedFromTailOverwriteAndLruEviction) {
+  // Part A: A prompt-end tail pause must never overwrite or evict pinned
+  // composable ancestors when the table holds pinned layers.
+  {
+    ScopedPrefixPause pause("2", "1");
+    auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/24,
+                                      /*enable_disk=*/false);
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const std::string layer0 = CachedMessage("user", "abxa");
+    const std::string layer1 = CachedMessage("user", "bbxa");
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + layer1 + "," + Message("user", "xabb"), 2),
+        "abxabbxaxabb", 2, 0);
+
+    // Both pinned layers (4 and 8) must remain intact despite the tail pause
+    // at token 10.
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + Message("user", "xxbax"), 2),
+        "abxaxxbax", 2, 4);
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + layer1 + "," + Message("user", "aaaa"), 2),
+        "abxabbxaaaaa", 2, 8);
+    instance->Stop();
+  }
+
+  // Part B: LRU eviction prefers evicting a newer non-pinned entry before an
+  // older pinned breakpoint.
+  {
+    ScopedPrefixPause pause("0", "1");
+    auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4,
+                                      /*enable_disk=*/false);
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Slot 0: pinned "abxa" (older serial).
+    ExpectResponse(
+        instance->CompleteMessages(
+            CachedMessage("user", "abxa") + "," + Message("user", "bb"), 2),
+        "abxabb", 2, 0);
+    // Slot 1: non-pinned natural chunk "baxa" (newer serial).
+    ExpectResponse(instance->Complete("baxabb", 2), "baxabb", 2, 0);
+    // New unpinned branch "xaba" must evict non-pinned "baxa" rather than
+    // older pinned "abxa".
+    ExpectResponse(instance->Complete("xababb", 2), "xababb", 2, 0);
+
+    // Pinned "abxa" survives; unpinned "baxa" was evicted.
+    ExpectResponse(instance->Complete("abxaxx", 2), "abxaxx", 2, 4);
+    ExpectResponse(instance->Complete("baxaxx", 2), "baxaxx", 2, 0);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest,
+       ComposableContextDiskPersistenceAcrossRestartWithZeroUlpParity) {
+  ScopedPrefixPause pause("2", "1");
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/24,
+                                    /*enable_disk=*/true);
+  // Set min_tokens and min_delta_tokens higher than our 4-token and 8-token
+  // composable layers: explicit pinned breakpoints bypass both thresholds.
+  options.prefix_disk.min_tokens = 16;
+  options.prefix_disk.min_delta_tokens = 16;
+
+  const std::string layer0 = CachedMessage("user", "abxa");
+  const std::string layer1a = CachedMessage("user", "bbxa");
+  const std::string layer1b = CachedMessage("user", "xxba");
+
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + layer1a + "," + Message("user", "xabb"), 2),
+        "abxabbxaxabb", 2, 0);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t stats = {};
+    ASSERT_TRUE(instance->Stats(&stats));
+    EXPECT_EQ(stats.writes, 2u);
+    EXPECT_EQ(stats.entry_count, 2u);
+    instance->Stop();
+  }
+
+  // Fresh service after restart restores both Layer 0 (4) and Layer 1A (8)
+  // from NVMe with exact 0-ULP output parity despite min_tokens=16.
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    EXPECT_EQ(before.entry_count, 2u);
+
+    // Branch B hits Layer 0 (4) on NVMe.
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + layer1b + "," + Message("user", "aaaa"), 2),
+        "abxaxxbaaaaa", 2, 4);
+
+    // Branch A upgrades from 4-token RAM Layer 0 to 8-token NVMe Layer 1A
+    // even though 8 - 4 = 4 < min_delta_tokens = 16.
+    ExpectResponse(
+        instance->CompleteMessages(
+            layer0 + "," + layer1a + "," + Message("user", "aaaa"), 2),
+        "abxabbxaaaaa", 2, 8);
+
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_GE(after.hits, 2u);
+    EXPECT_EQ(after.errors, 0u);
+    instance->Stop();
+  }
+}
+
 }  // namespace
