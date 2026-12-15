@@ -497,9 +497,9 @@ class ToolStreamTest : public ToolXmlTest {
   // calls a client assembles must equal the nonstreaming parse exactly.
   // Returns the number of calls whose header was streamed.
   size_t ExpectStreamMatchesParse(const std::string& text,
+                                  iree_string_view_t schemas,
                                   const std::vector<size_t>& steps,
                                   bool final_update) {
-    const iree_string_view_t schemas = IREE_SV(kStreamSchemas);
     std::string parsed;
     IREE_CHECK_OK(Parse(iree_make_string_view(text.data(), text.size()),
                         schemas, /*truncated=*/false, &parsed));
@@ -545,7 +545,14 @@ class ToolStreamTest : public ToolXmlTest {
     return streamed;
   }
 
-  void ExpectAllChunkings(const std::string& text) {
+  size_t ExpectStreamMatchesParse(const std::string& text,
+                                  const std::vector<size_t>& steps,
+                                  bool final_update) {
+    return ExpectStreamMatchesParse(text, IREE_SV(kStreamSchemas), steps,
+                                    final_update);
+  }
+
+  void ExpectAllChunkings(const std::string& text, iree_string_view_t schemas) {
     std::vector<std::vector<size_t>> plans = {{1}, {2}, {3}, {5}, {8},
                                               {13}, {64}, {text.size()}};
     for (uint32_t seed = 1; seed <= 20; ++seed) {
@@ -559,9 +566,13 @@ class ToolStreamTest : public ToolXmlTest {
       for (bool final_update : {false, true}) {
         SCOPED_TRACE(::testing::Message() << "step " << plan[0] << " final "
                                           << final_update << " text " << text);
-        ExpectStreamMatchesParse(text, plan, final_update);
+        ExpectStreamMatchesParse(text, schemas, plan, final_update);
       }
     }
+  }
+
+  void ExpectAllChunkings(const std::string& text) {
+    ExpectAllChunkings(text, IREE_SV(kStreamSchemas));
   }
 };
 
@@ -666,6 +677,265 @@ TEST_F(ToolStreamTest, ContentAndMalformedFramingStopWithoutFailing) {
     EXPECT_LE(client.size(), 1u) << text;
     loom_serve_text_tool_stream_deinitialize(&stream);
   }
+}
+
+TEST_F(ToolXmlTest, HintsSupportRefAllOfConstEnumNullableAndImplicitStructure) {
+  const auto schemas = IREE_SV(R"([{
+    "type":"function",
+    "function":{
+      "name":"extended",
+      "parameters":{
+        "$defs":{
+          "Count":{"type":"integer"},
+          "Unit":{"type":"string","enum":["c","f"]}
+        },
+        "definitions":{
+          "Flag":{"type":"boolean"}
+        },
+        "type":"object",
+        "properties":{
+          "ref_int":{"$ref":"#/$defs/Count"},
+          "ref_str":{"$ref":"#/$defs/Unit"},
+          "def_bool":{"$ref":"#/definitions/Flag"},
+          "allof_int":{"allOf":[{"$ref":"#/$defs/Count"}]},
+          "nullable_int":{"type":"integer","nullable":true},
+          "nullable_str":{"type":"string","nullable":true},
+          "const_num":{"const":42},
+          "enum_num":{"enum":[1,2,3]},
+          "implicit_obj":{"properties":{"a":{"type":"integer"}}},
+          "implicit_arr":{"items":{"type":"integer"}},
+          "implicit_tup":{"prefixItems":[{"type":"integer"}]}
+        }
+      }
+    }
+  }])");
+  std::string calls;
+  IREE_ASSERT_OK(Parse(
+      IREE_SV("<tool_call><function=extended>"
+              "<parameter=ref_int>7</parameter>"
+              "<parameter=ref_str>c</parameter>"
+              "<parameter=def_bool>true</parameter>"
+              "<parameter=allof_int>9</parameter>"
+              "<parameter=nullable_int>null</parameter>"
+              "<parameter=nullable_str>null</parameter>"
+              "<parameter=const_num>42</parameter>"
+              "<parameter=enum_num>2</parameter>"
+              "<parameter=implicit_obj>{\"a\":1}</parameter>"
+              "<parameter=implicit_arr>[1,2]</parameter>"
+              "<parameter=implicit_tup>[3]</parameter>"
+              "</function></tool_call>"),
+      schemas, &calls));
+  EXPECT_EQ(
+      calls,
+      R"([{"type":"function","function":{"name":"extended","arguments":"{\"ref_int\":7,\"ref_str\":\"c\",\"def_bool\":true,\"allof_int\":9,\"nullable_int\":null,\"nullable_str\":null,\"const_num\":42,\"enum_num\":2,\"implicit_obj\":{\"a\":1},\"implicit_arr\":[1,2],\"implicit_tup\":[3]}"}}])");
+
+  // Also verify incremental streaming deltas match parse_xml identically!
+  const std::string xml_text =
+      "<tool_call><function=extended>"
+      "<parameter=ref_int>7</parameter>"
+      "<parameter=ref_str>c</parameter>"
+      "<parameter=def_bool>true</parameter>"
+      "<parameter=allof_int>9</parameter>"
+      "<parameter=nullable_int>null</parameter>"
+      "<parameter=nullable_str>null</parameter>"
+      "<parameter=const_num>42</parameter>"
+      "<parameter=enum_num>2</parameter>"
+      "<parameter=implicit_obj>{\"a\":1}</parameter>"
+      "<parameter=implicit_arr>[1,2]</parameter>"
+      "<parameter=implicit_tup>[3]</parameter>"
+      "</function></tool_call>";
+  loom_serve_text_tool_stream_t stream;
+  loom_serve_text_tool_stream_initialize(host_allocator_, &stream);
+  std::vector<std::string> deltas;
+  for (size_t fed = 1; fed <= xml_text.size(); fed += 5) {
+    IREE_ASSERT_OK(loom_serve_text_tool_stream_update(
+        &stream, schemas, iree_make_string_view(xml_text.data(), fed), 0, 1,
+        CollectDelta, &deltas));
+  }
+  IREE_ASSERT_OK(loom_serve_text_tool_stream_update(
+      &stream, schemas,
+      iree_make_string_view(xml_text.data(), xml_text.size()), 0, 1,
+      CollectDelta, &deltas));
+  ASSERT_EQ(loom_serve_text_tool_stream_count(&stream), 1u);
+  EXPECT_FALSE(stream.stopped)
+      << "state=" << static_cast<int>(stream.state)
+      << " pos=" << stream.position << " streams=" << stream.streams
+      << " pcount=" << stream.parameter_count
+      << " xml_len=" << xml_text.size();
+  EXPECT_EQ(
+      std::string(loom_serve_text_tool_stream_arguments(&stream, 0).data,
+                  loom_serve_text_tool_stream_arguments(&stream, 0).size),
+      R"({"ref_int":7,"ref_str":"c","def_bool":true,"allof_int":9,"nullable_int":null,"nullable_str":null,"const_num":42,"enum_num":2,"implicit_obj":{"a":1},"implicit_arr":[1,2],"implicit_tup":[3]})");
+  loom_serve_text_tool_stream_deinitialize(&stream);
+}
+
+TEST_F(ToolXmlTest, ImplicitStructuralKeywordsInferJsonHints) {
+  const auto schemas = IREE_SV(R"([{
+    "type":"function",
+    "function":{
+      "name":"implicit_struct",
+      "parameters":{
+        "type":"object",
+        "properties":{
+          "addl_obj":{"additionalProperties":{"type":"integer"}},
+          "addl_true":{"additionalProperties":true},
+          "addl_false":{"additionalProperties":false},
+          "req_only":{"required":["k"]},
+          "min_arr":{"minItems":1},
+          "max_arr":{"maxItems":3},
+          "opaque_addl":{"additionalProperties":"{opaque"},
+          "opaque_req":{"required":"[opaque"},
+          "opaque_min":{"minItems":"1"},
+          "opaque_max":{"maxItems":"3"}
+        }
+      }
+    }
+  }])");
+  std::string calls;
+  IREE_ASSERT_OK(Parse(
+      IREE_SV("<tool_call><function=implicit_struct>"
+              "<parameter=addl_obj>{\"a\":1}</parameter>"
+              "<parameter=addl_true>{\"b\":true}</parameter>"
+              "<parameter=addl_false>{}</parameter>"
+              "<parameter=req_only>{\"k\":2}</parameter>"
+              "<parameter=min_arr>[10]</parameter>"
+              "<parameter=max_arr>[1,2]</parameter>"
+              "<parameter=opaque_addl>{\"x\":1}</parameter>"
+              "<parameter=opaque_req>{\"k\":2}</parameter>"
+              "<parameter=opaque_min>[1]</parameter>"
+              "<parameter=opaque_max>[2]</parameter>"
+              "</function></tool_call>"),
+      schemas, &calls));
+  EXPECT_EQ(
+      calls,
+      R"([{"type":"function","function":{"name":"implicit_struct","arguments":"{\"addl_obj\":{\"a\":1},\"addl_true\":{\"b\":true},\"addl_false\":{},\"req_only\":{\"k\":2},\"min_arr\":[10],\"max_arr\":[1,2],\"opaque_addl\":\"{\\\"x\\\":1}\",\"opaque_req\":\"{\\\"k\\\":2}\",\"opaque_min\":\"[1]\",\"opaque_max\":\"[2]\"}"}}])");
+}
+
+TEST_F(ToolXmlTest, RootAllOfAndRefResolveTypedParameterHints) {
+  const auto schemas = IREE_SV(R"([
+    {
+      "type":"function",
+      "function":{
+        "name":"composed",
+        "parameters":{
+          "$defs":{
+            "Base":{"type":"object","properties":{"limit":{"type":"integer"},"flag":{"type":"boolean"}}},
+            "Nested":{"allOf":[{"$ref":"#/$defs/Base"},{"type":"object","properties":{"meta":{"type":"object","properties":{"k":{"type":"string"}}}}}]},
+            "NullableLimit":{"type":"object","properties":{"limit":{"nullable":true}}}
+          },
+          "allOf":[
+            {"$ref":"#/$defs/Nested"},
+            {"$ref":"#/$defs/NullableLimit"},
+            {"type":"object","properties":{"query":{"type":"string"}}}
+          ]
+        }
+      }
+    },
+    {
+      "type":"function",
+      "function":{
+        "name":"root_ref",
+        "parameters":{
+          "$defs":{
+            "RootObj":{"type":"object","properties":{"count":{"type":"integer"},"label":{"type":"string"}}}
+          },
+          "$ref":"#/$defs/RootObj"
+        }
+      }
+    }
+  ])");
+  std::string calls;
+  IREE_ASSERT_OK(Parse(
+      IREE_SV("<tool_call><function=composed>"
+              "<parameter=limit>7</parameter>"
+              "<parameter=flag>true</parameter>"
+              "<parameter=meta>{\"k\":\"v\"}</parameter>"
+              "<parameter=query>42</parameter>"
+              "</function></tool_call>"
+              "<tool_call><function=composed>"
+              "<parameter=limit>null</parameter>"
+              "</function></tool_call>"
+              "<tool_call><function=root_ref>"
+              "<parameter=count>99</parameter>"
+              "<parameter=label>123</parameter>"
+              "</function></tool_call>"),
+      schemas, &calls));
+  EXPECT_EQ(
+      calls,
+      R"([{"type":"function","function":{"name":"composed","arguments":"{\"limit\":7,\"flag\":true,\"meta\":{\"k\":\"v\"},\"query\":\"42\"}"}},{"type":"function","function":{"name":"composed","arguments":"{\"limit\":null}"}},{"type":"function","function":{"name":"root_ref","arguments":"{\"count\":99,\"label\":\"123\"}"}}])");
+}
+
+TEST_F(ToolStreamTest, ImplicitStructuralAndRootAllOfStreamExactly) {
+  const auto schemas = IREE_SV(R"([
+    {
+      "type":"function",
+      "function":{
+        "name":"implicit_struct",
+        "parameters":{
+          "type":"object",
+          "properties":{
+            "note":{"type":"string"},
+            "addl_obj":{"additionalProperties":{"type":"integer"}},
+            "min_arr":{"minItems":1},
+            "req_only":{"required":["k"]}
+          }
+        }
+      }
+    },
+    {
+      "type":"function",
+      "function":{
+        "name":"composed",
+        "parameters":{
+          "$defs":{
+            "Base":{"type":"object","properties":{"limit":{"type":"integer"},"flag":{"type":"boolean"}}}
+          },
+          "allOf":[
+            {"$ref":"#/$defs/Base"},
+            {"type":"object","properties":{"meta":{"type":"object","properties":{"k":{"type":"string"}}},"query":{"type":"string"}}}
+          ]
+        }
+      }
+    }
+  ])");
+  const std::string xml =
+      "<tool_call>\n<function=implicit_struct>\n"
+      "<parameter=note>\nhello\n</parameter>\n"
+      "<parameter=addl_obj>\n{\"a\":1}\n</parameter>\n"
+      "<parameter=min_arr>\n[10,20]\n</parameter>\n"
+      "<parameter=req_only>\n{\"k\":true}\n</parameter>\n"
+      "</function>\n</tool_call>\n"
+      "<tool_call>\n<function=composed>\n"
+      "<parameter=limit>\n42\n</parameter>\n"
+      "<parameter=flag>\nfalse\n</parameter>\n"
+      "<parameter=meta>\n{\"k\":\"ok\"}\n</parameter>\n"
+      "<parameter=query>\n123\n</parameter>\n"
+      "</function>\n</tool_call>";
+  ExpectAllChunkings(xml, schemas);
+
+  // Also assert the stream completes both calls without stopping.
+  loom_serve_text_tool_stream_t stream;
+  loom_serve_text_tool_stream_initialize(host_allocator_, &stream);
+  std::vector<std::string> deltas;
+  for (size_t fed = 1; fed <= xml.size(); fed += 3) {
+    IREE_ASSERT_OK(loom_serve_text_tool_stream_update(
+        &stream, schemas, iree_make_string_view(xml.data(), fed), 0, 1,
+        CollectDelta, &deltas));
+  }
+  IREE_ASSERT_OK(loom_serve_text_tool_stream_update(
+      &stream, schemas, iree_make_string_view(xml.data(), xml.size()), 0, 1,
+      CollectDelta, &deltas));
+  EXPECT_FALSE(stream.stopped);
+  ASSERT_EQ(loom_serve_text_tool_stream_count(&stream), 2u);
+  EXPECT_EQ(
+      std::string(loom_serve_text_tool_stream_arguments(&stream, 0).data,
+                  loom_serve_text_tool_stream_arguments(&stream, 0).size),
+      R"({"note":"hello","addl_obj":{"a":1},"min_arr":[10,20],"req_only":{"k":true}})");
+  EXPECT_EQ(
+      std::string(loom_serve_text_tool_stream_arguments(&stream, 1).data,
+                  loom_serve_text_tool_stream_arguments(&stream, 1).size),
+      R"({"limit":42,"flag":false,"meta":{"k":"ok"},"query":"123"})");
+  loom_serve_text_tool_stream_deinitialize(&stream);
 }
 
 }  // namespace

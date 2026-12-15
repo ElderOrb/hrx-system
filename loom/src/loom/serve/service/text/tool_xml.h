@@ -72,7 +72,9 @@ typedef struct loom_serve_text_tool_stream_t {
   iree_host_size_t origin;
   // Tool-text bytes consumed by the grammar, relative to origin.
   iree_host_size_t position;
-  // Parameter properties of the open call, borrowed from the request body.
+  // Tool parameters root schema and properties of the open call, borrowed from
+  // the request body.
+  iree_string_view_t parameters;
   iree_string_view_t properties;
   // Parameters completed in the open call.
   iree_host_size_t parameter_count;

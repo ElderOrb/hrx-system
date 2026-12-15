@@ -558,6 +558,94 @@ loom_cc_test(
 )
 
 loom_cc_library(
+    name = "vocab_mask",
+    srcs = ["vocab_mask.c"],
+    hdrs = ["vocab_mask.h"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:unicode",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tokenizer:byte_level_tables",
+        "//runtime/src/iree/tokenizer/decoder:byte_fallback",
+        "//runtime/src/iree/tokenizer/vocab",
+    ],
+)
+
+loom_cc_test(
+    name = "vocab_mask_test",
+    srcs = ["vocab_mask_test.cc"],
+    deps = [
+        ":vocab_mask",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tokenizer:byte_level_tables",
+        "//runtime/src/iree/tokenizer/decoder:byte_level",
+        "//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
+        "//runtime/src/iree/tokenizer/model:bpe",
+        "//runtime/src/iree/tokenizer/vocab:vocab_builder",
+    ],
+)
+
+loom_cc_library(
+    name = "grammar",
+    srcs = ["grammar.c"],
+    hdrs = ["grammar.h"],
+    deps = [
+        ":vocab_mask",
+        "//runtime/src/iree/base",
+    ],
+)
+
+loom_cc_test(
+    name = "grammar_test",
+    srcs = ["grammar_test.cc"],
+    deps = [
+        ":grammar",
+        ":json_schema",
+        ":tool_xml",
+        ":vocab_mask",
+        "//loom/src/loom/runtime/program",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/base/internal:unicode",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tokenizer:byte_level_tables",
+        "//runtime/src/iree/tokenizer/decoder:byte_level",
+        "//runtime/src/iree/tokenizer/model:bpe",
+        "//runtime/src/iree/tokenizer/vocab:vocab_builder",
+        "//runtime/src/iree/vm",
+    ],
+)
+
+loom_cc_library(
+    name = "json_schema",
+    srcs = ["json_schema.c"],
+    hdrs = ["json_schema.h"],
+    deps = [
+        ":grammar",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/base/internal:unicode",
+    ],
+)
+
+loom_cc_test(
+    name = "json_schema_test",
+    srcs = ["json_schema_test.cc"],
+    deps = [
+        ":grammar",
+        ":json_schema",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
     name = "chat",
     srcs = [
         "chat.c",

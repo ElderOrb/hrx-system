@@ -95,6 +95,8 @@ typedef struct loom_serve_text_tool_xml_field_t {
   iree_string_view_t value;
   // JSON type supplied by the parser, never inferred from a stripped value.
   iree_json_value_type_t type;
+  // Whether the field was found in the object.
+  bool found;
   // Reusable decoding storage for JSON-escaped field names.
   iree_string_builder_t* scratch;
 } loom_serve_text_tool_xml_field_t;
@@ -113,6 +115,7 @@ static iree_status_t loom_serve_text_tool_xml_field_visit(
   if (iree_string_view_equal(key, field->name)) {
     field->value = value;
     field->type = type;
+    field->found = true;
     return iree_status_from_code(IREE_STATUS_CANCELLED);
   }
   return iree_ok_status();
@@ -139,9 +142,115 @@ enum loom_serve_text_tool_xml_hint_bits_e {
   LOOM_SERVE_TEXT_TOOL_XML_HINT_JSON = 1u << 2,
 };
 
+#define LOOM_SERVE_TEXT_TOOL_XML_HINT_MAX_DEPTH 16u
+#define LOOM_SERVE_TEXT_TOOL_XML_HINT_MAX_BUDGET 256u
+
+static void loom_serve_text_tool_xml_hint_from_json_type(
+    iree_json_value_type_t type, uint32_t* hints) {
+  if (type == IREE_JSON_VALUE_TYPE_STRING) {
+    *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_STRING;
+  } else if (type == IREE_JSON_VALUE_TYPE_NULL) {
+    *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_NULL;
+  } else {
+    *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_JSON;
+  }
+}
+
+static iree_status_t loom_serve_text_tool_xml_enum_hint_visit(
+    void* user_data, iree_host_size_t index, iree_json_value_type_t type,
+    iree_string_view_t value) {
+  (void)index;
+  (void)value;
+  loom_serve_text_tool_xml_hint_from_json_type(type, (uint32_t*)user_data);
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_text_tool_xml_resolve_ref(
+    iree_string_view_t root_parameters, iree_string_view_t ref_raw,
+    iree_string_builder_t* scratch, loom_serve_text_tool_xml_field_t* out_def) {
+  *out_def = (loom_serve_text_tool_xml_field_t){0};
+  if (!root_parameters.size || !ref_raw.size) return iree_ok_status();
+
+  iree_string_builder_t unesc;
+  iree_string_builder_t ptr;
+  iree_string_builder_initialize(scratch->allocator, &unesc);
+  iree_string_builder_initialize(scratch->allocator, &ptr);
+  iree_status_t status = iree_ok_status();
+  iree_string_view_t ref_str = ref_raw;
+  if (iree_string_view_find_char(ref_raw, '\\', 0) != IREE_STRING_VIEW_NPOS) {
+    char* buf = NULL;
+    iree_host_size_t cap = 0;
+    status = iree_string_builder_reserve_for_append(&unesc, ref_raw.size, &buf,
+                                                    &cap);
+    if (iree_status_is_ok(status)) {
+      iree_host_size_t len = 0;
+      iree_status_t ustatus =
+          iree_json_unescape_string(ref_raw, cap, buf, &len);
+      if (iree_status_is_ok(ustatus)) {
+        iree_string_builder_commit_append(&unesc, len);
+        ref_str = iree_string_builder_view(&unesc);
+      } else {
+        iree_status_ignore(ustatus);
+        ref_str = iree_string_view_empty();
+      }
+    }
+  }
+
+  iree_string_view_t container_key = iree_string_view_empty();
+  if (iree_status_is_ok(status)) {
+    if (iree_string_view_consume_prefix(&ref_str, IREE_SV("#/$defs/"))) {
+      container_key = IREE_SV("$defs");
+    } else if (iree_string_view_consume_prefix(&ref_str,
+                                               IREE_SV("#/definitions/"))) {
+      container_key = IREE_SV("definitions");
+    }
+  }
+
+  if (iree_status_is_ok(status) && container_key.size && ref_str.size) {
+    for (iree_host_size_t i = 0; i < ref_str.size && iree_status_is_ok(status);
+         ++i) {
+      if (ref_str.data[i] == '~' && i + 1 < ref_str.size &&
+          (ref_str.data[i + 1] == '0' || ref_str.data[i + 1] == '1')) {
+        const char ch = ref_str.data[i + 1] == '1' ? '/' : '~';
+        status = iree_string_builder_append_string(
+            &ptr, iree_make_string_view(&ch, 1));
+        ++i;
+      } else {
+        status = iree_string_builder_append_string(
+            &ptr, iree_make_string_view(&ref_str.data[i], 1));
+      }
+    }
+    if (iree_status_is_ok(status)) {
+      loom_serve_text_tool_xml_field_t container;
+      iree_status_t cstatus = loom_serve_text_tool_xml_field(
+          root_parameters, container_key, scratch, &container);
+      if (!iree_status_is_ok(cstatus)) {
+        iree_status_ignore(cstatus);
+      } else if (container.found &&
+                 container.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+        iree_status_t dstatus = loom_serve_text_tool_xml_field(
+            container.value, iree_string_builder_view(&ptr), scratch, out_def);
+        if (!iree_status_is_ok(dstatus)) {
+          iree_status_ignore(dstatus);
+          *out_def = (loom_serve_text_tool_xml_field_t){0};
+        }
+      }
+    }
+  }
+
+  iree_string_builder_deinitialize(&ptr);
+  iree_string_builder_deinitialize(&unesc);
+  return status;
+}
+
 static iree_status_t loom_serve_text_tool_xml_hints(
-    iree_json_value_type_t type, iree_string_view_t schema,
-    iree_string_builder_t* scratch, uint32_t* hints) {
+    iree_string_view_t root_parameters, iree_json_value_type_t type,
+    iree_string_view_t schema, iree_string_builder_t* scratch, uint32_t depth,
+    uint32_t* budget, uint32_t* hints) {
+  if (depth > LOOM_SERVE_TEXT_TOOL_XML_HINT_MAX_DEPTH || *budget == 0u) {
+    return iree_ok_status();
+  }
+  --(*budget);
   if (type == IREE_JSON_VALUE_TYPE_STRING) {
     if (iree_string_view_equal(schema, IREE_SV("string"))) {
       *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_STRING;
@@ -155,21 +264,113 @@ static iree_status_t loom_serve_text_tool_xml_hints(
       *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_JSON;
     }
   } else if (type == IREE_JSON_VALUE_TYPE_OBJECT) {
-    const iree_string_view_t keys[] = {IREE_SVL("type"), IREE_SVL("anyOf"),
-                                       IREE_SVL("oneOf")};
-    iree_status_t status = iree_ok_status();
-    for (iree_host_size_t i = 0;
-         i < IREE_ARRAYSIZE(keys) && iree_status_is_ok(status); ++i) {
-      loom_serve_text_tool_xml_field_t child;
-      uint32_t child_hints = 0;
-      status = loom_serve_text_tool_xml_field(schema, keys[i], scratch, &child);
-      if (iree_status_is_ok(status)) {
-        status = loom_serve_text_tool_xml_hints(child.type, child.value,
-                                                scratch, &child_hints);
+    // OpenAPI 3.0 nullable: true always adds HINT_NULL.
+    loom_serve_text_tool_xml_field_t nullable_field;
+    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+        schema, IREE_SV("nullable"), scratch, &nullable_field));
+    if (nullable_field.found &&
+        nullable_field.type == IREE_JSON_VALUE_TYPE_TRUE) {
+      *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_NULL;
+    }
+
+    // Resolve local $ref (#/$defs/... or #/definitions/...).
+    uint32_t child_hints = 0;
+    loom_serve_text_tool_xml_field_t ref_field;
+    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+        schema, IREE_SV("$ref"), scratch, &ref_field));
+    if (ref_field.found && ref_field.type == IREE_JSON_VALUE_TYPE_STRING) {
+      loom_serve_text_tool_xml_field_t target;
+      IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_resolve_ref(
+          root_parameters, ref_field.value, scratch, &target));
+      if (target.found && target.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+        IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_hints(
+            root_parameters, target.type, target.value, scratch, depth + 1,
+            budget, &child_hints));
       }
       *hints |= child_hints;
-      if (child_hints) {
-        break;
+    }
+
+    // Inspect explicit type / anyOf / oneOf / allOf.
+    const iree_string_view_t keys[] = {IREE_SVL("type"), IREE_SVL("anyOf"),
+                                       IREE_SVL("oneOf"), IREE_SVL("allOf")};
+    iree_status_t status = iree_ok_status();
+    for (iree_host_size_t i = 0;
+         i < IREE_ARRAYSIZE(keys) && !child_hints && iree_status_is_ok(status);
+         ++i) {
+      loom_serve_text_tool_xml_field_t child;
+      status = loom_serve_text_tool_xml_field(schema, keys[i], scratch, &child);
+      if (iree_status_is_ok(status) && child.found) {
+        const bool valid_container =
+            (i == 0) ? (child.type == IREE_JSON_VALUE_TYPE_STRING ||
+                        child.type == IREE_JSON_VALUE_TYPE_ARRAY)
+                     : (child.type == IREE_JSON_VALUE_TYPE_ARRAY);
+        if (valid_container) {
+          status = loom_serve_text_tool_xml_hints(root_parameters, child.type,
+                                                  child.value, scratch,
+                                                  depth + 1, budget,
+                                                  &child_hints);
+        }
+      }
+      *hints |= child_hints;
+    }
+
+    // Fallback: const / enum value types.
+    if (iree_status_is_ok(status) && !child_hints) {
+      loom_serve_text_tool_xml_field_t const_field;
+      status = loom_serve_text_tool_xml_field(schema, IREE_SV("const"), scratch,
+                                              &const_field);
+      if (iree_status_is_ok(status) && const_field.found) {
+        loom_serve_text_tool_xml_hint_from_json_type(const_field.type,
+                                                     &child_hints);
+        *hints |= child_hints;
+      }
+    }
+    if (iree_status_is_ok(status) && !child_hints) {
+      loom_serve_text_tool_xml_field_t enum_field;
+      status = loom_serve_text_tool_xml_field(schema, IREE_SV("enum"), scratch,
+                                              &enum_field);
+      if (iree_status_is_ok(status) && enum_field.found &&
+          enum_field.type == IREE_JSON_VALUE_TYPE_ARRAY) {
+        iree_status_t estatus = iree_json_enumerate_array_typed(
+            enum_field.value, loom_serve_text_tool_xml_enum_hint_visit,
+            &child_hints);
+        if (!iree_status_is_ok(estatus)) {
+          iree_status_ignore(estatus);
+        } else {
+          *hints |= child_hints;
+        }
+      }
+    }
+
+    // Fallback: implicit object/array structure (matching json_schema.c).
+    if (iree_status_is_ok(status) && !child_hints) {
+      struct {
+        iree_string_view_t key;
+        uint32_t valid_type_mask;
+      } const structural[] = {
+          {IREE_SVL("properties"), 1u << IREE_JSON_VALUE_TYPE_OBJECT},
+          {IREE_SVL("required"), 1u << IREE_JSON_VALUE_TYPE_ARRAY},
+          {IREE_SVL("additionalProperties"),
+           (1u << IREE_JSON_VALUE_TYPE_OBJECT) |
+               (1u << IREE_JSON_VALUE_TYPE_TRUE) |
+               (1u << IREE_JSON_VALUE_TYPE_FALSE)},
+          {IREE_SVL("items"), (1u << IREE_JSON_VALUE_TYPE_OBJECT) |
+                                  (1u << IREE_JSON_VALUE_TYPE_TRUE) |
+                                  (1u << IREE_JSON_VALUE_TYPE_FALSE)},
+          {IREE_SVL("prefixItems"), 1u << IREE_JSON_VALUE_TYPE_ARRAY},
+          {IREE_SVL("minItems"), 1u << IREE_JSON_VALUE_TYPE_NUMBER},
+          {IREE_SVL("maxItems"), 1u << IREE_JSON_VALUE_TYPE_NUMBER},
+      };
+      for (iree_host_size_t i = 0;
+           i < IREE_ARRAYSIZE(structural) && iree_status_is_ok(status); ++i) {
+        loom_serve_text_tool_xml_field_t f;
+        status = loom_serve_text_tool_xml_field(schema, structural[i].key,
+                                                scratch, &f);
+        if (iree_status_is_ok(status) && f.found && (uint32_t)f.type < 32u &&
+            ((1u << (uint32_t)f.type) & structural[i].valid_type_mask) != 0u) {
+          *hints |= LOOM_SERVE_TEXT_TOOL_XML_HINT_JSON;
+          return iree_ok_status();
+        }
       }
     }
     return status;
@@ -177,14 +378,15 @@ static iree_status_t loom_serve_text_tool_xml_hints(
     iree_string_view_t cursor =
         iree_string_view_substr(schema, 1, schema.size - 2);
     iree_status_t status = iree_json_consume_insignificant(&cursor);
-    while (iree_status_is_ok(status) && cursor.size) {
+    while (iree_status_is_ok(status) && cursor.size && *budget > 0u) {
       const iree_json_value_type_t child_type =
           iree_json_infer_value_type(cursor.data[0]);
       iree_string_view_t child = iree_string_view_empty();
       status = iree_json_consume_value(&cursor, &child);
       if (iree_status_is_ok(status)) {
-        status =
-            loom_serve_text_tool_xml_hints(child_type, child, scratch, hints);
+        status = loom_serve_text_tool_xml_hints(root_parameters, child_type,
+                                                child, scratch, depth + 1,
+                                                budget, hints);
       }
       if (iree_status_is_ok(status)) {
         status = iree_json_consume_insignificant(&cursor);
@@ -201,18 +403,114 @@ static iree_status_t loom_serve_text_tool_xml_hints(
   return iree_ok_status();
 }
 
-static iree_status_t loom_serve_text_tool_xml_parameter_value(
-    iree_string_view_t properties, iree_string_view_t name,
-    iree_string_view_t value, iree_string_builder_t* key_scratch,
-    iree_string_builder_t* arguments) {
-  loom_serve_text_tool_xml_field_t property;
-  IREE_RETURN_IF_ERROR(
-      loom_serve_text_tool_xml_field(properties, name, key_scratch, &property));
-  uint32_t hints = 0;
-  if (property.type == IREE_JSON_VALUE_TYPE_OBJECT) {
-    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_hints(
-        property.type, property.value, key_scratch, &hints));
+static iree_status_t loom_serve_text_tool_xml_composed_property_hints(
+    iree_string_view_t root_parameters, iree_string_view_t schema,
+    iree_string_view_t name, bool check_direct_properties,
+    iree_string_builder_t* scratch, uint32_t depth, uint32_t* budget,
+    uint32_t* hints) {
+  if (!schema.size || depth > LOOM_SERVE_TEXT_TOOL_XML_HINT_MAX_DEPTH ||
+      *budget == 0u) {
+    return iree_ok_status();
   }
+  --(*budget);
+
+  if (check_direct_properties) {
+    loom_serve_text_tool_xml_field_t props_field;
+    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+        schema, IREE_SV("properties"), scratch, &props_field));
+    if (props_field.found &&
+        props_field.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+      loom_serve_text_tool_xml_field_t property;
+      IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+          props_field.value, name, scratch, &property));
+      if (property.found && property.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+        IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_hints(
+            root_parameters, property.type, property.value, scratch, depth + 1,
+            budget, hints));
+      }
+    }
+  }
+
+  loom_serve_text_tool_xml_field_t ref_field;
+  IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+      schema, IREE_SV("$ref"), scratch, &ref_field));
+  if (ref_field.found && ref_field.type == IREE_JSON_VALUE_TYPE_STRING) {
+    loom_serve_text_tool_xml_field_t target;
+    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_resolve_ref(
+        root_parameters, ref_field.value, scratch, &target));
+    if (target.found && target.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+      IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_composed_property_hints(
+          root_parameters, target.value, name, /*check_direct_properties=*/true,
+          scratch, depth + 1, budget, hints));
+    }
+  }
+
+  loom_serve_text_tool_xml_field_t allof_field;
+  IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
+      schema, IREE_SV("allOf"), scratch, &allof_field));
+  if (allof_field.found && allof_field.type == IREE_JSON_VALUE_TYPE_ARRAY &&
+      allof_field.value.size >= 2) {
+    iree_string_view_t cursor = iree_string_view_substr(
+        allof_field.value, 1, allof_field.value.size - 2);
+    iree_status_t status = iree_json_consume_insignificant(&cursor);
+    while (iree_status_is_ok(status) && cursor.size && *budget > 0u) {
+      const iree_json_value_type_t child_type =
+          iree_json_infer_value_type(cursor.data[0]);
+      iree_string_view_t child = iree_string_view_empty();
+      status = iree_json_consume_value(&cursor, &child);
+      if (iree_status_is_ok(status) &&
+          child_type == IREE_JSON_VALUE_TYPE_OBJECT) {
+        status = loom_serve_text_tool_xml_composed_property_hints(
+            root_parameters, child, name, /*check_direct_properties=*/true,
+            scratch, depth + 1, budget, hints);
+      }
+      if (iree_status_is_ok(status)) {
+        status = iree_json_consume_insignificant(&cursor);
+      }
+      if (!iree_string_view_consume_prefix_char(&cursor, ',')) {
+        break;
+      }
+      if (iree_status_is_ok(status)) {
+        status = iree_json_consume_insignificant(&cursor);
+      }
+    }
+    return status;
+  }
+
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_text_tool_xml_parameter_hints(
+    iree_string_view_t parameters, iree_string_view_t properties,
+    iree_string_view_t name, iree_string_builder_t* scratch,
+    uint32_t* out_hints) {
+  *out_hints = 0;
+  uint32_t budget = LOOM_SERVE_TEXT_TOOL_XML_HINT_MAX_BUDGET;
+  if (properties.size) {
+    loom_serve_text_tool_xml_field_t property;
+    IREE_RETURN_IF_ERROR(
+        loom_serve_text_tool_xml_field(properties, name, scratch, &property));
+    if (property.found && property.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+      IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_hints(
+          parameters, property.type, property.value, scratch, 0, &budget,
+          out_hints));
+    }
+  }
+  if (!parameters.size) return iree_ok_status();
+  // Resolve root $ref and allOf branches (merging hints if |name| appears in
+  // multiple branches or is declared only under root $ref / allOf).
+  return loom_serve_text_tool_xml_composed_property_hints(
+      parameters, parameters, name, /*check_direct_properties=*/false, scratch,
+      0, &budget, out_hints);
+}
+
+static iree_status_t loom_serve_text_tool_xml_parameter_value(
+    iree_string_view_t parameters, iree_string_view_t properties,
+    iree_string_view_t name, iree_string_view_t value,
+    iree_string_builder_t* key_scratch, iree_string_builder_t* arguments) {
+  uint32_t hints = 0;
+  IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_parameter_hints(
+      parameters, properties, name, key_scratch, &hints));
   const iree_string_view_t trimmed = iree_string_view_trim(value);
   if (iree_any_bit_set(hints, LOOM_SERVE_TEXT_TOOL_XML_HINT_NULL) &&
       iree_string_view_equal(trimmed, IREE_SV("null"))) {
@@ -246,13 +544,15 @@ static iree_status_t loom_serve_text_tool_xml_parameters_parse(
   IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(arguments, "{"));
   iree_string_builder_t key_scratch;
   iree_string_builder_initialize(arguments->allocator, &key_scratch);
+  iree_string_view_t parameters = iree_string_view_empty();
   iree_string_view_t properties = iree_string_view_empty();
   iree_status_t status = iree_ok_status();
   if (tool) {
+    parameters = tool->parameters;
     loom_serve_text_tool_xml_field_t field;
     status = loom_serve_text_tool_xml_field(
         tool->parameters, IREE_SV("properties"), &key_scratch, &field);
-    if (field.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+    if (field.found && field.type == IREE_JSON_VALUE_TYPE_OBJECT) {
       properties = field.value;
     }
   }
@@ -299,7 +599,7 @@ static iree_status_t loom_serve_text_tool_xml_parameters_parse(
       }
       if (iree_status_is_ok(status)) {
         status = loom_serve_text_tool_xml_parameter_value(
-            properties, name, value, &key_scratch, arguments);
+            parameters, properties, name, value, &key_scratch, arguments);
       }
       if (iree_status_is_ok(status)) {
         ++count;
@@ -598,6 +898,7 @@ void loom_serve_text_tool_stream_reset(loom_serve_text_tool_stream_t* stream) {
   stream->state = LOOM_SERVE_TEXT_TOOL_STREAM_OUTSIDE;
   stream->origin = 0;
   stream->position = 0;
+  stream->parameters = iree_string_view_empty();
   stream->properties = iree_string_view_empty();
   stream->parameter_count = 0;
   stream->call_count = 0;
@@ -759,14 +1060,10 @@ static iree_status_t loom_serve_text_tool_stream_open_parameter(
   // values it always quotes.
   const iree_string_view_t name =
       iree_string_view_substr(text, name_begin, name_length);
-  loom_serve_text_tool_xml_field_t property;
-  IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
-      stream->properties, name, &stream->key_scratch, &property));
   uint32_t hints = 0;
-  if (property.type == IREE_JSON_VALUE_TYPE_OBJECT) {
-    IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_hints(
-        property.type, property.value, &stream->key_scratch, &hints));
-  }
+  IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_parameter_hints(
+      stream->parameters, stream->properties, name, &stream->key_scratch,
+      &hints));
   stream->streams =
       !iree_any_bit_set(hints, LOOM_SERVE_TEXT_TOOL_XML_HINT_NULL) &&
       (!iree_any_bit_set(hints, LOOM_SERVE_TEXT_TOOL_XML_HINT_JSON) ||
@@ -803,7 +1100,8 @@ static iree_status_t loom_serve_text_tool_stream_close_parameter(
   }
   if (iree_status_is_ok(status)) {
     status = loom_serve_text_tool_xml_parameter_value(
-        stream->properties, name, value, &stream->key_scratch, &piece);
+        stream->parameters, stream->properties, name, value,
+        &stream->key_scratch, &piece);
   }
   if (iree_status_is_ok(status)) {
     const iree_string_view_t rendered = iree_string_builder_view(&piece);
@@ -812,7 +1110,7 @@ static iree_status_t loom_serve_text_tool_stream_close_parameter(
     const iree_string_view_t published = iree_string_view_substr(
         arguments, arguments.size - stream->piece_published,
         stream->piece_published);
-    if (!iree_string_view_starts_with(rendered, published)) {
+    if (published.size && !iree_string_view_starts_with(rendered, published)) {
       // Never expected. The caller's final check fails the request rather
       // than letting a client assemble arguments that differ from the parse.
       stream->stopped = true;
@@ -955,13 +1253,15 @@ static iree_status_t loom_serve_text_tool_stream_advance(
             iree_string_view_substr(text, name_begin, close - name_begin);
         const loom_serve_text_chat_tool_t* tool =
             loom_serve_text_tool_schemas_find(&stream->schemas, name);
+        stream->parameters = iree_string_view_empty();
         stream->properties = iree_string_view_empty();
         if (tool) {
+          stream->parameters = tool->parameters;
           loom_serve_text_tool_xml_field_t field;
           IREE_RETURN_IF_ERROR(loom_serve_text_tool_xml_field(
               tool->parameters, IREE_SV("properties"), &stream->key_scratch,
               &field));
-          if (field.type == IREE_JSON_VALUE_TYPE_OBJECT) {
+          if (field.found && field.type == IREE_JSON_VALUE_TYPE_OBJECT) {
             stream->properties = field.value;
           }
         }
