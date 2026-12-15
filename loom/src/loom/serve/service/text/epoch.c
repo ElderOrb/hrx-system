@@ -101,6 +101,9 @@ static iree_host_size_t loom_serve_text_epoch_prepare_continuation(
   for (iree_host_size_t i = 0; i < count; ++i) {
     const loom_serve_text_span_t* span = &spans[i];
     const loom_serve_text_epoch_row_t* row = &rows[i];
+    if (row->constrained) {
+      continue;
+    }
     const iree_host_size_t remaining_output = row->output_count;
     const iree_host_size_t remaining_input =
         row->input_count ? row->input_count - span->token_count : 0;
@@ -274,7 +277,7 @@ iree_status_t loom_serve_text_epoch_submit(
         out_frontier);
   }
   const loom_serve_text_span_t* span = &epoch->spans[epoch->cursor];
-  if (span->media) {
+  if (span->media || span->logit_mask) {
     return loom_serve_text_model_submit_epoch(model, 1, span, NULL, NULL, NULL,
                                               out_frontier);
   }
@@ -295,7 +298,7 @@ iree_status_t loom_serve_text_epoch_complete(
     return loom_serve_text_model_complete_epoch(model, epoch->results);
   }
   const loom_serve_text_span_t* span = &epoch->spans[epoch->cursor];
-  if (span->media) {
+  if (span->media || span->logit_mask) {
     IREE_RETURN_IF_ERROR(loom_serve_text_model_complete_epoch(
         model, &epoch->results[epoch->cursor]));
     ++epoch->cursor;
@@ -375,7 +378,7 @@ loom_serve_text_npu_eligibility_t loom_serve_text_classify_npu_epoch(
       (epoch->output_limits && epoch->output_limits[0] != 0)) {
     return LOOM_NPU_BYPASS_SPECULATIVE;
   }
-  if (!epoch->prefill[0] || span->media != NULL) {
+  if (!epoch->prefill[0] || span->media != NULL || span->logit_mask != NULL) {
     return LOOM_NPU_BYPASS_MIXED;
   }
   if ((continuation && continuation->span_count > 0) ||

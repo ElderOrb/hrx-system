@@ -36,7 +36,8 @@ static iree_status_t loom_serve_text_tool_schemas_parse_entry(
   }
   loom_serve_text_chat_field_t function[] = {
       {"name", LOOM_SERVE_TEXT_CHAT_ANY},
-      {"parameters", LOOM_SERVE_TEXT_CHAT_ANY}};
+      {"parameters", LOOM_SERVE_TEXT_CHAT_ANY},
+      {"strict", LOOM_SERVE_TEXT_CHAT_ANY}};
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_fields_read(
       fields[1].value, IREE_ARRAYSIZE(function), function,
       LOOM_SERVE_TEXT_CHAT_FIELDS_IGNORE_UNKNOWN));
@@ -50,12 +51,24 @@ static iree_status_t loom_serve_text_tool_schemas_parse_entry(
         schemas->host_allocator, required_capacity, sizeof(*schemas->values),
         &schemas->capacity, (void**)&schemas->values));
   }
+  const bool strict_present = function[2].value.data != NULL;
+  const bool strict_valid_type =
+      function[2].type == IREE_JSON_VALUE_TYPE_TRUE ||
+      function[2].type == IREE_JSON_VALUE_TYPE_FALSE ||
+      function[2].type == IREE_JSON_VALUE_TYPE_NULL;
+  const bool params_present = function[1].value.data != NULL;
+  const bool params_valid_type =
+      function[1].type == IREE_JSON_VALUE_TYPE_OBJECT ||
+      function[1].type == IREE_JSON_VALUE_TYPE_NULL;
   loom_serve_text_chat_tool_t* tool = &schemas->values[schemas->count++];
   *tool = (loom_serve_text_chat_tool_t){
       .name = function[0].value,
       .parameters = function[1].type == IREE_JSON_VALUE_TYPE_OBJECT
                         ? function[1].value
-                        : iree_string_view_empty()};
+                        : iree_string_view_empty(),
+      .strict = strict_present && function[2].type == IREE_JSON_VALUE_TYPE_TRUE,
+      .strict_invalid = strict_present && !strict_valid_type,
+      .parameters_invalid = params_present && !params_valid_type};
   if (iree_string_view_find_char(tool->name, '\\', 0) !=
       IREE_STRING_VIEW_NPOS) {
     IREE_RETURN_IF_ERROR(iree_allocator_malloc(

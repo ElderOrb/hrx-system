@@ -245,6 +245,27 @@ iree_status_t loom_runtime_program_compile_service_cached(
       additional_roots, NULL, host_allocator, out_module);
 }
 
+iree_status_t loom_runtime_program_has_service_role_cached(
+    const loom_runtime_jit_t* jit, const loom_runtime_sources_t* sources,
+    iree_string_view_t source_path, iree_string_view_t role,
+    iree_allocator_t host_allocator, bool* out_found) {
+  *out_found = false;
+  if (!jit || !sources || !role.size) {
+    return iree_ok_status();
+  }
+  iree_string_view_t* names = NULL;
+  if (sources->card) {
+    IREE_RETURN_IF_ERROR(loom_runtime_program_service_names(
+        loom_model_card_selection(sources->card), sources->component, 1, &role,
+        host_allocator, &names));
+  }
+  const iree_string_view_t symbol = names ? names[0] : role;
+  iree_status_t status = loom_runtime_jit_has_vm_symbol(
+      jit, sources, source_path, symbol, host_allocator, out_found);
+  iree_allocator_free(host_allocator, names);
+  return status;
+}
+
 iree_status_t loom_runtime_program_link_service(
     iree_vm_module_t* module, loom_model_card_t* card,
     const loom_model_component_t* component, iree_vm_module_span_t libraries,

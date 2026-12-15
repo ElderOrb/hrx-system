@@ -798,8 +798,19 @@ static iree_status_t loom_serve_text_admit_request(
     }
     loom_serve_text_prefix_cache_touch(&service->prefixes, hit);
   }
+  const bool has_grammar = pending->grammar_state != NULL;
   iree_status_t status = loom_serve_text_pending_queue_admit(
       &service->pending, &service->cache, service->name);
+  if (iree_status_is_ok(status) && (has_grammar || promoted_pinned)) {
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    if (has_grammar) {
+      ++service->agentic.grammar_requests;
+    }
+    if (promoted_pinned) {
+      ++service->agentic.cache_breakpoints;
+    }
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
+  }
   loom_serve_text_pending_observe(service);
   if (iree_status_is_ok(status) && promoted_pinned &&
       service->prefix_disk.store &&

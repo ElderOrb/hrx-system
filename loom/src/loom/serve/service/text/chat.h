@@ -168,6 +168,21 @@ typedef struct loom_serve_text_chat_t {
   // Declared tools borrowing the request body, independent of this turn's
   // choice.
   iree_string_view_t tool_schemas;
+  // Optional raw structured-output / tool-choice JSON values borrowing the
+  // request body (type holds iree_json_value_type_t). Captured without
+  // validation during chat_initialize so models without device logit masks
+  // preserve full legacy source pass-through.
+  struct {
+    iree_string_view_t tool_choice;
+    uint8_t tool_choice_type;
+    bool has_tool_choice;
+    iree_string_view_t parallel_tool_calls;
+    uint8_t parallel_tool_calls_type;
+    bool has_parallel_tool_calls;
+    iree_string_view_t response_format;
+    uint8_t response_format_type;
+    bool has_response_format;
+  } structured;
   // Host allocator owning request metadata and image descriptors.
   iree_allocator_t host_allocator;
   // Ordered inspected image occurrences.

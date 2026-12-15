@@ -10,6 +10,7 @@
 #include "loom/serve/service/text/checkpoint_registry.h"
 #include "loom/serve/service/text/consumer.h"
 #include "loom/serve/service/text/context_registry.h"
+#include "loom/serve/service/text/grammar.h"
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/pending_continuation.h"
@@ -41,6 +42,12 @@ typedef struct loom_serve_text_pending_request_t {
   loom_serve_text_input_t input;
   // Owned projected image occurrences, transferred to the admitted session.
   loom_serve_text_media_request_t* media;
+  // Optional compiled constrained-decoding grammar + initial state (compiled
+  // once during TEXT_CPU_WORK_PREPARE and transferred to session at admission;
+  // NULL for unconstrained requests and prefill-only context creation).
+  bool grammar_prepared;
+  loom_serve_text_grammar_program_t* grammar_program;
+  loom_serve_text_grammar_state_t* grammar_state;
   // Exact consumer state protected before producing independent image output.
   loom_serve_text_pending_continuation_t continuation;
   // Owned asynchronous persistent prefix disk read while awaiting cold restore.

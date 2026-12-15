@@ -127,4 +127,47 @@ TEST(ToolSchemasTest, EmptyDeclarationsNeedNoAllocation) {
   loom_serve_text_tool_schemas_deinitialize(&schemas);
 }
 
+TEST(ToolSchemasTest, ParsesStrictAndTracksLegacyMalformedFields) {
+  const std::string declarations =
+      R"([{"type":"function","function":{"name":"strict_fn","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}},
+          {"type":"function","function":{"name":"loose_fn","strict":false,"parameters":{"type":"object"}}},
+          {"type":"function","function":{"name":"default_fn","strict":null,"parameters":null}},
+          {"type":"function","function":{"name":"bad_strict","strict":"yes","parameters":true}}])";
+  loom_serve_text_tool_schemas_t schemas;
+  IREE_ASSERT_OK(loom_serve_text_tool_schemas_initialize(
+      iree_make_string_view(declarations.data(), declarations.size()),
+      iree_allocator_system(), &schemas));
+  ASSERT_EQ(schemas.count, 4u);
+
+  const auto* strict_fn =
+      loom_serve_text_tool_schemas_find(&schemas, IREE_SV("strict_fn"));
+  ASSERT_NE(strict_fn, nullptr);
+  EXPECT_TRUE(strict_fn->strict);
+  EXPECT_FALSE(strict_fn->strict_invalid);
+  EXPECT_FALSE(strict_fn->parameters_invalid);
+
+  const auto* loose_fn =
+      loom_serve_text_tool_schemas_find(&schemas, IREE_SV("loose_fn"));
+  ASSERT_NE(loose_fn, nullptr);
+  EXPECT_FALSE(loose_fn->strict);
+  EXPECT_FALSE(loose_fn->strict_invalid);
+  EXPECT_FALSE(loose_fn->parameters_invalid);
+
+  const auto* default_fn =
+      loom_serve_text_tool_schemas_find(&schemas, IREE_SV("default_fn"));
+  ASSERT_NE(default_fn, nullptr);
+  EXPECT_FALSE(default_fn->strict);
+  EXPECT_FALSE(default_fn->strict_invalid);
+  EXPECT_FALSE(default_fn->parameters_invalid);
+
+  const auto* bad_strict =
+      loom_serve_text_tool_schemas_find(&schemas, IREE_SV("bad_strict"));
+  ASSERT_NE(bad_strict, nullptr);
+  EXPECT_FALSE(bad_strict->strict);
+  EXPECT_TRUE(bad_strict->strict_invalid);
+  EXPECT_TRUE(bad_strict->parameters_invalid);
+
+  loom_serve_text_tool_schemas_deinitialize(&schemas);
+}
+
 }  // namespace

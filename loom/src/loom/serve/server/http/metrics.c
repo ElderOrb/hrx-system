@@ -229,6 +229,106 @@ static iree_status_t loom_serve_http_metrics_prefix_disk_write(
   return iree_ok_status();
 }
 
+#define LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT 4u
+#define LOOM_SERVE_HTTP_METRICS_AGENTIC_INLINE_CAPACITY 32u
+
+static const loom_serve_http_metrics_prefix_disk_metric_t
+    metrics_agentic_fields[LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT] = {
+        {"grammar_requests", "grammar_requests_total", "counter",
+         "Requests admitted with an active constrained-decoding grammar."},
+        {"grammar_steps", "grammar_steps_total", "counter",
+         "Constrained-decoding grammar logit-mask selection steps executed."},
+        {"contexts_active", "contexts_active", "gauge",
+         "Named composable contexts currently registered on this model."},
+        {"cache_breakpoints", "cache_breakpoints_total", "counter",
+         "Explicit cache_control prefix breakpoints captured or promoted."},
+};
+
+typedef struct loom_serve_http_metrics_agentic_entry_t {
+  const loom_serve_registered_model_t* model;
+  uint64_t values[LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT];
+} loom_serve_http_metrics_agentic_entry_t;
+
+typedef struct loom_serve_http_metrics_agentic_list_t {
+  iree_allocator_t allocator;
+  iree_host_size_t count;
+  iree_host_size_t capacity;
+  loom_serve_http_metrics_agentic_entry_t* entries;
+  loom_serve_http_metrics_agentic_entry_t
+      inline_entries[LOOM_SERVE_HTTP_METRICS_AGENTIC_INLINE_CAPACITY];
+} loom_serve_http_metrics_agentic_list_t;
+
+static iree_status_t loom_serve_http_metrics_agentic_capture(
+    loom_serve_http_metrics_agentic_list_t* list,
+    const loom_serve_registered_model_t* model,
+    const loom_runtime_telemetry_topic_t* topic, const uint64_t* values) {
+  if (!model->service.name.size || strcmp(topic->name, "agentic") != 0 ||
+      topic->version != 1 ||
+      topic->count != LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT) {
+    return iree_ok_status();
+  }
+  for (iree_host_size_t i = 0;
+       i < LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT; ++i) {
+    if (strcmp(topic->fields[i].name,
+               metrics_agentic_fields[i].topic_field) != 0) {
+      return iree_ok_status();
+    }
+  }
+  if (list->count > 0 && list->entries[list->count - 1].model == model) {
+    memcpy(list->entries[list->count - 1].values, values,
+           sizeof(list->entries[0].values));
+    return iree_ok_status();
+  }
+  if (list->count == list->capacity) {
+    if (list->capacity > IREE_HOST_SIZE_MAX / 2) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "agentic metrics model list overflow");
+    }
+    const iree_host_size_t new_capacity = list->capacity * 2;
+    loom_serve_http_metrics_agentic_entry_t* grown = NULL;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+        list->allocator, new_capacity, sizeof(*grown), (void**)&grown));
+    memcpy(grown, list->entries, list->count * sizeof(*grown));
+    if (list->entries != list->inline_entries) {
+      iree_allocator_free(list->allocator, list->entries);
+    }
+    list->entries = grown;
+    list->capacity = new_capacity;
+  }
+  list->entries[list->count].model = model;
+  memcpy(list->entries[list->count].values, values,
+         sizeof(list->entries[0].values));
+  ++list->count;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_serve_http_metrics_agentic_write(
+    const loom_serve_http_metrics_agentic_list_t* list,
+    iree_string_builder_t* output) {
+  if (!list->count) {
+    return iree_ok_status();
+  }
+  for (iree_host_size_t j = 0;
+       j < LOOM_SERVE_HTTP_METRICS_AGENTIC_FIELD_COUNT; ++j) {
+    const loom_serve_http_metrics_prefix_disk_metric_t* field =
+        &metrics_agentic_fields[j];
+    IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+        output,
+        "# HELP loom_serve_model_%s %s\n"
+        "# TYPE loom_serve_model_%s %s\n",
+        field->prometheus_name, field->help, field->prometheus_name,
+        field->type));
+    for (iree_host_size_t i = 0; i < list->count; ++i) {
+      const loom_serve_http_metrics_agentic_entry_t* entry = &list->entries[i];
+      IREE_RETURN_IF_ERROR(loom_serve_http_metrics_sample_begin(
+          output, field->prometheus_name, entry->model, NULL, NULL));
+      IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+          output, "} %" PRIu64 "\n", entry->values[j]));
+    }
+  }
+  return iree_ok_status();
+}
+
 typedef struct loom_serve_http_metrics_extension_t {
   // Borrowed output owned by this scrape.
   iree_string_builder_t* output;
@@ -236,6 +336,8 @@ typedef struct loom_serve_http_metrics_extension_t {
   const loom_serve_registered_model_t* model;
   // Borrowed list collecting active prefix_disk models during this scrape.
   loom_serve_http_metrics_prefix_disk_list_t* prefix_disk;
+  // Borrowed list collecting active agentic metrics during this scrape.
+  loom_serve_http_metrics_agentic_list_t* agentic;
 } loom_serve_http_metrics_extension_t;
 
 static iree_status_t loom_serve_http_metrics_extension_emit(
@@ -248,6 +350,15 @@ static iree_status_t loom_serve_http_metrics_extension_emit(
     if (extension->prefix_disk) {
       return loom_serve_http_metrics_prefix_disk_capture(
           extension->prefix_disk, extension->model, topic, values);
+    }
+    return iree_ok_status();
+  }
+  if (strcmp(topic->name, "agentic") == 0) {
+    // Dedicated loom_serve_model_{grammar_*,contexts_active,cache_breakpoints_total}
+    // families represent this topic without duplicating under observation{_total}.
+    if (extension->agentic) {
+      return loom_serve_http_metrics_agentic_capture(
+          extension->agentic, extension->model, topic, values);
     }
     return iree_ok_status();
   }
@@ -289,6 +400,12 @@ static iree_status_t loom_serve_http_metrics_extensions(
       .capacity = LOOM_SERVE_HTTP_METRICS_PREFIX_DISK_INLINE_CAPACITY,
   };
   prefix_disk.entries = prefix_disk.inline_entries;
+  loom_serve_http_metrics_agentic_list_t agentic = {
+      .allocator = output->allocator,
+      .count = 0,
+      .capacity = LOOM_SERVE_HTTP_METRICS_AGENTIC_INLINE_CAPACITY,
+  };
+  agentic.entries = agentic.inline_entries;
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0;
        i < loom_serve_registry_capacity(registry) && iree_status_is_ok(status);
@@ -300,7 +417,7 @@ static iree_status_t loom_serve_http_metrics_extensions(
       continue;
     }
     loom_serve_http_metrics_extension_t extension = {output, model,
-                                                     &prefix_disk};
+                                                     &prefix_disk, &agentic};
     status = model->service.telemetry.sample(
         model->service.runtime.self,
         (loom_runtime_telemetry_sample_sink_t){
@@ -309,8 +426,14 @@ static iree_status_t loom_serve_http_metrics_extensions(
   if (iree_status_is_ok(status)) {
     status = loom_serve_http_metrics_prefix_disk_write(&prefix_disk, output);
   }
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_http_metrics_agentic_write(&agentic, output);
+  }
   if (prefix_disk.entries != prefix_disk.inline_entries) {
     iree_allocator_free(prefix_disk.allocator, prefix_disk.entries);
+  }
+  if (agentic.entries != agentic.inline_entries) {
+    iree_allocator_free(agentic.allocator, agentic.entries);
   }
   return status;
 }

@@ -227,6 +227,9 @@ iree_status_t loom_serve_text_pending_queue_admit(
   pending->input.token_storage = NULL;
   pending->owned_body = NULL;
   pending->context_create = NULL;
+  pending->grammar_program = NULL;
+  pending->grammar_state = NULL;
+  pending->grammar_prepared = false;
   loom_serve_text_input_deinitialize(&pending->input, queue->host_allocator);
   loom_serve_text_pending_queue_remove(queue, queue->admission.cursor);
   if (!request.name.size ||
@@ -257,6 +260,8 @@ iree_status_t loom_serve_text_pending_queue_admit(
   session->request.chat = request.chat;
   session->request.sequence = request.sequence;
   session->request.media = request.media;
+  session->request.grammar_program = request.grammar_program;
+  session->request.grammar_state = request.grammar_state;
   session->request.phase = LOOM_SERVE_TEXT_REQUEST_PREFILL;
   session->request.input.count = input_count;
   session->request.input.origin = input_origin;

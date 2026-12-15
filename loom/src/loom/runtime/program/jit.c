@@ -1977,3 +1977,95 @@ iree_status_t loom_runtime_jit_compile_vm_cached(
   loom_runtime_host_preparation_end(jit->compilation.host);
   return status;
 }
+
+static bool loom_runtime_jit_index_has_input_export(
+    const loomc_link_index_t* index, iree_string_view_t symbol_name) {
+  if (!index || !symbol_name.size) {
+    return false;
+  }
+  loomc_link_index_symbol_t sym = {0};
+  if (!loomc_link_index_lookup_global(
+          index, loomc_string_view_from_iree(symbol_name), &sym)) {
+    return false;
+  }
+  for (;;) {
+    if (sym.kind == LOOMC_LINK_SYMBOL_KIND_FUNCTION_DEFINITION &&
+        (sym.flags & LOOMC_LINK_SYMBOL_FLAG_PUBLIC) != 0) {
+      loomc_link_index_provider_t provider = {0};
+      if (loomc_link_index_provider_at(index, sym.provider_ordinal,
+                                       &provider) &&
+          provider.role == LOOMC_LINK_PROVIDER_ROLE_INPUT) {
+        return true;
+      }
+    }
+    loomc_link_index_symbol_t next = {0};
+    if (!loomc_link_index_next_global_duplicate(index, &sym, &next)) {
+      return false;
+    }
+    sym = next;
+  }
+}
+
+iree_status_t loom_runtime_jit_has_vm_symbol(
+    const loom_runtime_jit_t* jit, const loom_runtime_sources_t* sources,
+    iree_string_view_t source_path, iree_string_view_t symbol_name,
+    iree_allocator_t host_allocator, bool* out_found) {
+  *out_found = false;
+  if (!jit || !symbol_name.size) {
+    return iree_ok_status();
+  }
+  if (loom_runtime_jit_index_has_input_export(jit->index, symbol_name)) {
+    *out_found = true;
+    return iree_ok_status();
+  }
+  if (!sources || !source_path.size) {
+    return iree_ok_status();
+  }
+  loomc_source_t* source = NULL;
+  iree_status_t open_status =
+      loom_runtime_sources_open(sources, source_path, host_allocator, &source);
+  if (!iree_status_is_ok(open_status)) {
+    iree_status_ignore(open_status);
+    return iree_ok_status();
+  }
+  const loomc_allocator_t ca = loomc_allocator_from_iree(host_allocator);
+  const loomc_context_target_options_t target_options = {
+      .type = LOOMC_STRUCTURE_TYPE_CONTEXT_TARGET_OPTIONS,
+      .target_environment = jit->kernel.environment,
+  };
+  const loomc_context_options_t context_options = {.next = &target_options};
+  loomc_context_t* context = NULL;
+  loomc_link_index_builder_t* builder = NULL;
+  loomc_link_index_t* index = NULL;
+  iree_status_t status = iree_status_from_loomc(
+      loomc_context_create(&context_options, ca, &context));
+  if (iree_status_is_ok(status)) {
+    status = iree_status_from_loomc(
+        loomc_link_index_builder_allocate(context, NULL, ca, &builder));
+  }
+  if (iree_status_is_ok(status)) {
+    const loomc_link_index_source_options_t options = {
+        .provider_name = loomc_source_identifier(source),
+        .role = LOOMC_LINK_PROVIDER_ROLE_INPUT,
+    };
+    status = iree_status_from_loomc(
+        loomc_link_index_builder_add_source(builder, source, &options, NULL));
+  }
+  if (iree_status_is_ok(status)) {
+    loomc_result_t* result = NULL;
+    const loomc_status_t op =
+        loomc_link_index_builder_finish(builder, &index, &result);
+    loomc_result_release(result);
+    if (op == LOOMC_STATUS_OK) {
+      *out_found =
+          loom_runtime_jit_index_has_input_export(index, symbol_name);
+    }
+  } else {
+    iree_status_ignore(status);
+  }
+  loomc_link_index_release(index);
+  loomc_link_index_builder_free(builder);
+  loomc_context_release(context);
+  loomc_source_release(source);
+  return iree_ok_status();
+}

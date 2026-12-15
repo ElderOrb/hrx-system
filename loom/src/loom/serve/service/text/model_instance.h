@@ -7,6 +7,7 @@
 #ifndef LOOM_SERVE_SERVICE_TEXT_MODEL_INSTANCE_H_
 #define LOOM_SERVE_SERVICE_TEXT_MODEL_INSTANCE_H_
 
+#include "iree/base/threading/mutex.h"
 #include "loom/serve/service/text/control.h"
 #include "loom/serve/service/text/media_epoch.h"
 #include "loom/serve/service/text/model.h"
@@ -14,6 +15,7 @@
 #include "loom/serve/service/text/source.h"
 #include "loom/serve/service/text/stages.h"
 #include "loom/serve/service/text/state.h"
+#include "loom/serve/service/text/vocab_mask.h"
 
 enum loom_serve_text_epoch_flag_bits_e {
   TEXT_EPOCH_FLAG_VERIFY = 1u << 0,
@@ -93,6 +95,14 @@ struct loom_serve_text_model_t {
   // Optional model-owned async XDNA2 NPU prefill driver (NULL when offload is
   // off and LOOM_NPU_FORCE_SPLIT_GPU is unset).
   loom_npu_driver_t* npu_driver;
+  // Protects lazy one-time construction of |vocab_index| on first constrained
+  // request (never built at startup or on unconstrained requests).
+  iree_slim_mutex_t vocab_index_mutex;
+  loom_serve_text_vocab_index_t* vocab_index;
+  // Dirty tracking for device logit-mask headers in state.epoch.buffers[1].
+  // Unconstrained epochs perform zero writes and zero transfers while clean.
+  bool logit_mask_dirty;
+  iree_host_size_t logit_mask_dirty_slots;
   // Publication facts retained independently of the submitting caller's plan.
   // One invocation owns the reusable host buffers and a residency pin until
   // successful completion; terminal failure retains them for destruction.

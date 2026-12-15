@@ -105,6 +105,10 @@ typedef struct loom_serve_text_epoch_row_t {
   int32_t token;
   // Prefill-only request (POST /v1/contexts): never selects an output token.
   bool prefill_only;
+  // Constrained-decoding request (active grammar): excludes this row from
+  // speculative drafting and device-fed second-epoch continuation so every
+  // selected token passes through host grammar feedback.
+  bool constrained;
 } loom_serve_text_epoch_row_t;
 
 // One immutable cohort and its completed feedback. The owner retains this

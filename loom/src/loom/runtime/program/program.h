@@ -101,6 +101,14 @@ iree_status_t loom_runtime_program_compile_service_cached(
     iree_host_size_t root_count, const iree_string_view_t* roles,
     iree_string_view_list_t additional_roots, iree_allocator_t host_allocator,
     iree_vm_module_t** out_module);
+// Probes whether the service namespace exports an optional service role
+// (resolved via the card contract when card-backed, or verbatim otherwise)
+// before VM compilation so unmodified models retain identical roots and cache
+// keys.
+iree_status_t loom_runtime_program_has_service_role_cached(
+    const loom_runtime_jit_t* jit, const loom_runtime_sources_t* sources,
+    iree_string_view_t source_path, iree_string_view_t role,
+    iree_allocator_t host_allocator, bool* out_found);
 iree_status_t loom_runtime_program_link_service(
     iree_vm_module_t* module, loom_model_card_t* card,
     const loom_model_component_t* component, iree_vm_module_span_t libraries,

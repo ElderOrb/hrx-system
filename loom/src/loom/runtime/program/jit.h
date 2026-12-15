@@ -244,6 +244,14 @@ iree_status_t loom_runtime_jit_compile_vm_cached(
     const iree_string_view_t* roots, iree_allocator_t host_allocator,
     iree_const_byte_span_t* out_image);
 
+// Probes whether the VM source namespace exports a public function definition
+// named |symbol_name| from an INPUT provider without compiling or mutating the
+// JIT cache. Safe to call concurrently with stage compilation on |jit|.
+iree_status_t loom_runtime_jit_has_vm_symbol(
+    const loom_runtime_jit_t* jit, const loom_runtime_sources_t* sources,
+    iree_string_view_t source_path, iree_string_view_t symbol_name,
+    iree_allocator_t host_allocator, bool* out_found);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

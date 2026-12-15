@@ -1705,7 +1705,10 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"stream_options",
        LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
       {"media_io_kwargs",
-       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL}};
+       LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
+      {"tool_choice", LOOM_SERVE_TEXT_CHAT_ANY},
+      {"parallel_tool_calls", LOOM_SERVE_TEXT_CHAT_ANY},
+      {"response_format", LOOM_SERVE_TEXT_CHAT_ANY}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_request_fields(
@@ -1760,6 +1763,22 @@ static iree_status_t loom_serve_text_chat_request_render(
   }
   history->chat->tool_schemas =
       fields[3].value.data ? fields[3].value : IREE_SV("[]");
+  if (fields[8].value.data) {
+    history->chat->structured.tool_choice = fields[8].value;
+    history->chat->structured.tool_choice_type = (uint8_t)fields[8].type;
+    history->chat->structured.has_tool_choice = true;
+  }
+  if (fields[9].value.data) {
+    history->chat->structured.parallel_tool_calls = fields[9].value;
+    history->chat->structured.parallel_tool_calls_type =
+        (uint8_t)fields[9].type;
+    history->chat->structured.has_parallel_tool_calls = true;
+  }
+  if (fields[10].value.data) {
+    history->chat->structured.response_format = fields[10].value;
+    history->chat->structured.response_format_type = (uint8_t)fields[10].type;
+    history->chat->structured.has_response_format = true;
+  }
   IREE_RETURN_IF_ERROR(iree_json_enumerate_array_typed(
       history->chat->tool_schemas, loom_serve_text_chat_tool_limit,
       &history->tools_cache_control));

@@ -26,6 +26,14 @@ typedef struct loom_serve_text_chat_tool_t {
   iree_string_view_t parameters;
   // Owned name bytes only when JSON decoding required storage.
   char* name_storage;
+  // True when tools[].function.strict is JSON true (defaults to false).
+  bool strict;
+  // True when tools[].function.strict was present with a non-boolean, non-null
+  // JSON value (tolerated by legacy pass-through, rejected in strict mode).
+  bool strict_invalid;
+  // True when tools[].function.parameters was present with a non-object,
+  // non-null JSON value.
+  bool parameters_invalid;
 } loom_serve_text_chat_tool_t;
 
 // Function-envelope index owning descriptors and borrowing caller-owned JSON.

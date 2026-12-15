@@ -471,6 +471,7 @@ iree_status_t loom_serve_text_load_allocate(
     model->row_count = options->row_count;
     model->draft_depth = options->draft_depth;
     model->command_mode = loom_runtime_device_command_mode(device);
+    iree_slim_mutex_initialize(&model->vocab_index_mutex);
     loom_serve_text_state_initialize(options, host_allocator, &model->state);
     load->host = loom_runtime_device_host(device);
     loom_runtime_host_preparation_begin(load->host);
@@ -823,6 +824,9 @@ iree_status_t loom_serve_text_model_free_retired(
   iree_allocator_free(model->host_allocator, model->checkpoints);
   loom_runtime_execution_release(model->execution);
   loom_serve_text_source_deinitialize(&model->source);
+  loom_serve_text_vocab_index_destroy(model->vocab_index);
+  model->vocab_index = NULL;
+  iree_slim_mutex_deinitialize(&model->vocab_index_mutex);
   iree_allocator_free(model->host_allocator, model);
   return iree_ok_status();
 }
@@ -1008,6 +1012,50 @@ iree_host_size_t loom_serve_text_model_token_capacity(
 iree_host_size_t loom_serve_text_model_span_capacity(
     const loom_serve_text_model_t* model) {
   return model->span_capacity;
+}
+
+bool loom_serve_text_model_has_logit_mask(
+    const loom_serve_text_model_t* model) {
+  return model && model->control.has_logit_mask;
+}
+
+loom_serve_text_logit_mask_layout_t loom_serve_text_model_logit_mask_layout(
+    const loom_serve_text_model_t* model) {
+  return model && model->control.has_logit_mask
+             ? model->control.logit_mask
+             : (loom_serve_text_logit_mask_layout_t){0};
+}
+
+iree_status_t loom_serve_text_model_acquire_vocab_index(
+    loom_serve_text_model_t* model,
+    const loom_serve_text_vocab_index_t** out_index) {
+  if (out_index) *out_index = NULL;
+  if (!model || !out_index) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "null model or out_index");
+  }
+  if (!model->control.has_logit_mask) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "model does not support device logit masks");
+  }
+  const iree_tokenizer_t* tokenizer =
+      loom_runtime_tokenizer_value(model->source.tokenizer);
+  if (!tokenizer) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "model has no tokenizer for vocab index");
+  }
+  iree_slim_mutex_lock(&model->vocab_index_mutex);
+  iree_status_t status = iree_ok_status();
+  if (!model->vocab_index) {
+    status = loom_serve_text_vocab_index_create(
+        tokenizer, (iree_host_size_t)model->control.logit_mask.vocab_size,
+        model->source.eos_token, model->host_allocator, &model->vocab_index);
+  }
+  if (iree_status_is_ok(status)) {
+    *out_index = model->vocab_index;
+  }
+  iree_slim_mutex_unlock(&model->vocab_index_mutex);
+  return status;
 }
 
 bool loom_serve_text_model_prepare_reclaim(loom_serve_text_model_t* model) {
@@ -1303,9 +1351,11 @@ iree_status_t loom_serve_text_model_submit_epoch(
       iree_min(width * epoch_count, LOOM_SERVICE_TEXT_MAX_EPOCH_OUTPUTS);
   bool proposes = false;
   bool has_media_input = false;
+  bool any_constrained = false;
   for (iree_host_size_t i = 0; i < span_count; ++i) {
     const loom_serve_text_span_t* span = &spans[i];
-    if ((encodes && (span->flags || span->media)) ||
+    if ((encodes && (span->flags || span->media || span->logit_mask ||
+                     span->logit_mask_allowed_count)) ||
         span->row_index >= model->row_count || !span->token_count ||
         !span->token_ids ||
         span->token_count > model->token_capacity - token_count ||
@@ -1313,6 +1363,21 @@ iree_status_t loom_serve_text_model_submit_epoch(
                          LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE))) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "invalid text epoch span %zu", i);
+    }
+    if (span->logit_mask) {
+      if (!model->control.has_logit_mask ||
+          i >= model->control.logit_mask.slot_capacity ||
+          !iree_any_bit_set(span->flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT) ||
+          iree_any_bit_set(span->flags, LOOM_SERVICE_TEXT_SPAN_FLAG_PROPOSE) ||
+          (output_limits && output_limits[i]) ||
+          !span->logit_mask_allowed_count) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "invalid constrained logit-mask span %zu", i);
+      }
+      any_constrained = true;
+    } else if (span->logit_mask_allowed_count) {
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "logit_mask_allowed_count requires logit_mask");
     }
     if (model->rows[span->row_index]->state->snapshot) {
       return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
@@ -1392,6 +1457,13 @@ iree_status_t loom_serve_text_model_submit_epoch(
             "continuation must use distinct first-plan rows");
       }
       const loom_serve_text_span_t* prior = &spans[first];
+      if (span->logit_mask || span->logit_mask_allowed_count ||
+          prior->logit_mask) {
+        return iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "constrained logit-mask span %zu cannot use device continuation",
+            first);
+      }
       loom_serve_text_epoch_grant_t* grant = &model->invocation.grants[first];
       const uint32_t limit = continuation->output_limits[i];
       const iree_host_size_t remaining =
@@ -1501,8 +1573,8 @@ iree_status_t loom_serve_text_model_submit_epoch(
         LOOM_SERVE_TEXT_MEDIA_PACKET_FEATURE_ALIGNMENT);
   }
   const bool npu_shape_eligible =
-      model->npu_driver != NULL && !encodes && span_count == 1 &&
-      !continuation && !proposes && !has_media_input &&
+      model->npu_driver != NULL && !encodes && !any_constrained &&
+      span_count == 1 && !continuation && !proposes && !has_media_input &&
       !(output_limits && output_limits[0]) &&
       token_count >= loom_npu_driver_min_tokens(model->npu_driver);
   if (iree_status_is_ok(status) && npu_shape_eligible &&
@@ -1631,6 +1703,103 @@ iree_status_t loom_serve_text_model_submit_epoch(
   }
   iree_vm_buffer_release(transfer_plan);
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(encode_results));
+  if (iree_status_is_ok(status) && (any_constrained || model->logit_mask_dirty)) {
+    const loom_serve_text_logit_mask_layout_t layout = model->control.logit_mask;
+    uint8_t* meta = model->control.host.bytes[TEXT_HOST_METADATA].data;
+    iree_hal_buffer_t* mask_target = model->state.epoch.buffers[1];
+    if (!any_constrained) {
+      const iree_host_size_t clear_slots = iree_min(
+          model->logit_mask_dirty_slots, (iree_host_size_t)layout.slot_capacity);
+      if (clear_slots > 0) {
+        const iree_host_size_t clear_bytes = clear_slots * 16u;
+        memset(meta + layout.header_offset, 0, clear_bytes);
+        const iree_hal_transfer_region_t clear_region = {
+            .row_length = clear_bytes, .row_count = 1, .slice_count = 1};
+        const iree_hal_transfer_operation_t clear_op = {
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
+            .upload = {.source = meta + layout.header_offset,
+                       .target_buffer = mask_target,
+                       .target_offset = layout.header_offset,
+                       .region = &clear_region},
+        };
+        status = loom_runtime_execution_transfer(model->execution, 1, &clear_op,
+                                                 &completion);
+      }
+      if (iree_status_is_ok(status)) {
+        model->logit_mask_dirty = false;
+        model->logit_mask_dirty_slots = 0;
+      }
+    } else {
+      const iree_host_size_t slot_cap = (iree_host_size_t)layout.slot_capacity;
+      const iree_host_size_t active_slots = iree_min(span_count, slot_cap);
+      const iree_host_size_t prev_dirty =
+          iree_min(model->logit_mask_dirty_slots, slot_cap);
+      const iree_host_size_t header_slots = iree_max(active_slots, prev_dirty);
+      const iree_host_size_t header_bytes = header_slots * 16u;
+      const iree_host_size_t mask_bytes =
+          (iree_host_size_t)(((layout.vocab_size + 31u) / 32u) * 4u);
+      iree_host_size_t last_active_plus_one = 0;
+      for (iree_host_size_t i = 0; i < header_slots; ++i) {
+        uint8_t* slot_hdr = meta + layout.header_offset + i * 16u;
+        if (i < span_count && spans[i].logit_mask) {
+          iree_unaligned_store_le_u32(slot_hdr + 0, 1u);
+          iree_unaligned_store_le_u32(slot_hdr + 4,
+                                      spans[i].logit_mask_allowed_count);
+          iree_unaligned_store_le_u32(slot_hdr + 8, 0u);
+          iree_unaligned_store_le_u32(slot_hdr + 12, 0u);
+          memcpy(meta + layout.data_offset + i * layout.row_stride_bytes,
+                 spans[i].logit_mask, mask_bytes);
+          last_active_plus_one = i + 1;
+        } else {
+          memset(slot_hdr, 0, 16u);
+        }
+      }
+      iree_hal_transfer_operation_t mask_ops[64];
+      iree_hal_transfer_region_t mask_regions[IREE_ARRAYSIZE(mask_ops)];
+      iree_host_size_t op_count = 0;
+      mask_regions[op_count] = (iree_hal_transfer_region_t){
+          .row_length = header_bytes, .row_count = 1, .slice_count = 1};
+      mask_ops[op_count] = (iree_hal_transfer_operation_t){
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
+          .upload = {.source = meta + layout.header_offset,
+                     .target_buffer = mask_target,
+                     .target_offset = layout.header_offset,
+                     .region = &mask_regions[op_count]},
+      };
+      ++op_count;
+      for (iree_host_size_t i = 0;
+           i < active_slots && iree_status_is_ok(status); ++i) {
+        if (!spans[i].logit_mask) {
+          continue;
+        }
+        const uint64_t offset =
+            layout.data_offset + (uint64_t)i * layout.row_stride_bytes;
+        mask_regions[op_count] = (iree_hal_transfer_region_t){
+            .row_length = mask_bytes, .row_count = 1, .slice_count = 1};
+        mask_ops[op_count] = (iree_hal_transfer_operation_t){
+            .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
+            .upload = {.source = meta + offset,
+                       .target_buffer = mask_target,
+                       .target_offset = offset,
+                       .region = &mask_regions[op_count]},
+        };
+        ++op_count;
+        if (op_count == IREE_ARRAYSIZE(mask_ops)) {
+          status = loom_runtime_execution_transfer(model->execution, op_count,
+                                                   mask_ops, &completion);
+          op_count = 0;
+        }
+      }
+      if (iree_status_is_ok(status) && op_count > 0) {
+        status = loom_runtime_execution_transfer(model->execution, op_count,
+                                                 mask_ops, &completion);
+      }
+      if (iree_status_is_ok(status)) {
+        model->logit_mask_dirty = true;
+        model->logit_mask_dirty_slots = last_active_plus_one;
+      }
+    }
+  }
   if (iree_status_is_ok(status) && has_media_packet) {
     status = loom_serve_text_media_epoch_enqueue(
         invocation_media, model->execution, device_input, &completion);

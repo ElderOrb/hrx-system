@@ -183,6 +183,22 @@ struct loom_serve_text_service_t {
   loom_serve_text_session_t** sessions;
   // Reusable readiness entries, indexed by resident identity, not span ordinal.
   loom_serve_ready_span_t* ready;
+  // Reusable host bitmask scratch for constrained spans in the active epoch.
+  // Lazily allocated on the first constrained step (zero memory when unused).
+  struct {
+    uint32_t* masks;
+    iree_host_size_t slot_capacity;
+    iree_host_size_t mask_words;
+  } grammar;
+  // Agentic telemetry counters/gauges exported via the "agentic" topic in
+  // loom_serve_text_sample(). Protected by heartbeat.mutex for thread-safe
+  // Prometheus scrapes.
+  struct {
+    uint64_t grammar_requests;
+    uint64_t grammar_steps;
+    uint64_t contexts_active;
+    uint64_t cache_breakpoints;
+  } agentic;
 };
 
 // Whether a CPU or device loan excludes another model-owner operation.

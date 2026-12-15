@@ -89,6 +89,8 @@ iree_status_t loom_serve_text_session_initialize(
 void loom_serve_text_session_release_request(
     loom_serve_text_session_t* session) {
   loom_serve_text_media_request_free(session->request.media);
+  loom_serve_text_grammar_state_destroy(session->request.grammar_state);
+  loom_serve_text_grammar_program_destroy(session->request.grammar_program);
   loom_serve_text_chat_deinitialize(&session->request.chat);
   loom_serve_text_sequence_deinitialize(&session->request.sequence);
   iree_allocator_free(session->host_allocator, session->request.owned_body);

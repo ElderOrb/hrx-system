@@ -9,6 +9,7 @@ load("//loom/build_tools/bazel:build_defs.bzl", "loom_cc_fuzz", "loom_cc_library
 load("//loom/build_tools/bazel:defs.bzl", "loom_test")
 load("//loom/build_tools/bazel:python.bzl", "loom_py_test")
 load("//loom/src/loom/serve/fixture/text:sources.bzl", TEXT_SOURCES = "SOURCES")
+load("//loom/src/loom/serve/fixture/text/logit_mask:sources.bzl", "LOGIT_MASK_SOURCES")
 load("//loom/target/vm:execution_profiles.bzl", "VM_REFERENCE_PROFILE")
 
 package(
@@ -646,6 +647,38 @@ loom_cc_test(
 )
 
 loom_cc_library(
+    name = "grammar_request",
+    srcs = ["grammar_request.c"],
+    hdrs = ["grammar_request.h"],
+    deps = [
+        ":chat",
+        ":chat_fields",
+        ":grammar",
+        ":json_schema",
+        ":model",
+        ":tool_schemas",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+    ],
+)
+
+loom_cc_test(
+    name = "grammar_request_test",
+    srcs = ["grammar_request_test.cc"],
+    deps = [
+        ":chat",
+        ":grammar",
+        ":grammar_request",
+        ":model",
+        "//loom/src/loom/serve/service:reasoning",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
     name = "chat",
     srcs = [
         "chat.c",
@@ -910,6 +943,7 @@ loom_cc_library(
         ":storage",
         ":storage_bounds",
         ":tool_xml",
+        ":vocab_mask",
         "//build_tools/bazel:pthreads",
         "//loom/binding/c:loomc",
         "//loom/src/loom/runtime/command:program",
@@ -1108,6 +1142,7 @@ loom_cc_library(
         ":chat",
         ":consumer",
         ":context_registry",
+        ":grammar",
         ":media_projector",
         ":model",
         ":sequence",
@@ -1481,6 +1516,8 @@ loom_cc_library(
         ":checkpoint_registry",
         ":consumer",
         ":context_registry",
+        ":grammar",
+        ":grammar_request",
         ":input",
         ":media_projector",
         ":model",
@@ -1564,6 +1601,7 @@ loom_cc_library(
         ":context_http",
         ":context_registry",
         ":epoch",
+        ":grammar",
         ":heartbeat",
         ":http",
         ":input",
@@ -1582,6 +1620,7 @@ loom_cc_library(
         ":session_cache",
         ":stream",
         ":telemetry",
+        ":vocab_mask",
         "//loom/src/loom/runtime:wake",
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/execution",
@@ -1698,5 +1737,31 @@ loom_cc_test(
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
         "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
+loom_cc_test(
+    name = "strict_tools_service_test",
+    srcs = ["strict_tools_service_test.cc"],
+    data = LOGIT_MASK_SOURCES + TEXT_SOURCES,
+    env = {
+        "LOOM_SERVE_TEST_MODEL_SOURCE": "$(rootpath //loom/src/loom/serve/fixture/text/logit_mask:prepare.loom)",
+        "LOOM_SERVE_TEST_STOCK_MODEL_SOURCE": "$(rootpath //loom/src/loom/serve/fixture/text:prepare.loom)",
+    },
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:x86_task_hal",
+    ]) + _SOURCE_TEST_COMPATIBILITY,
+    deps = [
+        ":model",
+        ":service",
+        ":source_service_fixture",
+        "//loom/src/loom/serve/server:registry",
+        "//loom/src/loom/serve/server:router",
+        "//loom/src/loom/tooling/target/cpu/serve:test_compiler",
+        "//loom/src/loom/tooling/target/cpu/serve:test_device",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
     ],
 )

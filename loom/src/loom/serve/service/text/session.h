@@ -12,6 +12,7 @@
 #include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/consumer.h"
 #include "loom/serve/service/text/context_registry.h"
+#include "loom/serve/service/text/grammar.h"
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/sequence.h"
@@ -93,6 +94,10 @@ typedef struct loom_serve_text_session_t {
     loom_serve_text_sequence_t sequence;
     // Owned device features, released as their consuming prefill retires.
     loom_serve_text_media_request_t* media;
+    // Optional owned constrained-decoding grammar + mutable runtime state,
+    // transferred from pending_request at admission (NULL when unconstrained).
+    loom_serve_text_grammar_program_t* grammar_program;
+    loom_serve_text_grammar_state_t* grammar_state;
     // Next completed-stage action or terminal output drain.
     loom_serve_text_request_phase_t phase;
     // Prepared input retained through epoch, output, and prefix-cache borrows.

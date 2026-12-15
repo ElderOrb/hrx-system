@@ -43,6 +43,34 @@ extern "C" {
 // or submission failure ends the run: destroy drains accepted work before any
 // host payload is reused.
 typedef struct loom_serve_text_model_t loom_serve_text_model_t;
+typedef struct loom_serve_text_vocab_index_t loom_serve_text_vocab_index_t;
+
+// Format capability bits reported by the optional model export
+// `logit_mask_layout(%control_state)`.
+enum loom_serve_text_logit_mask_format_bits_e {
+  LOOM_SERVE_TEXT_LOGIT_MASK_FORMAT_QWEN_XML = 1u << 0,
+  LOOM_SERVE_TEXT_LOGIT_MASK_FORMAT_THINK = 1u << 1,
+  LOOM_SERVE_TEXT_LOGIT_MASK_FORMAT_RAW_JSON = 1u << 2,
+};
+
+// Validated device logit-mask buffer layout within epoch metadata buffer
+// (`state->epoch.buffers[1]`), queried once at model link time when a model
+// exports `logit_mask_layout`.
+typedef struct loom_serve_text_logit_mask_layout_t {
+  // Byte offset of `slot_capacity * 16`-byte LE u32 header table:
+  // `{active, allowed_count, reserved0, reserved1}` indexed by packed span `i`.
+  uint64_t header_offset;
+  // Byte offset of `slot_capacity * row_stride_bytes` LE u32 bitmask slab.
+  uint64_t data_offset;
+  // Aligned byte stride per packed span slot (`>= ceil(vocab_size / 32) * 4`).
+  uint64_t row_stride_bytes;
+  // Model vocabulary size in tokens.
+  uint64_t vocab_size;
+  // Bitmask of loom_serve_text_logit_mask_format_bits_e capabilities.
+  uint64_t format_flags;
+  // Maximum concurrent packed first-cohort spans backed by mask storage.
+  uint64_t slot_capacity;
+} loom_serve_text_logit_mask_layout_t;
 typedef struct loom_serve_text_row_t loom_serve_text_row_t;
 typedef struct loom_serve_text_checkpoint_t loom_serve_text_checkpoint_t;
 
@@ -197,6 +225,12 @@ typedef struct loom_serve_text_span_t {
   // Borrowed projected request media, or NULL for ordinary text/decode input.
   // Submission copies metadata and queue-captures device views before return.
   const loom_serve_text_media_input_t* media;
+  // Optional device logit-mask bitset (ceil(vocab_size / 32) LE uint32 words)
+  // enforced during token selection for this span, or NULL when unconstrained.
+  const uint32_t* logit_mask;
+  // Number of set bits in logit_mask (must be >= 1 when logit_mask != NULL,
+  // and 0 when logit_mask == NULL).
+  uint32_t logit_mask_allowed_count;
 } loom_serve_text_span_t;
 
 // A pre-issued second plan borrowing rows from the first plan. Known spans
@@ -610,6 +644,17 @@ iree_host_size_t loom_serve_text_model_token_capacity(
 // Maximum number of distinct rows in a submitted epoch.
 iree_host_size_t loom_serve_text_model_span_capacity(
     const loom_serve_text_model_t* model);
+// Whether this model exports and validated the optional device logit-mask ABI.
+bool loom_serve_text_model_has_logit_mask(const loom_serve_text_model_t* model);
+// Validated device logit-mask layout (zeroed when has_logit_mask is false).
+loom_serve_text_logit_mask_layout_t loom_serve_text_model_logit_mask_layout(
+    const loom_serve_text_model_t* model);
+// Thread-safe lazy builder returning a model-owned vocabulary byte trie and
+// category bitmask index on the first constrained request. Never invoked during
+// model startup or unconstrained requests.
+iree_status_t loom_serve_text_model_acquire_vocab_index(
+    loom_serve_text_model_t* model,
+    const loom_serve_text_vocab_index_t** out_index);
 
 // Enqueues distinct resident rows in one packed traversal without a host wait.
 // The nonempty span list and total token count must fit the submission budgets,

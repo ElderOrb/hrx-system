@@ -70,6 +70,10 @@ typedef struct loom_serve_text_control_t {
   iree_vm_buffer_t* defaults;
   // Chat policy borrowing this program and owning its source-returned defaults.
   loom_serve_text_chat_policy_t chat_policy;
+  // Whether the model exported and validated the optional logit_mask_layout ABI.
+  bool has_logit_mask;
+  // Validated device logit-mask layout within TEXT_HOST_METADATA / buffers[1].
+  loom_serve_text_logit_mask_layout_t logit_mask;
   // Queue-visible host payloads retained until actual device retirement.
   struct {
     // Owned buffers in the protocol slot order above.
@@ -78,6 +82,12 @@ typedef struct loom_serve_text_control_t {
     iree_byte_span_t bytes[TEXT_HOST_BUFFER_COUNT];
   } host;
 } loom_serve_text_control_t;
+
+// Validates the 6 i64 values returned by `logit_mask_layout(%control_state)`
+// against the epoch metadata buffer length using overflow-safe arithmetic.
+iree_status_t loom_serve_text_logit_mask_layout_validate(
+    const int64_t raw[6], uint64_t metadata_bytes,
+    loom_serve_text_logit_mask_layout_t* out_layout);
 
 // Links prepared source against the existing state and native stages. Source,
 // execution, and stage storage outlive the control program. Partial ownership

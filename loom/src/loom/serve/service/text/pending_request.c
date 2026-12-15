@@ -6,6 +6,7 @@
 
 #include "loom/serve/service/text/pending_request.h"
 
+#include "loom/serve/service/text/grammar_request.h"
 #include "loom/serve/service/text/schedule.h"
 #include "loom/service/telemetry/record.h"
 
@@ -39,6 +40,27 @@ iree_status_t loom_serve_text_pending_request_prepare(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "context must tokenize to at least one token");
   }
+  if (!request->context_create && !request->grammar_prepared &&
+      loom_serve_text_model_has_logit_mask(model)) {
+    const loom_serve_text_logit_mask_layout_t layout =
+        loom_serve_text_model_logit_mask_layout(model);
+    IREE_RETURN_IF_ERROR(loom_serve_text_grammar_request_compile(
+        &request->chat, layout.format_flags, host_allocator,
+        &request->grammar_program, &request->grammar_state));
+    if (request->grammar_state) {
+      const loom_serve_text_vocab_index_t* vocab_index = NULL;
+      iree_status_t vocab_status =
+          loom_serve_text_model_acquire_vocab_index(model, &vocab_index);
+      if (!iree_status_is_ok(vocab_status)) {
+        loom_serve_text_grammar_state_destroy(request->grammar_state);
+        loom_serve_text_grammar_program_destroy(request->grammar_program);
+        request->grammar_state = NULL;
+        request->grammar_program = NULL;
+        return vocab_status;
+      }
+    }
+    request->grammar_prepared = true;
+  }
   const iree_host_size_t reservation = loom_serve_text_request_reservation(
       capacity, request->input.retained_count + request->input.count,
       request->chat.max_tokens, loom_serve_text_model_draft_depth(model),
@@ -66,6 +88,11 @@ static iree_status_t loom_serve_text_pending_request_release(
       loom_serve_text_media_request_take_status(request->media);
   loom_serve_text_media_request_free(request->media);
   request->media = NULL;
+  loom_serve_text_grammar_state_destroy(request->grammar_state);
+  request->grammar_state = NULL;
+  loom_serve_text_grammar_program_destroy(request->grammar_program);
+  request->grammar_program = NULL;
+  request->grammar_prepared = false;
   loom_serve_text_chat_deinitialize(&request->chat);
   loom_serve_text_sequence_deinitialize(&request->sequence);
   iree_allocator_free(host_allocator, request->owned_body);

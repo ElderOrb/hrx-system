@@ -33,6 +33,7 @@
 #include "loom/serve/service/text/context_http.h"
 #include "loom/serve/service/text/context_registry.h"
 #include "loom/serve/service/text/epoch.h"
+#include "loom/serve/service/text/grammar.h"
 #include "loom/serve/service/text/heartbeat.h"
 #include "loom/serve/service/text/http.h"
 #include "loom/serve/service/text/input.h"
@@ -51,6 +52,7 @@
 #include "loom/serve/service/text/session.h"
 #include "loom/serve/service/text/session_cache.h"
 #include "loom/serve/service/text/telemetry.h"
+#include "loom/serve/service/text/vocab_mask.h"
 #include "loom/service/execution_reconfiguration.h"
 #include "loom/service/kind.h"
 #include "loom/service/telemetry/record.h"
@@ -330,9 +332,13 @@ static iree_status_t loom_serve_text_enqueue(
                                          route_status, service->host_allocator);
     }
     if (route.action != LOOM_SERVE_TEXT_CONTEXT_ACTION_CREATE) {
-      return loom_serve_text_context_http_handle_sync(
+      iree_status_t sync_status = loom_serve_text_context_http_handle_sync(
           &service->contexts, service->name, &route, connection,
           &service->telemetry, receipt, service->host_allocator);
+      iree_slim_mutex_lock(&service->heartbeat.mutex);
+      service->agentic.contexts_active = service->contexts.count;
+      iree_slim_mutex_unlock(&service->heartbeat.mutex);
+      return sync_status;
     }
     iree_string_view_t content_type;
     if (!loom_serve_http_request_lookup_header(request, IREE_SV("Content-Type"),
@@ -770,7 +776,7 @@ static iree_status_t loom_serve_text_prepare_ready(
     // ordinary decode avoids writing speculative KV beyond allocated capacity.
     const iree_host_size_t width = service->scheduling.draft_depth + 1;
     const bool verify =
-        service->scheduling.draft_depth &&
+        !session->request.grammar_state && service->scheduling.draft_depth &&
         session->request.chat.max_tokens - session->request.output_count > 1 &&
         service->scheduling.context_capacity -
                 loom_serve_text_row_position(session->row) >=
@@ -937,6 +943,7 @@ static iree_status_t loom_serve_text_submit_epoch(
         .position = loom_serve_text_row_position(session->row),
         .token = prefill ? 0 : loom_serve_text_row_token(session->row),
         .prefill_only = session->request.context_create != NULL,
+        .constrained = session->request.grammar_state != NULL,
     };
   }
   loom_serve_text_continuation_t continuation;
@@ -944,6 +951,55 @@ static iree_status_t loom_serve_text_submit_epoch(
   service->cursor = loom_serve_text_epoch_prepare(
       &service->scheduling, rows, service->row_count, plan, scheduled,
       &service->epoch, &continuation);
+  // Compute device logit-mask bitsets for constrained spans that select an
+  // output token in this epoch. Unconstrained spans and unselected prefill
+  // chunks keep logit_mask == NULL (zero overhead and NPU-eligible).
+  for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+    loom_serve_text_span_t* span = &service->epoch.spans[i];
+    loom_serve_text_session_t* session = service->sessions[span->row_index];
+    if (!session->request.grammar_state ||
+        !iree_any_bit_set(span->flags, LOOM_SERVICE_TEXT_SPAN_FLAG_SELECT)) {
+      continue;
+    }
+    const loom_serve_text_vocab_index_t* vocab_index = NULL;
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(
+        z0, loom_serve_text_model_acquire_vocab_index(service->model,
+                                                      &vocab_index));
+    const loom_serve_text_logit_mask_layout_t layout =
+        loom_serve_text_model_logit_mask_layout(service->model);
+    if (!service->grammar.masks) {
+      const iree_host_size_t slots = (iree_host_size_t)layout.slot_capacity;
+      const iree_host_size_t words = vocab_index->mask_words;
+      iree_host_size_t total_words = 0;
+      if (!iree_host_size_checked_mul(slots, words, &total_words)) {
+        IREE_RETURN_AND_END_ZONE(
+            z0, iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                                 "grammar mask scratch buffer overflow"));
+      }
+      IREE_RETURN_AND_END_ZONE_IF_ERROR(
+          z0, iree_allocator_malloc_array(service->host_allocator, total_words,
+                                          sizeof(uint32_t),
+                                          (void**)&service->grammar.masks));
+      service->grammar.slot_capacity = slots;
+      service->grammar.mask_words = words;
+    }
+    if (i >= service->grammar.slot_capacity) {
+      IREE_RETURN_AND_END_ZONE(
+          z0, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                               "constrained span index %zu exceeds logit-mask "
+                               "slot_capacity %zu",
+                               i, service->grammar.slot_capacity));
+    }
+    uint32_t* mask_ptr =
+        service->grammar.masks + i * service->grammar.mask_words;
+    uint32_t allowed_count = 0;
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(
+        z0, loom_serve_text_grammar_compute_mask(session->request.grammar_state,
+                                                 vocab_index, mask_ptr,
+                                                 &allowed_count));
+    span->logit_mask = mask_ptr;
+    span->logit_mask_allowed_count = allowed_count;
+  }
   service->npu.healthy = loom_serve_text_model_npu_is_healthy(service->model);
   const loom_npu_mode_t npu_mode =
       (service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED &&
@@ -1192,12 +1248,18 @@ static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
                                             /*reset_row=*/true);
       continue;
     }
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    service->agentic.contexts_active = service->contexts.count;
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
     status = session->request.consumer.vtable->complete_context(
         session->request.consumer.self, service->name, id, parent, token_count,
         session->request.retained_count, create->persisted);
     if (!iree_status_is_ok(status)) {
       iree_status_ignore(
           loom_serve_text_context_registry_remove(&service->contexts, id));
+      iree_slim_mutex_lock(&service->heartbeat.mutex);
+      service->agentic.contexts_active = service->contexts.count;
+      iree_slim_mutex_unlock(&service->heartbeat.mutex);
       loom_serve_text_fail_admitted_session(service, session, status,
                                             /*reset_row=*/true);
       continue;
@@ -1345,6 +1407,11 @@ static iree_status_t loom_serve_text_capture_prefix(
         /*extension_start=*/0, /*tail=*/false, /*pinned=*/true,
         service->pending.prepared.prefix, &evicted, &frontier, &captured);
     service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && breakpoint && captured) {
+      iree_slim_mutex_lock(&service->heartbeat.mutex);
+      ++service->agentic.cache_breakpoints;
+      iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    }
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
       if (service->prefix_disk.store && captured) {
@@ -1524,6 +1591,17 @@ static iree_status_t loom_serve_text_complete_epoch(
       // Only these isolated spans were submitted; the remainder never ran.
       service->epoch.count = service->epoch.cursor;
     }
+    uint64_t completed_grammar_steps = 0;
+    for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+      if (service->epoch.spans[i].logit_mask) {
+        ++completed_grammar_steps;
+      }
+    }
+    if (completed_grammar_steps > 0) {
+      iree_slim_mutex_lock(&service->heartbeat.mutex);
+      service->agentic.grammar_steps += completed_grammar_steps;
+      iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    }
     loom_serve_text_publish_epoch(service);
     service->epoch.count = 0;
     service->prefix_capture_cursor = 0;
@@ -1540,6 +1618,42 @@ static iree_status_t loom_serve_text_complete_epoch(
     IREE_RETURN_AND_END_ZONE(z0, status);
   }
   loom_serve_text_publish_epoch(service);
+  // Advance constrained-decoding grammars on the owner thread right after
+  // device completion, before any subsequent epoch can plan.
+  {
+    uint64_t completed_grammar_steps = 0;
+    const loom_serve_text_vocab_index_t* vocab_index = NULL;
+    for (iree_host_size_t i = 0; i < service->epoch.count; ++i) {
+      if (!service->epoch.spans[i].logit_mask) {
+        continue;
+      }
+      ++completed_grammar_steps;
+      loom_serve_text_session_t* session =
+          service->sessions[service->epoch.spans[i].row_index];
+      if (!session->request.grammar_state ||
+          service->epoch.results[i].output_count == 0) {
+        continue;
+      }
+      if (!vocab_index) {
+        IREE_RETURN_AND_END_ZONE_IF_ERROR(
+            z0, loom_serve_text_model_acquire_vocab_index(service->model,
+                                                          &vocab_index));
+      }
+      iree_status_t adv_status = loom_serve_text_grammar_advance(
+          session->request.grammar_state, vocab_index,
+          service->epoch.results[i].tokens[0]);
+      if (!iree_status_is_ok(adv_status)) {
+        service->epoch.results[i].output_count = 0;
+        loom_serve_text_fail_admitted_session(service, session, adv_status,
+                                              /*reset_row=*/true);
+      }
+    }
+    if (completed_grammar_steps > 0) {
+      iree_slim_mutex_lock(&service->heartbeat.mutex);
+      service->agentic.grammar_steps += completed_grammar_steps;
+      iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    }
+  }
   service->prefix_capture_cursor = 0;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0,
                                     loom_serve_text_capture_prefix(service));
@@ -1629,6 +1743,9 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
   loom_serve_text_checkpoint_registry_reset(&service->checkpoints,
                                             terminal_code);
   loom_serve_text_context_registry_reset(&service->contexts);
+  iree_slim_mutex_lock(&service->heartbeat.mutex);
+  service->agentic.contexts_active = 0;
+  iree_slim_mutex_unlock(&service->heartbeat.mutex);
   loom_serve_text_session_cache_reset(&service->cache, &service->telemetry,
                                       terminal_code);
   loom_runtime_snapshot_release(service->prefix_disk.capturing_snapshot);
@@ -1701,6 +1818,7 @@ void loom_serve_text_service_free(loom_serve_text_service_t* service,
   iree_arena_deinitialize(&service->session_records);
   iree_allocator_free(host_allocator, service->sessions);
   iree_allocator_free(host_allocator, service->ready);
+  iree_allocator_free(host_allocator, service->grammar.masks);
   loom_runtime_readiness_deinitialize(&service->readiness);
   loom_serve_text_tool_calls_deinitialize(&service->tool_calls);
   loom_serve_text_chat_scratch_deinitialize(&service->completion_scratch);
@@ -2241,9 +2359,24 @@ static iree_status_t loom_serve_text_advance_work(
       loom_serve_text_separate_ready(service, ready);
     }
     loom_serve_packed_span_t* spans = service->epoch.planning.scheduled;
+    iree_host_size_t effective_span_capacity =
+        service->scheduling.span_capacity;
+    if (loom_serve_text_model_has_logit_mask(service->model)) {
+      const loom_serve_text_logit_mask_layout_t layout =
+          loom_serve_text_model_logit_mask_layout(service->model);
+      if (layout.slot_capacity < effective_span_capacity) {
+        for (iree_host_size_t r = 0; r < service->row_count; ++r) {
+          if (ready[r].token_count &&
+              service->sessions[r]->request.grammar_state) {
+            effective_span_capacity = (iree_host_size_t)layout.slot_capacity;
+            break;
+          }
+        }
+      }
+    }
     const loom_serve_packing_plan_t plan = loom_serve_pack_spans(
         service->row_count, ready, service->scheduling.token_capacity,
-        service->scheduling.span_capacity, service->scheduling.chunk_size,
+        effective_span_capacity, service->scheduling.chunk_size,
         service->cursor, spans);
     if (plan.span_count) {
       status = loom_serve_text_submit_epoch(service, &plan, spans, out_progress);
@@ -2367,6 +2500,28 @@ static iree_status_t loom_serve_text_sample(
   loom_serve_text_service_t* service = self;
   IREE_RETURN_IF_ERROR(
       loom_serve_text_heartbeat_sample(&service->heartbeat, sink));
+  if (service->scheduling.model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
+    iree_slim_mutex_lock(&service->heartbeat.mutex);
+    const uint64_t agentic_values[] = {
+        service->agentic.grammar_requests,
+        service->agentic.grammar_steps,
+        service->agentic.contexts_active,
+        service->agentic.cache_breakpoints,
+    };
+    iree_slim_mutex_unlock(&service->heartbeat.mutex);
+    static const loom_runtime_telemetry_metric_t agentic_fields[] = {
+        {"grammar_requests", "requests", LOOM_RUNTIME_TELEMETRY_COUNTER},
+        {"grammar_steps", "steps", LOOM_RUNTIME_TELEMETRY_COUNTER},
+        {"contexts_active", "contexts", LOOM_RUNTIME_TELEMETRY_GAUGE},
+        {"cache_breakpoints", "breakpoints", LOOM_RUNTIME_TELEMETRY_COUNTER},
+    };
+    _Static_assert(IREE_ARRAYSIZE(agentic_fields) ==
+                       IREE_ARRAYSIZE(agentic_values),
+                   "one value per agentic field");
+    static const loom_runtime_telemetry_topic_t agentic_topic = {
+        "agentic", 1, IREE_ARRAYSIZE(agentic_fields), agentic_fields};
+    IREE_RETURN_IF_ERROR(sink.emit(sink.self, &agentic_topic, agentic_values));
+  }
   if (!service->prefix_disk.store) {
     return iree_ok_status();
   }

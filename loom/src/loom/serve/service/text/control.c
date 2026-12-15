@@ -6,6 +6,7 @@
 
 #include "loom/serve/service/text/control.h"
 
+#include <inttypes.h>
 #include <string.h>
 
 #include "iree/hal/vm/file.h"
@@ -247,7 +248,50 @@ iree_status_t loom_serve_text_control_initialize(
         {step_arguments, IREE_ARRAYSIZE(step_arguments)},
         {step_results, IREE_ARRAYSIZE(step_results)},
         &control->step};
-    return loom_runtime_program_bind_service(control->program, 1, &step);
+    IREE_RETURN_IF_ERROR(
+        loom_runtime_program_bind_service(control->program, 1, &step));
+    iree_vm_function_t layout_fn = {0};
+    iree_status_t lookup_status = loom_runtime_program_lookup_service(
+        control->program, IREE_SV("logit_mask_layout"), &layout_fn);
+    if (iree_status_is_ok(lookup_status)) {
+      if (!has_epochs) {
+        return iree_make_status(
+            IREE_STATUS_FAILED_PRECONDITION,
+            "logit_mask_layout export requires packed epoch storage");
+      }
+      const iree_vm_signature_type_t layout_results[] = {i64, i64, i64,
+                                                         i64, i64, i64};
+      const loom_runtime_program_binding_t layout_binding = {
+          IREE_SVL("logit_mask_layout"),
+          {&buffer, 1},
+          {layout_results, IREE_ARRAYSIZE(layout_results)},
+          &layout_fn};
+      IREE_RETURN_IF_ERROR(loom_runtime_program_bind_service(
+          control->program, 1, &layout_binding));
+      iree_vm_variant_t arg = iree_vm_buffer_variant_from_ptr_borrowed(
+          &source->vm_types, source->control_state);
+      iree_vm_variant_t results[6] = {0};
+      status = iree_vm_invoke(
+          loom_runtime_program_invocation(control->program), layout_fn,
+          iree_vm_variant_span_from_ptr(&arg, 1),
+          iree_vm_variant_span_from_array(results));
+      int64_t raw[6] = {0};
+      for (iree_host_size_t i = 0; i < 6 && iree_status_is_ok(status); ++i) {
+        status = iree_vm_i64_from_variant(results[i], &raw[i]);
+      }
+      iree_vm_variant_reset(&arg);
+      iree_vm_variant_span_reset(iree_vm_variant_span_from_array(results));
+      IREE_RETURN_IF_ERROR(status);
+      IREE_RETURN_IF_ERROR(loom_serve_text_logit_mask_layout_validate(
+          raw, (uint64_t)iree_hal_buffer_byte_length(state->epoch.buffers[1]),
+          &control->logit_mask));
+      control->has_logit_mask = true;
+    } else if (iree_status_is_not_found(lookup_status)) {
+      iree_status_ignore(lookup_status);
+    } else {
+      return lookup_status;
+    }
+    return iree_ok_status();
   }
   iree_vm_function_t defaults = {0};
   const iree_vm_signature_type_t capture_arguments[] = {buffer, i32, buffer};
@@ -379,4 +423,104 @@ iree_status_t loom_serve_text_control_capture(
   iree_vm_variant_reset(&result);
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));
   return status;
+}
+
+static bool loom_serve_text_u64_checked_mul(uint64_t a, uint64_t b,
+                                            uint64_t* out) {
+  if (a != 0 && b > UINT64_MAX / a) {
+    return false;
+  }
+  *out = a * b;
+  return true;
+}
+
+static bool loom_serve_text_u64_checked_add(uint64_t a, uint64_t b,
+                                            uint64_t* out) {
+  if (b > UINT64_MAX - a) {
+    return false;
+  }
+  *out = a + b;
+  return true;
+}
+
+iree_status_t loom_serve_text_logit_mask_layout_validate(
+    const int64_t raw[6], uint64_t metadata_bytes,
+    loom_serve_text_logit_mask_layout_t* out_layout) {
+  if (!raw || !out_layout) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "null logit_mask_layout validation argument");
+  }
+  const int64_t header_offset_i64 = raw[0];
+  const int64_t data_offset_i64 = raw[1];
+  const int64_t row_stride_i64 = raw[2];
+  const int64_t vocab_size_i64 = raw[3];
+  const int64_t format_flags_i64 = raw[4];
+  const int64_t slot_capacity_i64 = raw[5];
+  if (header_offset_i64 < 0 || data_offset_i64 < 0 || row_stride_i64 <= 0 ||
+      vocab_size_i64 <= 0 || vocab_size_i64 > INT32_MAX ||
+      format_flags_i64 < 0 || slot_capacity_i64 <= 0 ||
+      slot_capacity_i64 > INT32_MAX) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "invalid logit_mask_layout bounds (header=%" PRId64 ", data=%" PRId64
+        ", stride=%" PRId64 ", vocab=%" PRId64 ", flags=%" PRId64
+        ", slots=%" PRId64 ")",
+        header_offset_i64, data_offset_i64, row_stride_i64, vocab_size_i64,
+        format_flags_i64, slot_capacity_i64);
+  }
+  const uint64_t header_offset = (uint64_t)header_offset_i64;
+  const uint64_t data_offset = (uint64_t)data_offset_i64;
+  const uint64_t row_stride = (uint64_t)row_stride_i64;
+  const uint64_t vocab_size = (uint64_t)vocab_size_i64;
+  const uint64_t format_flags = (uint64_t)format_flags_i64;
+  const uint64_t slot_capacity = (uint64_t)slot_capacity_i64;
+  if ((header_offset & 3u) != 0 || (data_offset & 3u) != 0 ||
+      (row_stride & 3u) != 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "logit_mask_layout offsets and stride must be 4-byte aligned");
+  }
+  const uint64_t mask_words = (vocab_size + 31u) / 32u;
+  const uint64_t mask_bytes = mask_words * 4u;
+  if (row_stride < mask_bytes) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "logit_mask_layout row_stride_bytes (%" PRIu64
+        ") is smaller than required bitmask size (%" PRIu64 ")",
+        row_stride, mask_bytes);
+  }
+  uint64_t header_bytes = 0, header_end = 0;
+  uint64_t data_bytes = 0, data_end = 0;
+  if (!loom_serve_text_u64_checked_mul(slot_capacity, 16u, &header_bytes) ||
+      !loom_serve_text_u64_checked_add(header_offset, header_bytes,
+                                       &header_end) ||
+      !loom_serve_text_u64_checked_mul(slot_capacity, row_stride,
+                                       &data_bytes) ||
+      !loom_serve_text_u64_checked_add(data_offset, data_bytes, &data_end)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "logit_mask_layout byte ranges overflow uint64");
+  }
+  if (header_end > metadata_bytes || data_end > metadata_bytes) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "logit_mask_layout ranges [%" PRIu64 ", %" PRIu64 ") and [%" PRIu64
+        ", %" PRIu64 ") exceed epoch metadata buffer length %" PRIu64,
+        header_offset, header_end, data_offset, data_end, metadata_bytes);
+  }
+  if (!(header_end <= data_offset || data_end <= header_offset)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "logit_mask_layout header [%" PRIu64 ", %" PRIu64
+        ") and data [%" PRIu64 ", %" PRIu64 ") ranges overlap",
+        header_offset, header_end, data_offset, data_end);
+  }
+  *out_layout = (loom_serve_text_logit_mask_layout_t){
+      .header_offset = header_offset,
+      .data_offset = data_offset,
+      .row_stride_bytes = row_stride,
+      .vocab_size = vocab_size,
+      .format_flags = format_flags,
+      .slot_capacity = slot_capacity,
+  };
+  return iree_ok_status();
 }

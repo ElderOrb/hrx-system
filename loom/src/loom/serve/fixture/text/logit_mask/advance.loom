@@ -1,0 +1,444 @@
+config.decl @fixture.context : %value: index where [range(%value, 1, 2147483647)]
+config.decl @fixture.spans : %value: index where [range(%value, 1, 2147483647)]
+config.decl @fixture.mask_header_offset : %value: index where [range(%value, 0, 2147483647)]
+config.decl @fixture.mask_data_offset : %value: index where [range(%value, 0, 2147483647)]
+
+target.decl @target
+
+func.def @history_offset(%origins: buffer, %row: index, %position: index, %blocks: index) -> (offset) {
+  %c4 = index.constant 4 : index
+  %word = index.constant 4 : offset
+  %record_stride = index.constant 40 : offset
+  %bounded_row = index.assume %row [range(%row, 0, 2147483646)] : index
+  %record_offset = index.scale %bounded_row, %record_stride : index, offset -> offset
+  %bounded_position = index.assume %position [range(%position, 0, 2147483646)] : index
+  %records = buffer.view %origins[%record_offset] : buffer -> view<5xi64>
+  %base64 = view.load %records[2] : view<5xi64> -> i64
+  %map64 = view.load %records[4] : view<5xi64> -> i64
+  %map_bound = scalar.assume %map64 [range(%map64, 0, 9223372036854775807)] : i64
+  %map_origin = index.cast %map_bound : i64 to offset
+  %base_positive = scalar.assume %base64 [range(%base64, 0, 9223372036854775807)] : i64
+  %base = index.cast %base_positive : i64 to offset
+  %page_value = index.div %bounded_position, %c4 : index
+  %c1 = index.constant 1 : index
+  %last = index.sub %blocks, %c1 : index
+  %page = index.assume %page_value [range(%page_value, 0, %last), lt(%page_value, %blocks)] : index
+  %map = buffer.view %origins[%map_origin] : buffer -> view<[%blocks]xi32>
+  %physical32 = view.load %map[%page] : view<[%blocks]xi32> -> i32
+  %physical64 = scalar.extui %physical32 : i32 to i64
+  %bounded_physical = scalar.assume %physical64 [range(%physical64, 0, 4294967294)] : i64
+  %block_bytes = scalar.constant 16 : i64
+  %block_offset64 = scalar.muli %bounded_physical, %block_bytes : i64
+  %block_offset = index.cast %block_offset64 : i64 to offset
+  %within_page = index.rem %bounded_position, %c4 : index
+  %within_bytes = index.scale %within_page, %word : index, offset -> offset
+  %bytes = index.add %block_offset, %within_bytes : offset
+  %address = index.add %base, %bytes : offset
+  func.return %address : offset
+}
+
+// Tests whether bit |tid| (in [0, 159]) is set in the 5-word LE u32 bitmask.
+func.def @mask_has(%words: view<5xi32>, %tid: i32) -> (i1) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c5 = scalar.constant 5 : i32
+  %c31 = scalar.constant 31 : i32
+  %word_i32 = scalar.shrui %tid, %c5 : i32
+  %word_bound = scalar.assume %word_i32 [range(%word_i32, 0, 4)] : i32
+  %word_idx = index.cast %word_bound : i32 to index
+  %bit_idx = scalar.andi %tid, %c31 : i32
+  %w = view.load %words[%word_idx] : view<5xi32> -> i32
+  %shifted = scalar.shrui %w, %bit_idx : i32
+  %bit = scalar.andi %shifted, %c1 : i32
+  %set = scalar.cmpi ne, %bit, %c0 : i32
+  func.return %set : i1
+}
+
+// Picks a permitted token ID from the device logit mask bitset, exercising
+// thinking, Italian UTF-8, Qwen XML tool calls, JSON schemas, and clean EOS.
+func.def @pick_masked(%words: view<5xi32>, %last_token: i32) -> (i32) {
+  %c_neg1 = scalar.constant -1 : i32
+  %c159 = scalar.constant 159 : i32
+  %c135 = scalar.constant 135 : i32
+  %c156 = scalar.constant 156 : i32
+  %c120 = scalar.constant 120 : i32
+  %c154 = scalar.constant 154 : i32
+  %c157 = scalar.constant 157 : i32
+  %c114 = scalar.constant 114 : i32
+  %c108 = scalar.constant 108 : i32
+  %c2 = scalar.constant 2 : i32
+  %c111 = scalar.constant 111 : i32
+  %c112 = scalar.constant 112 : i32
+  %c113 = scalar.constant 113 : i32
+  %c93 = scalar.constant 93 : i32
+  %c61 = scalar.constant 61 : i32
+  %c12 = scalar.constant 12 : i32
+  %c26 = scalar.constant 26 : i32
+  %c91 = scalar.constant 91 : i32
+  %c59 = scalar.constant 59 : i32
+
+  // 1. THINK_BODY: emit one "thinking " token (135), then </think> (159).
+  %has_think_close = func.call @mask_has(%words, %c159) : (view<5xi32>, i32) -> (i1)
+  %p1 = scf.if %has_think_close -> (i32) {
+    %has_think_word = func.call @mask_has(%words, %c135) : (view<5xi32>, i32) -> (i1)
+    %not_yet = scalar.cmpi ne, %last_token, %c135 : i32
+    %emit_think = scalar.andi %has_think_word, %not_yet : i1
+    %r = scf.select %emit_think, %c135, %c159 : i32
+    scf.yield %r : i32
+  } else {
+    scf.yield %c_neg1 : i32
+  }
+  %found1 = scalar.cmpi ne, %p1, %c_neg1 : i32
+  %res = scf.if %found1 -> (i32) {
+    scf.yield %p1 : i32
+  } else {
+    // 2. AUTO_TEXT_BEFORE_TOOL: if both <tool_call> (156) and "hello" (120)
+    // are allowed, emit "hello" once then open <tool_call>.
+    %has_tc_open = func.call @mask_has(%words, %c156) : (view<5xi32>, i32) -> (i1)
+    %has_hello = func.call @mask_has(%words, %c120) : (view<5xi32>, i32) -> (i1)
+    %in_auto_text = scalar.andi %has_tc_open, %has_hello : i1
+    %r2 = scf.if %in_auto_text -> (i32) {
+      %need_hello = scalar.cmpi ne, %last_token, %c120 : i32
+      %pick = scf.select %need_hello, %c120, %c156 : i32
+      scf.yield %pick : i32
+    } else {
+      // 3. Terminal EOS (154) when accepting!
+      %has_eos = func.call @mask_has(%words, %c154) : (view<5xi32>, i32) -> (i1)
+      %r3 = scf.if %has_eos -> (i32) {
+        scf.yield %c154 : i32
+      } else {
+        // 4. Structural tool close/open tags.
+        %has_tc_close = func.call @mask_has(%words, %c157) : (view<5xi32>, i32) -> (i1)
+        %r4 = scf.if %has_tc_close -> (i32) {
+          scf.yield %c157 : i32
+        } else {
+          %r5 = scf.if %has_tc_open -> (i32) {
+            scf.yield %c156 : i32
+          } else {
+            // 5. JSON string body: '"' (2) allowed AND '\n' (95) forbidden ->
+            // emit "città" (108) once then '"'.
+            %c95 = scalar.constant 95 : i32
+            %has_quote = func.call @mask_has(%words, %c2) : (view<5xi32>, i32) -> (i1)
+            %has_nl = func.call @mask_has(%words, %c95) : (view<5xi32>, i32) -> (i1)
+            %has_citta = func.call @mask_has(%words, %c108) : (view<5xi32>, i32) -> (i1)
+            %c1_i1 = scalar.constant true : i1
+            %no_nl = scalar.xori %has_nl, %c1_i1 : i1
+            %q_and_no_nl = scalar.andi %has_quote, %no_nl : i1
+            %in_json_str = scalar.andi %q_and_no_nl, %has_citta : i1
+            %r6 = scf.if %in_json_str -> (i32) {
+              %need_citta = scalar.cmpi ne, %last_token, %c108 : i32
+              %pick = scf.select %need_citta, %c108, %c2 : i32
+              scf.yield %pick : i32
+            } else {
+              // 6. XML parameter body: emit "città" (108) once then </parameter> (114).
+              %has_param_close = func.call @mask_has(%words, %c114) : (view<5xi32>, i32) -> (i1)
+              %r7 = scf.if %has_param_close -> (i32) {
+                %need_citta = scalar.cmpi ne, %last_token, %c108 : i32
+                %emit_citta = scalar.andi %has_citta, %need_citta : i1
+                %pick = scf.select %emit_citta, %c108, %c114 : i32
+                scf.yield %pick : i32
+              } else {
+                // 7. Priority structural XML/JSON tokens (avoids infinite whitespace/number loops).
+                %has_fn_open = func.call @mask_has(%words, %c111) : (view<5xi32>, i32) -> (i1)
+                %has_fn_close = func.call @mask_has(%words, %c112) : (view<5xi32>, i32) -> (i1)
+                %has_p_open = func.call @mask_has(%words, %c113) : (view<5xi32>, i32) -> (i1)
+                %has_rbrace = func.call @mask_has(%words, %c93) : (view<5xi32>, i32) -> (i1)
+                %has_rbrack = func.call @mask_has(%words, %c61) : (view<5xi32>, i32) -> (i1)
+                %has_comma = func.call @mask_has(%words, %c12) : (view<5xi32>, i32) -> (i1)
+                %has_colon = func.call @mask_has(%words, %c26) : (view<5xi32>, i32) -> (i1)
+                %has_lbrace = func.call @mask_has(%words, %c91) : (view<5xi32>, i32) -> (i1)
+                %has_lbrack = func.call @mask_has(%words, %c59) : (view<5xi32>, i32) -> (i1)
+                %s0 = scf.select %has_lbrack, %c59, %c_neg1 : i32
+                %s1 = scf.select %has_lbrace, %c91, %s0 : i32
+                %s2 = scf.select %has_quote, %c2, %s1 : i32
+                %s3 = scf.select %has_colon, %c26, %s2 : i32
+                %s4 = scf.select %has_comma, %c12, %s3 : i32
+                %s5 = scf.select %has_rbrack, %c61, %s4 : i32
+                %s6 = scf.select %has_rbrace, %c93, %s5 : i32
+                %s7 = scf.select %has_p_open, %c113, %s6 : i32
+                %s8 = scf.select %has_fn_close, %c112, %s7 : i32
+                %s9 = scf.select %has_fn_open, %c111, %s8 : i32
+                %has_prio = scalar.cmpi ne, %s9, %c_neg1 : i32
+                %r8 = scf.if %has_prio -> (i32) {
+                  scf.yield %s9 : i32
+                } else {
+                  // 8. Scan multi-char words 108..153 (skipping "\n\n" = 134).
+                  %c108_idx = index.constant 108 : index
+                  %c154_idx = index.constant 154 : index
+                  %c1_idx = index.constant 1 : index
+                  %c134_i32 = scalar.constant 134 : i32
+                  %scan_mc = scf.for %i = [%c108_idx to %c154_idx step %c1_idx](%acc = %c_neg1 : i32) -> (i32) {
+                    %still = scalar.cmpi eq, %acc, %c_neg1 : i32
+                    %tid = index.cast %i : index to i32
+                    %not_nl = scalar.cmpi ne, %tid, %c134_i32 : i32
+                    %check = scalar.andi %still, %not_nl : i1
+                    %nxt = scf.if %check -> (i32) {
+                      %ok = func.call @mask_has(%words, %tid) : (view<5xi32>, i32) -> (i1)
+                      %v = scf.select %ok, %tid, %acc : i32
+                      scf.yield %v : i32
+                    } else {
+                      scf.yield %acc : i32
+                    }
+                    scf.yield %nxt : i32
+                  }
+                  %got_mc = scalar.cmpi ne, %scan_mc, %c_neg1 : i32
+                  %r9 = scf.if %got_mc -> (i32) {
+                    scf.yield %scan_mc : i32
+                  } else {
+                    // 9. Scan printable ASCII + UTF-8 1..107 (skipping \n=95, \t=96, \r=97).
+                    %c108_end = index.constant 108 : index
+                    %c95_i32 = scalar.constant 95 : i32
+                    %c97_i32 = scalar.constant 97 : i32
+                    %scan_asc = scf.for %i = [%c1_idx to %c108_end step %c1_idx](%acc = %c_neg1 : i32) -> (i32) {
+                      %still = scalar.cmpi eq, %acc, %c_neg1 : i32
+                      %tid = index.cast %i : index to i32
+                      %lt95 = scalar.cmpi slt, %tid, %c95_i32 : i32
+                      %gt97 = scalar.cmpi sgt, %tid, %c97_i32 : i32
+                      %not_ws = scalar.ori %lt95, %gt97 : i1
+                      %check = scalar.andi %still, %not_ws : i1
+                      %nxt = scf.if %check -> (i32) {
+                        %ok = func.call @mask_has(%words, %tid) : (view<5xi32>, i32) -> (i1)
+                        %v = scf.select %ok, %tid, %acc : i32
+                        scf.yield %v : i32
+                      } else {
+                        scf.yield %acc : i32
+                      }
+                      scf.yield %nxt : i32
+                    }
+                    %got_asc = scalar.cmpi ne, %scan_asc, %c_neg1 : i32
+                    %r10 = scf.if %got_asc -> (i32) {
+                      scf.yield %scan_asc : i32
+                    } else {
+                      // 10. Full fallback scan 0..159 (covers whitespace-only states).
+                      %c0_idx = index.constant 0 : index
+                      %c160_idx = index.constant 160 : index
+                      %scan_all = scf.for %i = [%c0_idx to %c160_idx step %c1_idx](%acc = %c154 : i32) -> (i32) {
+                        %tid = index.cast %i : index to i32
+                        %ok = func.call @mask_has(%words, %tid) : (view<5xi32>, i32) -> (i1)
+                        %v = scf.select %ok, %tid, %acc : i32
+                        scf.yield %v : i32
+                      }
+                      scf.yield %scan_all : i32
+                    }
+                    scf.yield %r10 : i32
+                  }
+                  scf.yield %r9 : i32
+                }
+                scf.yield %r8 : i32
+              }
+              scf.yield %r7 : i32
+            }
+            scf.yield %r6 : i32
+          }
+          scf.yield %r5 : i32
+        }
+        scf.yield %r4 : i32
+      }
+      scf.yield %r3 : i32
+    }
+    scf.yield %r2 : i32
+  }
+  func.return %res : i32
+}
+
+kernel.def target(@target) @consume() {
+  %spans = config.get @fixture.spans : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%bias: view<1xi32>, %residual: buffer, %metadata: buffer, %origins: buffer, %arena: buffer, %tokens: buffer) {
+  %spans = config.get @fixture.spans : index
+  %span = kernel.workgroup.id<x> : index
+  %origin = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %header = buffer.view %metadata[%origin] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %count = index.cast %count32 : i32 to index
+  %live = index.cmp ult, %span, %count : index
+  scf.if %live {
+    %packets = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+    %length32 = view.load %packets[%span, 0] : view<[%spans]x9xi32> -> i32
+    %position32 = view.load %packets[%span, 1] : view<[%spans]x9xi32> -> i32
+    %source32 = view.load %packets[%span, 2] : view<[%spans]x9xi32> -> i32
+    %row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
+    %input32 = view.load %packets[%span, 4] : view<[%spans]x9xi32> -> i32
+    %length_bound = scalar.assume %length32 [range(%length32, 1, 2147483647)] : i32
+    %position_bound = scalar.assume %position32 [range(%position32, 0, 2147483646)] : i32
+    %row_bound = scalar.assume %row32 [range(%row32, 0, 2147483646)] : i32
+    %row_value = index.cast %row_bound : i32 to index
+    %input64 = scalar.extui %input32 : i32 to i64
+    %input_bound = scalar.assume %input64 [range(%input64, 0, 4294967293)] : i64
+    %length = index.cast %length_bound : i32 to index
+    %position = index.cast %position_bound : i32 to index
+    %row = index.assume %row_value [range(%row_value, 0, 2147483646)] : index
+    %record_stride = index.constant 40 : offset
+    %record_offset = index.scale %row, %record_stride : index, offset -> offset
+    %records = buffer.view %origins[%record_offset] : buffer -> view<5xi64>
+    %read64 = view.load %records[0] : view<5xi64> -> i64
+    %write64 = view.load %records[1] : view<5xi64> -> i64
+    %fork64 = view.load %records[3] : view<5xi64> -> i64
+    %position64 = scalar.extui %position32 : i32 to i64
+    %fork = scalar.cmpi eq, %position64, %fork64 : i64
+    %reader64 = scf.select %fork, %read64, %write64 : i64
+    %reader_bound = scalar.assume %reader64 [range(%reader64, 0, 9223372036854775807)] : i64
+    %writer_bound = scalar.assume %write64 [range(%write64, 0, 9223372036854775807)] : i64
+    %reader = index.cast %reader_bound : i64 to offset
+    %writer = index.cast %writer_bound : i64 to offset
+    %read_state = buffer.view %arena[%reader] : buffer -> view<1xi32>
+    %write_state = buffer.view %arena[%writer] : buffer -> view<1xi32>
+    %context = config.get @fixture.context : index
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %last_position = index.sub %context, %c1 : index
+    %last_block = index.div %last_position, %c4 : index
+    %blocks = index.add %last_block, %c1 : index
+    %c0_i32 = scalar.constant 0 : i32
+    %fresh = index.cmp eq, %position, %c0 : index
+    %initial_h, %initial_k = scf.if %fresh -> (i32, i32) {
+      scf.yield %c0_i32, %c0_i32 : i32, i32
+    } else {
+      %h = view.load %read_state[0] : view<1xi32> -> i32
+      %previous = index.sub %position, %c1 : index
+      %offset = func.call @history_offset(%origins, %row, %previous, %blocks) : (buffer, index, index, index) -> (offset)
+      %last = buffer.view %arena[%offset] : buffer -> view<1xi32>
+      %k = view.load %last[0] : view<1xi32> -> i32
+      scf.yield %h, %k : i32, i32
+    }
+    %bias_value = view.load %bias[0] : view<1xi32> -> i32
+    %token_bytes64 = scalar.constant 4 : i64
+    %input_bytes64 = scalar.muli %input_bound, %token_bytes64 : i64
+    %input_origin = index.cast %input_bytes64 : i64 to offset
+    %stride = index.constant 4 : offset
+    %c5_i32 = scalar.constant 5 : i32
+    %c7_i32 = scalar.constant 7 : i32
+    %c1_i32 = scalar.constant 1 : i32
+    %c2_i32 = scalar.constant 2 : i32
+    %c97 = scalar.constant 97 : i32
+    %c101 = scalar.constant 101 : i32
+    %final_h, %final_k, %last_tok = scf.for %i = [%c0 to %length step %c1](%h = %initial_h : i32, %k = %initial_k : i32, %lt = %c0_i32 : i32) -> (i32, i32, i32) {
+      %input_relative = index.scale %i, %stride : index, offset -> offset
+      %input_offset = index.add %input_origin, %input_relative : offset
+      %ids = buffer.view %tokens[%input_offset] : buffer -> view<1xi32>
+      %token = view.load %ids[0] : view<1xi32> -> i32
+      %scaled_h = scalar.muli %h, %c5_i32 : i32
+      %with_token = scalar.addi %scaled_h, %token : i32
+      %with_bias = scalar.addi %with_token, %bias_value : i32
+      %next_h = scalar.remui %with_bias, %c97 : i32
+      %absolute = index.add %position, %i : index
+      %ordinal32 = index.cast %i : index to i32
+      %source_delta32 = scalar.muli %ordinal32, %c2_i32 : i32
+      %absolute_source32 = scalar.addi %source32, %source_delta32 : i32
+      %absolute_position32 = scalar.shrui %absolute_source32, %c1_i32 : i32
+      %scaled_k = scalar.muli %k, %c7_i32 : i32
+      %with_h = scalar.addi %scaled_k, %next_h : i32
+      %with_position = scalar.addi %with_h, %absolute_position32 : i32
+      %next_k = scalar.remui %with_position, %c101 : i32
+      %offset = func.call @history_offset(%origins, %row, %absolute, %blocks) : (buffer, index, index, index) -> (offset)
+      %cache = buffer.view %arena[%offset] : buffer -> view<1xi32>
+      view.store %next_k, %cache[0] : i32, view<1xi32>
+      scf.yield %next_h, %next_k, %token : i32, i32, i32
+    }
+    view.store %final_h, %write_state[0] : i32, view<1xi32>
+    %hidden = buffer.view %residual[%origin] : buffer -> view<[%spans]x2xi32>
+    view.store %final_h, %hidden[%span, 0] : i32, view<[%spans]x2xi32>
+    view.store %last_tok, %hidden[%span, 1] : i32, view<[%spans]x2xi32>
+  }
+  kernel.return
+}
+
+kernel.def target(@target) @select() {
+  %spans = config.get @fixture.spans : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%residual: buffer, %metadata: buffer, %origins: buffer, %arena: buffer, %outputs: buffer) {
+  %spans = config.get @fixture.spans : index
+  %span = kernel.workgroup.id<x> : index
+  %origin = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %header = buffer.view %metadata[%origin] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %count = index.cast %count32 : i32 to index
+  %live = index.cmp ult, %span, %count : index
+  scf.if %live {
+    %packets = buffer.view %metadata[%c16] : buffer -> view<[%spans]x9xi32>
+    %flags = view.load %packets[%span, 6] : view<[%spans]x9xi32> -> i32
+    %c0_i32 = scalar.constant 0 : i32
+    %c1_i32 = scalar.constant 1 : i32
+    %bits = scalar.andi %flags, %c1_i32 : i32
+    %selected = scalar.cmpi ne, %bits, %c0_i32 : i32
+    scf.if %selected {
+      %mask_hdr_idx = config.get @fixture.mask_header_offset : index
+      %mask_hdr_base = index.cast %mask_hdr_idx : index to offset
+      %slot_hdr_stride = index.constant 16 : offset
+      %slot_hdr_rel = index.scale %span, %slot_hdr_stride : index, offset -> offset
+      %slot_hdr_off = index.add %mask_hdr_base, %slot_hdr_rel : offset
+      %slot_hdr = buffer.view %metadata[%slot_hdr_off] : buffer -> view<4xi32>
+      %active = view.load %slot_hdr[0] : view<4xi32> -> i32
+      %is_masked = scalar.cmpi ne, %active, %c0_i32 : i32
+      %hidden = buffer.view %residual[%origin] : buffer -> view<[%spans]x2xi32>
+      %h = view.load %hidden[%span, 0] : view<[%spans]x2xi32> -> i32
+      %last_tok = view.load %hidden[%span, 1] : view<[%spans]x2xi32> -> i32
+      %prediction = scf.if %is_masked -> (i32) {
+        %mask_data_idx = config.get @fixture.mask_data_offset : index
+        %mask_data_base = index.cast %mask_data_idx : index to offset
+        %slot_data_stride = index.constant 32 : offset
+        %slot_data_rel = index.scale %span, %slot_data_stride : index, offset -> offset
+        %slot_data_off = index.add %mask_data_base, %slot_data_rel : offset
+        %mask_words = buffer.view %metadata[%slot_data_off] : buffer -> view<5xi32>
+        %picked = func.call @pick_masked(%mask_words, %last_tok) : (view<5xi32>, i32) -> (i32)
+        scf.yield %picked : i32
+      } else {
+        // Unconstrained fast path: deterministic ASCII 'a'/'b'/'c' and EOS on phase == 0.
+        %length32 = view.load %packets[%span, 0] : view<[%spans]x9xi32> -> i32
+        %position32 = view.load %packets[%span, 1] : view<[%spans]x9xi32> -> i32
+        %source32 = view.load %packets[%span, 2] : view<[%spans]x9xi32> -> i32
+        %row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
+        %end32 = scalar.addi %position32, %length32 : i32
+        %c2_i32 = scalar.constant 2 : i32
+        %source_length32 = scalar.muli %length32, %c2_i32 : i32
+        %source_end32 = scalar.addi %source32, %source_length32 : i32
+        %end_bound = scalar.assume %end32 [range(%end32, 1, 2147483647)] : i32
+        %row_bound = scalar.assume %row32 [range(%row32, 0, 2147483646)] : i32
+        %row_value = index.cast %row_bound : i32 to index
+        %end = index.cast %end_bound : i32 to index
+        %row = index.assume %row_value [range(%row_value, 0, 2147483646)] : index
+        %c0 = index.constant 0 : index
+        %c1 = index.constant 1 : index
+        %c4 = index.constant 4 : index
+        %context = config.get @fixture.context : index
+        %last_position = index.sub %context, %c1 : index
+        %last_block = index.div %last_position, %c4 : index
+        %blocks = index.add %last_block, %c1 : index
+        %sum = scf.for %position = [%c0 to %end step %c1](%previous = %c0_i32 : i32) -> (i32) {
+          %offset = func.call @history_offset(%origins, %row, %position, %blocks) : (buffer, index, index, index) -> (offset)
+          %cache = buffer.view %arena[%offset] : buffer -> view<1xi32>
+          %value = view.load %cache[0] : view<1xi32> -> i32
+          %next = scalar.addi %previous, %value : i32
+          scf.yield %next : i32
+        }
+        %total = scalar.addi %h, %sum : i32
+        %c3_i32 = scalar.constant 3 : i32
+        %c65_i32 = scalar.constant 65 : i32
+        %c7_i32 = scalar.constant 7 : i32
+        %rem = scalar.remui %total, %c3_i32 : i32
+        %token = scalar.addi %rem, %c65_i32 : i32
+        %source_phase = scalar.shrui %source_end32, %c1_i32 : i32
+        %phase = scalar.remui %source_phase, %c7_i32 : i32
+        %terminal = scalar.cmpi eq, %phase, %c0_i32 : i32
+        %eos = view.load %header[1] : view<4xi32> -> i32
+        %unconstrained_pick = scf.select %terminal, %eos, %token : i32
+        scf.yield %unconstrained_pick : i32
+      }
+      %result = buffer.view %outputs[%origin] : buffer -> view<[%spans]xi32>
+      view.store %prediction, %result[%span] : i32, view<[%spans]xi32>
+    }
+  }
+  kernel.return
+}
+
+command.def public @advance() launch(%weights: buffer, %residual: buffer, %metadata: buffer, %origins: buffer, %arena: buffer, %tokens: buffer, %outputs: buffer) {
+  %bias = command.parameter %weights, "bias" : view<1xi32>
+  kernel.launch @consume(%bias, %residual, %metadata, %origins, %arena, %tokens) : (view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @select(%residual, %metadata, %origins, %arena, %outputs) : (buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

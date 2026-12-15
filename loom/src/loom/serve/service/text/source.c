@@ -378,12 +378,33 @@ iree_status_t loom_serve_text_source_compile_control(
       IREE_SVL("capture_epoch"),  IREE_SVL("request_defaults"),
       IREE_SVL("prepare_request")};
   const bool encodes = options->mode == LOOM_SERVE_TEXT_MODE_ENCODE;
+  if (encodes) {
+    return loom_runtime_program_compile_service_cached(
+        jit, source->environment, &options->sources, options->sources.control,
+        IREE_ARRAYSIZE(encoding_roots), encoding_roots,
+        (iree_string_view_list_t){0}, source->host_allocator, &source->module);
+  }
+  // Probe optional logit_mask_layout BEFORE compiling so unmodified models
+  // keep the exact 20-root list and JIT cache key.
+  bool has_logit_mask_layout = false;
+  IREE_RETURN_IF_ERROR(loom_runtime_program_has_service_role_cached(
+      jit, &options->sources, options->sources.control,
+      IREE_SV("logit_mask_layout"), source->host_allocator,
+      &has_logit_mask_layout));
+  if (!has_logit_mask_layout) {
+    return loom_runtime_program_compile_service_cached(
+        jit, source->environment, &options->sources, options->sources.control,
+        IREE_ARRAYSIZE(generation_roots), generation_roots,
+        (iree_string_view_list_t){0}, source->host_allocator, &source->module);
+  }
+  iree_string_view_t roots_with_mask[IREE_ARRAYSIZE(generation_roots) + 1];
+  memcpy(roots_with_mask, generation_roots, sizeof(generation_roots));
+  roots_with_mask[IREE_ARRAYSIZE(generation_roots)] =
+      IREE_SV("logit_mask_layout");
   return loom_runtime_program_compile_service_cached(
       jit, source->environment, &options->sources, options->sources.control,
-      encodes ? IREE_ARRAYSIZE(encoding_roots)
-              : IREE_ARRAYSIZE(generation_roots),
-      encodes ? encoding_roots : generation_roots, (iree_string_view_list_t){0},
-      source->host_allocator, &source->module);
+      IREE_ARRAYSIZE(roots_with_mask), roots_with_mask,
+      (iree_string_view_list_t){0}, source->host_allocator, &source->module);
 }
 
 void loom_serve_text_source_deinitialize(loom_serve_text_source_t* source) {
