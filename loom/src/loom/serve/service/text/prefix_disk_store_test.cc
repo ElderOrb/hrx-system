@@ -855,10 +855,19 @@ TEST(PrefixDiskStoreTest,
     WriteWholeFile(model_dir + "/0000000000000003.loomkv", bad.data(),
                    bad.size());
   }
-  // 4. Unknown flags bit.
+  // 4. Unknown flags bit (bit 2, with recomputed valid metadata_sha256 so the
+  // unknown-flags check itself rejects the file).
   {
     auto bad = good_bytes;
-    iree_unaligned_store_le_u32(bad.data() + 12, 2u);
+    iree_unaligned_store_le_u32(bad.data() + 12, 4u);
+    loom_sha256_state_t sha;
+    loom_sha256_initialize(&sha);
+    loom_sha256_update(&sha, iree_make_const_byte_span(bad.data(), 96));
+    loom_sha256_update(
+        &sha, iree_make_const_byte_span(bad.data() + kHeaderBytes, 16));
+    loom_sha256_t meta_digest;
+    loom_sha256_finalize(&sha, &meta_digest);
+    memcpy(bad.data() + 96, meta_digest.bytes, 32);
     WriteWholeFile(model_dir + "/0000000000000004.loomkv", bad.data(),
                    bad.size());
   }
@@ -1964,6 +1973,274 @@ TEST(PrefixDiskStoreTest,
       store, 0, nullptr, 6, tokens.data(), false, &supersede_id, &dropped));
   EXPECT_FALSE(dropped);
 
+  loom_serve_text_prefix_disk_store_destroy(store);
+}
+
+TEST(PrefixDiskStoreTest,
+     PinnedEntriesReloadProtectAgainstSupersedeUpgradeAndEviction) {
+  TempDir dir("prefix_disk_pinned");
+  const Digest fp = MakeDigest(23);
+  const std::string model_dir = dir.path() + "/" + FingerprintSubdirName(fp);
+  const size_t payload_bytes = 512;
+  const uint64_t entry_file_bytes_4 =
+      kHeaderBytes + 4u * sizeof(int32_t) + payload_bytes;
+
+  loom_serve_text_prefix_disk_options_t options =
+      loom_serve_text_prefix_disk_options_default();
+  options.directory = dir.view();
+  options.min_tokens = 12;
+  options.min_delta_tokens = 8;
+  options.max_pending_writes = 8;
+  options.max_bytes = 64u * 1024u;
+
+  loom_serve_text_prefix_disk_store_t* store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  const std::vector<int32_t> tokens = MakeTokens(24, 100);
+  uint64_t supersede_id = 0;
+  bool dropped = false;
+
+  // 1. Pinned writes bypass min_tokens and min_delta_tokens.
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/false,
+      &supersede_id, &dropped));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped));
+  EXPECT_EQ(supersede_id, 0u);
+  EXPECT_FALSE(dropped);
+
+  loom_runtime_snapshot_t* snap4 = MakeSnapshot(payload_bytes, 4);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, /*tail=*/true, /*pinned=*/true, 0, 0, nullptr, tokens.data(),
+      snap4));
+  loom_runtime_snapshot_release(snap4);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Second pinned layer at 6 tokens (< 4 + min_delta_tokens=8) also plans and
+  // coexists without superseding layer 4.
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 6, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped));
+  EXPECT_EQ(supersede_id, 0u);
+  loom_runtime_snapshot_t* snap6 = MakeSnapshot(payload_bytes, 6);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 6, 6, /*tail=*/false, /*pinned=*/true, 0, 0, nullptr,
+      tokens.data(), snap6));
+  loom_runtime_snapshot_release(snap6);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Exact pinned duplicate rejected by plan_write_pinned and
+  // enqueue_write_pinned.
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped));
+
+  // 2. Reload preserves LOOM_PREFIX_DISK_FLAG_PINNED and finds entries below
+  // min_tokens.
+  loom_serve_text_prefix_disk_store_destroy(store);
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  loom_serve_text_prefix_disk_match_t match4 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     tokens.data(), &match4));
+  EXPECT_EQ(match4.position, 4u);
+  EXPECT_TRUE(match4.pinned);
+  EXPECT_FALSE(match4.tail);
+  const uint64_t pinned_id_4 = match4.entry_id;
+
+  WakeLatch latch;
+  loom_serve_text_prefix_disk_read_t* read = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+      store, pinned_id_4, WakeLatch::Notify, &latch, &read));
+  latch.WaitForCount(1);
+  loom_runtime_snapshot_t* loaded = nullptr;
+  uint32_t pos = 0;
+  uint32_t src_pos = 0;
+  bool tail = true;
+  bool pinned = false;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_read_take_snapshot_pinned(
+      read, &loaded, &pos, &src_pos, &tail, &pinned));
+  EXPECT_EQ(pos, 4u);
+  EXPECT_EQ(src_pos, 4u);
+  EXPECT_FALSE(tail);
+  EXPECT_TRUE(pinned);
+  VerifySnapshot(loaded, payload_bytes, 4);
+  loom_runtime_snapshot_release(loaded);
+  loom_serve_text_prefix_disk_read_cancel_and_release(read);
+
+  // 3. Tail write never supersedes a pinned ancestor — neither via plan_write
+  // nor even if a caller passes the pinned entry's id explicitly to
+  // enqueue_write.
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 16, tokens.data(), /*tail=*/true, /*pinned=*/false,
+      &supersede_id, &dropped));
+  EXPECT_EQ(supersede_id, 0u);
+  loom_runtime_snapshot_t* snap16 = MakeSnapshot(payload_bytes, 16);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 16, 16, /*tail=*/true, /*pinned=*/false, pinned_id_4, 0, nullptr,
+      tokens.data(), snap16));
+  loom_runtime_snapshot_release(snap16);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Pinned entry 4 still survives alongside unpinned entry 16.
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     tokens.data(), &match4));
+  EXPECT_EQ(match4.entry_id, pinned_id_4);
+  EXPECT_TRUE(match4.pinned);
+
+  // 4. Unpinned-to-pinned upgrade on disk supersedes the old unpinned file.
+  loom_serve_text_prefix_disk_match_t match16 = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 17,
+                                                     tokens.data(), &match16));
+  EXPECT_EQ(match16.position, 16u);
+  EXPECT_FALSE(match16.pinned);
+  EXPECT_TRUE(match16.tail);
+  const uint64_t unpinned_id_16 = match16.entry_id;
+
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 16, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped));
+  EXPECT_EQ(supersede_id, unpinned_id_16);
+  EXPECT_FALSE(dropped);
+
+  loom_runtime_snapshot_t* snap16_pin = MakeSnapshot(payload_bytes, 16);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 16, 16, /*tail=*/false, /*pinned=*/true, supersede_id, 0, nullptr,
+      tokens.data(), snap16_pin));
+  loom_runtime_snapshot_release(snap16_pin);
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+
+  // Old unpinned file must be retired; entry 16 is now pinned; total count=3.
+  loom_serve_text_prefix_disk_read_t* gone_read = nullptr;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_NOT_FOUND,
+                        loom_serve_text_prefix_disk_store_enqueue_read(
+                            store, unpinned_id_16, nullptr, nullptr,
+                            &gone_read));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 17,
+                                                     tokens.data(), &match16));
+  EXPECT_NE(match16.entry_id, unpinned_id_16);
+  EXPECT_TRUE(match16.pinned);
+  EXPECT_FALSE(match16.tail);
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 16, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped));
+  loom_serve_text_prefix_disk_stats_t stats = {};
+  loom_serve_text_prefix_disk_store_stats(store, &stats);
+  EXPECT_EQ(stats.entry_count, 3u);
+  EXPECT_EQ(ListDirectoryEntries(model_dir).size(), 3u);
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  // 5. Disk LRU eviction prefers unpinned over pinned (Passes 1-2).
+  TempDir evict_dir("prefix_disk_pin_evict");
+  options.directory = evict_dir.view();
+  options.min_tokens = 4;
+  options.min_delta_tokens = 1;
+  // Fits 2 entries of 4 tokens + 512B payload, not 3.
+  options.max_bytes = entry_file_bytes_4 * 2 + 32;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  const std::vector<int32_t> t_pin = MakeTokens(5, 1000);
+  const std::vector<int32_t> t_unpin = MakeTokens(5, 2000);
+  const std::vector<int32_t> t_new = MakeTokens(5, 3000);
+  loom_runtime_snapshot_t* s1 = MakeSnapshot(payload_bytes, 1);
+  loom_runtime_snapshot_t* s2 = MakeSnapshot(payload_bytes, 2);
+  loom_runtime_snapshot_t* s3 = MakeSnapshot(payload_bytes, 3);
+  // Write older pinned entry first, then newer unpinned entry.
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/true, 0, 0, nullptr, t_pin.data(), s1));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/false, 0, 0, nullptr, t_unpin.data(), s2));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  // Third write forces eviction -> newer unpinned entry must be evicted while
+  // older pinned entry survives!
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/false, 0, 0, nullptr, t_new.data(), s3));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  loom_runtime_snapshot_release(s1);
+  loom_runtime_snapshot_release(s2);
+  loom_runtime_snapshot_release(s3);
+
+  loom_serve_text_prefix_disk_match_t m = {};
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t_pin.data(), &m));
+  EXPECT_TRUE(m.pinned);
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                      t_unpin.data(), &m));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     t_new.data(), &m));
+  loom_serve_text_prefix_disk_store_destroy(store);
+
+  // 6. Pass 3 vs Pass 4 eviction: when ALL entries have active_reads > 0,
+  // eviction still prefers retiring the newer unpinned entry over the older
+  // pinned entry.
+  TempDir active_dir("prefix_disk_pin_active_evict");
+  const size_t big_payload = 2u * 1024u * 1024u;
+  const uint64_t big_entry_bytes =
+      kHeaderBytes + 4u * sizeof(int32_t) + big_payload;
+  options.directory = active_dir.view();
+  options.max_bytes = big_entry_bytes * 2 + 64;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &options, fp.data(), nullptr, nullptr, iree_allocator_system(), &store));
+
+  const std::vector<int32_t> ta = MakeTokens(5, 4000);
+  const std::vector<int32_t> tb = MakeTokens(5, 5000);
+  const std::vector<int32_t> tc = MakeTokens(5, 6000);
+  loom_runtime_snapshot_t* sa = MakeSnapshot(big_payload, 10);
+  loom_runtime_snapshot_t* sb = MakeSnapshot(big_payload, 20);
+  loom_runtime_snapshot_t* sc = MakeSnapshot(big_payload, 30);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/true, 0, 0, nullptr, ta.data(), sa));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/false, 0, 0, nullptr, tb.data(), sb));
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  loom_runtime_snapshot_release(sa);
+  loom_runtime_snapshot_release(sb);
+
+  loom_serve_text_prefix_disk_match_t ma = {};
+  loom_serve_text_prefix_disk_match_t mb = {};
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     ta.data(), &ma));
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     tb.data(), &mb));
+
+  // Enqueue the third write first so the worker begins writing outside
+  // store->mutex, then immediately enqueue reads on BOTH ta and tb so both
+  // entries have active_reads > 0 when execute_write acquires store->mutex and
+  // runs Pass 3 eviction (selecting unpinned tb over older pinned ta).
+  ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
+      store, 4, 4, false, /*pinned=*/false, 0, 0, nullptr, tc.data(), sc));
+  loom_runtime_snapshot_release(sc);
+  std::vector<loom_serve_text_prefix_disk_read_t*> reads;
+  for (int i = 0; i < 4; ++i) {
+    loom_serve_text_prefix_disk_read_t* ra = nullptr;
+    IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_enqueue_read(
+        store, ma.entry_id, nullptr, nullptr, &ra));
+    reads.push_back(ra);
+    loom_serve_text_prefix_disk_read_t* rb = nullptr;
+    iree_status_t st_b = loom_serve_text_prefix_disk_store_enqueue_read(
+        store, mb.entry_id, nullptr, nullptr, &rb);
+    if (iree_status_is_ok(st_b)) {
+      reads.push_back(rb);
+    } else {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_NOT_FOUND, st_b);
+    }
+  }
+  loom_serve_text_prefix_disk_store_flush_for_test(store);
+  for (auto* r : reads) {
+    loom_serve_text_prefix_disk_read_cancel_and_release(r);
+  }
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     ta.data(), &ma));
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                      tb.data(), &mb));
+  EXPECT_TRUE(loom_serve_text_prefix_disk_store_find(store, 0, nullptr, 5,
+                                                     tc.data(), &m));
   loom_serve_text_prefix_disk_store_destroy(store);
 }
 

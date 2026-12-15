@@ -1089,4 +1089,517 @@ TEST_F(SourceChatPolicyTest, CacheControlMapsBpeMergeAndMediaSpanCleanly) {
   }
 }
 
+TEST_F(SourceChatPolicyTest,
+       CacheControlTrimmedContentDuplicatesDeveloperRoleAndToolCalls) {
+  static constexpr char kTrimChatLoom[] = R"(
+func.decl import("input") @encode(%text: buffer, %flags: i32, %capacity: i64) -> (buffer, i64)
+
+func.def @join(%a: buffer, %b: buffer) -> (buffer) {
+  %c0 = index.constant 0 : offset
+  %a_length = buffer.length %a
+  %b_length = buffer.length %b
+  %size = index.add %a_length, %b_length : offset
+  %output = buffer.alloca<private> align(1) %size : buffer
+  buffer.copy %a[%c0], %output[%c0], %a_length
+  buffer.copy %b[%c0], %output[%a_length], %b_length
+  func.return %output : buffer
+}
+
+func.def @is_space(%c: i32) -> (i1) {
+  %sp = scalar.constant 32 : i32
+  %tab = scalar.constant 9 : i32
+  %nl = scalar.constant 10 : i32
+  %cr = scalar.constant 13 : i32
+  %is_sp = scalar.cmpi eq, %c, %sp : i32
+  %is_tab = scalar.cmpi eq, %c, %tab : i32
+  %is_nl = scalar.cmpi eq, %c, %nl : i32
+  %is_cr = scalar.cmpi eq, %c, %cr : i32
+  %a = scalar.ori %is_sp, %is_tab : i1
+  %b = scalar.ori %is_nl, %is_cr : i1
+  %r = scalar.ori %a, %b : i1
+  func.return %r : i1
+}
+
+func.def @trim(%s: buffer) -> (buffer) {
+  %c0_off = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %len_off = buffer.length %s
+  %len = index.cast %len_off : offset to index
+  %false = scalar.constant false : i1
+  %begin, %end, %found = scf.for %i = [%c0 to %len step %c1](%b = %len : index, %e = %c0 : index, %f = %false : i1) -> (index, index, i1) {
+    %off = index.cast %i : index to offset
+    %ch = buffer.load.i8.u %s[%off]
+    %ws = func.call @is_space(%ch) : (i32) -> (i1)
+    %non_ws = scalar.cmpi eq, %ws, %false : i1
+    %not_found = scalar.cmpi eq, %f, %false : i1
+    %is_first = scalar.andi %non_ws, %not_found : i1
+    %nb = scf.select %is_first, %i, %b : index
+    %next_i = index.add %i, %c1 : index
+    %ne = scf.select %non_ws, %next_i, %e : index
+    %nf = scalar.ori %f, %non_ws : i1
+    scf.yield %nb, %ne, %nf : index, index, i1
+  }
+  %out = scf.if %found -> (buffer) {
+    %b_off = index.cast %begin : index to offset
+    %e_off = index.cast %end : index to offset
+    %out_len = index.sub %e_off, %b_off : offset
+    %res = buffer.alloca<private> align(1) %out_len : buffer
+    buffer.copy %s[%b_off], %res[%c0_off], %out_len
+    scf.yield %res : buffer
+  } else {
+    %empty = buffer.constant utf8("") : buffer
+    scf.yield %empty : buffer
+  }
+  func.return %out : buffer
+}
+
+func.def public @model_name() -> (buffer) {
+  %name = buffer.constant utf8("trim-chat") : buffer
+  func.return %name : buffer
+}
+
+func.def public @chat_reasoning() -> (i32, i32, i32) {
+  %c0 = scalar.constant 0 : i32
+  func.return %c0, %c0, %c0 : i32, i32, i32
+}
+
+func.def public @chat_image_limits() -> (i64, i64, i64, i64, i64) {
+  %c0 = scalar.constant 0 : i64
+  func.return %c0, %c0, %c0, %c0, %c0 : i64, i64, i64, i64, i64
+}
+
+func.def public @request_defaults(%options: buffer) -> (buffer) {
+  %empty = buffer.constant utf8("") : buffer
+  func.return %empty : buffer
+}
+
+func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  func.return %request : buffer
+}
+
+func.def public @chat_begin(%request: buffer, %tools: buffer) -> (buffer, i64) {
+  %c2 = index.constant 2 : offset
+  %c0_i64 = scalar.constant 0 : i64
+  %tlen = buffer.length %tools
+  %has_tools = index.cmp ugt, %tlen, %c2 : offset
+  %tag = buffer.constant utf8("<tools/>") : buffer
+  %empty = buffer.constant utf8("") : buffer
+  %prefix = scf.select %has_tools, %tag, %empty : buffer
+  func.return %prefix, %c0_i64 : buffer, i64
+}
+
+func.def public @chat_message(%raw: buffer, %role: buffer, %content: buffer, %parts: buffer, %frames: buffer, %reasoning: buffer, %calls: buffer, %state: i64, %ordinal: i64, %fields: i64, %part_count: i64) -> (buffer, i64, buffer, i64) {
+  %open = buffer.constant utf8("<|im_start|>") : buffer
+  %nl = buffer.constant utf8("\n") : buffer
+  %close = buffer.constant utf8("<|im_end|>\n") : buffer
+  %trimmed = func.call @trim(%content) : (buffer) -> (buffer)
+  %h0 = func.call @join(%open, %role) : (buffer, buffer) -> (buffer)
+  %h1 = func.call @join(%h0, %nl) : (buffer, buffer) -> (buffer)
+  %b0 = func.call @join(%h1, %trimmed) : (buffer, buffer) -> (buffer)
+  %b1 = func.call @join(%b0, %calls) : (buffer, buffer) -> (buffer)
+  %res = func.call @join(%b1, %close) : (buffer, buffer) -> (buffer)
+  %c1 = scalar.constant 1 : i64
+  %next = scalar.addi %state, %c1 : i64
+  %empty = buffer.constant utf8("") : buffer
+  %c0 = scalar.constant 0 : i64
+  func.return %res, %next, %empty, %c0 : buffer, i64, buffer, i64
+}
+
+func.def public @chat_end(%state: i64) -> (buffer, i64) {
+  %prefix = buffer.constant utf8("<|im_start|>assistant\n") : buffer
+  func.return %prefix, %state : buffer, i64
+}
+
+func.def public @render_tool(%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {
+  %label = buffer.constant utf8(": ") : buffer
+  %nl = buffer.constant utf8("\n") : buffer
+  %p0 = func.call @join(%name, %label) : (buffer, buffer) -> (buffer)
+  %p1 = func.call @join(%p0, %arguments) : (buffer, buffer) -> (buffer)
+  %res = func.call @join(%p1, %nl) : (buffer, buffer) -> (buffer)
+  %length = buffer.length %res
+  %count = index.cast %length : offset to i64
+  func.return %res, %count : buffer, i64
+}
+
+func.def public @prepare_input(%text: buffer, %markers: buffer, %marker_count: i64, %format: i32, %boundary: i32, %capacity: i64) -> (buffer, i64, buffer) {
+  %add_special_tokens = scalar.constant 4 : i32
+  %c1 = scalar.constant 1 : i64
+  %measure = scalar.constant -1 : i64
+  %measuring = scalar.cmpi eq, %capacity, %measure : i64
+  %bounded_probe = scalar.addi %capacity, %c1 : i64
+  %probe = scf.select %measuring, %measure, %bounded_probe : i64
+  %tokens, %count = func.call @encode(%text, %add_special_tokens, %probe) : (buffer, i32, i64) -> (buffer, i64)
+  %fits = scalar.cmpi ule, %count, %capacity : i64
+  %empty = buffer.constant utf8("") : buffer
+  %output = scf.select %fits, %tokens, %empty : buffer
+  func.return %output, %count, %empty : buffer, i64, buffer
+}
+
+func.def public @output_next(%response: buffer, %previous: i64, %state: i64, %phase: i32) -> (i64, i64, i64, i64) {
+  %length = buffer.length %response
+  %end = index.cast %length : offset to i64
+  %content = scalar.constant 1 : i64
+  func.return %content, %previous, %end, %state : i64, i64, i64, i64
+}
+
+func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
+  %empty = buffer.constant utf8("[]") : buffer
+  func.return %empty : buffer
+}
+
+func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buffer, %reasoning: buffer, %tools: buffer, %initial_state: i64, %final_state: i64) -> (buffer, i32) {
+  %c0 = scalar.constant 0 : i32
+  func.return %prompt, %c0 : buffer, i32
+}
+)";
+
+  const iree_file_toc_t* entries = loom_chat_policy_data_create();
+  std::vector<loom_runtime_package_file_t> files;
+  files.reserve(loom_chat_policy_data_size() + 1);
+  for (size_t i = 0; i < loom_chat_policy_data_size(); ++i) {
+    files.push_back({
+        .path = iree_make_cstring_view(entries[i].name),
+        .contents =
+            iree_make_const_byte_span(entries[i].data, entries[i].size),
+    });
+  }
+  files.push_back({
+      .path = IREE_SV("trim_chat.loom"),
+      .contents =
+          iree_make_const_byte_span(kTrimChatLoom, strlen(kTrimChatLoom)),
+  });
+  loom_runtime_package_t* local_package = nullptr;
+  IREE_ASSERT_OK(loom_runtime_package_create(IREE_SV("model.json"),
+                                             files.size(), files.data(),
+                                             host_allocator_, &local_package));
+  const loom_runtime_sources_t sources = {
+      .control = IREE_SV("trim_chat.loom"),
+      .package = local_package,
+  };
+  loom_runtime_compilation_report_t report = {};
+  loom_serve_test_text_policy_t* trim_owner = nullptr;
+  auto alloc_status = loom_serve_test_text_policy_allocate(
+      &sources, IREE_SV("tokenizer.json"), IREE_SV("{}"), &report,
+      host_allocator_, &trim_owner);
+  loom_output_stream_t diagnostics;
+  loom_output_stream_for_file(stderr, &diagnostics);
+  IREE_EXPECT_OK(loom_runtime_compilation_write(&report, &diagnostics));
+  IREE_ASSERT_OK(alloc_status);
+  const auto* trim_policy = loom_serve_test_text_policy_chat(trim_owner);
+
+  // 1. Trimmed leading/trailing whitespace + duplicate unmarked text part
+  // before a marked duplicate text part: must advance monotonically past the
+  // first unmarked "ab" and place the breakpoint after the second "ab".
+  {
+    const std::string body =
+        R"({"model":"trim-chat","messages":[{"role":"user","content":[)"
+        R"({"type":"text","text":"  ab"},)"
+        R"({"type":"text","text":"ab","cache_control":{"type":"ephemeral"}},)"
+        R"({"type":"text","text":"xa  "}]}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        trim_policy, trim_policy->name, iree_make_cstring_view(body.c_str()), 1,
+        4, host_allocator_, &chat));
+    const std::string expected_prefix = "<|im_start|>user\nabab";
+    const std::string expected_prompt =
+        "<|im_start|>user\nababxa<|im_end|>\n<|im_start|>assistant\n";
+    EXPECT_TRUE(iree_string_view_equal(
+        iree_string_builder_view(&chat.prompt),
+        iree_make_cstring_view(expected_prompt.c_str())));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], expected_prefix.size());
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 2. Leading all-whitespace "\n" part gets trimmed away by the template:
+  // must NOT match the "\n" inside "<|im_start|>user\n".
+  {
+    const std::string body =
+        R"({"model":"trim-chat","messages":[{"role":"user","content":[)"
+        R"({"type":"text","text":"\n"},)"
+        R"({"type":"text","text":"ab","cache_control":{"type":"ephemeral"}},)"
+        R"({"type":"text","text":"xa"}]}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        trim_policy, trim_policy->name, iree_make_cstring_view(body.c_str()), 2,
+        4, host_allocator_, &chat));
+    const std::string expected_prefix = "<|im_start|>user\nab";
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], expected_prefix.size());
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 3. "developer" role at message 0 pairs with tools[] cache_control just
+  // like "system" so the breakpoint lands after the combined tools+developer
+  // block rather than splitting between them.
+  {
+    const std::string body =
+        R"({"model":"trim-chat","tools":[{"type":"function","function":{"name":"f"},"cache_control":{"type":"ephemeral"}}],)"
+        R"("messages":[{"role":"developer","content":"abx"},{"role":"user","content":"abb"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        trim_policy, trim_policy->name, iree_make_cstring_view(body.c_str()), 3,
+        4, host_allocator_, &chat));
+    const std::string expected_block =
+        "<tools/><|im_start|>developer\nabx<|im_end|>\n";
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], expected_block.size());
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 4. Assistant message carrying BOTH content[] (last part marked) AND
+  // tool_calls must place the content breakpoint at the end of content text,
+  // BEFORE the rendered tool_calls rather than snapping to prompt_after.
+  {
+    const std::string body =
+        R"({"model":"trim-chat","messages":[)"
+        R"({"role":"assistant","content":[)"
+        R"({"type":"text","text":"ab"},)"
+        R"({"type":"text","text":"xa","cache_control":{"type":"ephemeral"}})"
+        R"(],"tool_calls":[{"id":"c1","type":"function","function":{"name":"fn","arguments":"{}"}}]},)"
+        R"({"role":"user","content":"bb"}]})";
+    loom_serve_text_chat_t chat = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        trim_policy, trim_policy->name, iree_make_cstring_view(body.c_str()), 4,
+        4, host_allocator_, &chat));
+    const std::string expected_prefix = "<|im_start|>assistant\nabxa";
+    const std::string expected_msg =
+        "<|im_start|>assistant\nabxafn: {}\n<|im_end|>\n";
+    EXPECT_TRUE(iree_string_view_starts_with(
+        iree_string_builder_view(&chat.prompt),
+        iree_make_cstring_view(expected_msg.c_str())));
+    ASSERT_EQ(chat.cache_breakpoints.count, 1u);
+    EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], expected_prefix.size());
+    loom_serve_text_chat_deinitialize(&chat);
+  }
+
+  // 5. Retained row continuation (retained == true) skips breakpoint mapping
+  // cleanly so continuation suffixes never carry stale full-prompt indices.
+  {
+    const auto* base_policy = loom_serve_test_text_policy_chat(policy_owner_);
+    const auto* base_tokenizer =
+        loom_serve_test_text_policy_tokenizer(policy_owner_);
+    const std::string first_body =
+        R"({"model":"fixture-text","messages":[{"role":"user","content":"abxa"}]})";
+    const std::string next_body =
+        R"({"model":"fixture-text","messages":[)"
+        R"({"role":"user","content":"abxa","cache_control":{"type":"ephemeral"}},)"
+        R"({"role":"assistant","content":"b"},)"
+        R"({"role":"user","content":"xa","cache_control":{"type":"ephemeral"}},)"
+        R"({"role":"user","content":"b"}]})";
+    loom_serve_text_chat_t first = {};
+    loom_serve_text_chat_t next = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        base_policy, base_policy->name,
+        iree_make_cstring_view(first_body.c_str()), 5, 4, host_allocator_,
+        &first));
+    IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+        base_policy, base_policy->name,
+        iree_make_cstring_view(next_body.c_str()), 6, 4, host_allocator_,
+        &next));
+    ASSERT_EQ(next.cache_breakpoints.count, 2u);
+    loom_serve_text_tool_calls_t tools;
+    loom_serve_text_tool_calls_initialize(host_allocator_, &tools);
+    loom_serve_text_chat_scratch_t completion_scratch;
+    loom_serve_text_chat_scratch_initialize(host_allocator_,
+                                            &completion_scratch);
+    loom_serve_text_chat_completion_t completion = {};
+    IREE_ASSERT_OK(loom_serve_text_chat_complete(
+        &first, IREE_SV("b"), false, 1, &tools, &completion_scratch,
+        host_allocator_, &completion));
+    const loom_serve_text_input_prefix_t prefix = {
+        .completion = &completion,
+        .position = 4,
+        .token = 1,
+        .boundary = LOOM_SERVE_TEXT_CHAT_BOUNDARY_OPEN,
+    };
+    loom_serve_text_input_t input = {};
+    IREE_ASSERT_OK(loom_serve_text_input_prepare(
+        &next, prefix, /*require_prefix=*/true, 96, base_tokenizer, &input,
+        host_allocator_));
+    EXPECT_EQ(input.retained_count, 4u);
+    EXPECT_EQ(input.breakpoint_count, 0u);
+    loom_serve_text_input_deinitialize(&input, host_allocator_);
+    loom_serve_text_chat_completion_deinitialize(&completion);
+    loom_serve_text_chat_scratch_deinitialize(&completion_scratch);
+    loom_serve_text_tool_calls_deinitialize(&tools);
+    loom_serve_text_chat_deinitialize(&next);
+    loom_serve_text_chat_deinitialize(&first);
+  }
+
+  loom_serve_test_text_policy_free(trim_owner);
+  loom_runtime_package_release(local_package);
+}
+
+TEST_F(SourceChatPolicyTest,
+       CacheControlByteLevelPartialUtf8BacksOffWithoutOvershoot) {
+  static constexpr char kRawChatLoom[] = R"(
+func.decl import("input") @encode(%text: buffer, %flags: i32, %capacity: i64) -> (buffer, i64)
+
+func.def public @model_name() -> (buffer) {
+  %name = buffer.constant utf8("byte-level-chat") : buffer
+  func.return %name : buffer
+}
+
+func.def public @chat_reasoning() -> (i32, i32, i32) {
+  %c0 = scalar.constant 0 : i32
+  func.return %c0, %c0, %c0 : i32, i32, i32
+}
+
+func.def public @chat_image_limits() -> (i64, i64, i64, i64, i64) {
+  %c0 = scalar.constant 0 : i64
+  func.return %c0, %c0, %c0, %c0, %c0 : i64, i64, i64, i64, i64
+}
+
+func.def public @request_defaults(%options: buffer) -> (buffer) {
+  %empty = buffer.constant utf8("") : buffer
+  func.return %empty : buffer
+}
+
+func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  func.return %request : buffer
+}
+
+func.def public @chat_begin(%request: buffer, %tools: buffer) -> (buffer, i64) {
+  %empty = buffer.constant utf8("") : buffer
+  %c0 = scalar.constant 0 : i64
+  func.return %empty, %c0 : buffer, i64
+}
+
+func.def public @chat_message(%raw: buffer, %role: buffer, %content: buffer, %parts: buffer, %frames: buffer, %reasoning: buffer, %calls: buffer, %state: i64, %ordinal: i64, %fields: i64, %part_count: i64) -> (buffer, i64, buffer, i64) {
+  %c1 = scalar.constant 1 : i64
+  %next = scalar.addi %state, %c1 : i64
+  %empty = buffer.constant utf8("") : buffer
+  %c0 = scalar.constant 0 : i64
+  func.return %content, %next, %empty, %c0 : buffer, i64, buffer, i64
+}
+
+func.def public @chat_end(%state: i64) -> (buffer, i64) {
+  %empty = buffer.constant utf8("") : buffer
+  func.return %empty, %state : buffer, i64
+}
+
+func.def public @render_tool(%name: buffer, %arguments: buffer, %ordinal: i64) -> (buffer, i64) {
+  %empty = buffer.constant utf8("") : buffer
+  %c0 = scalar.constant 0 : i64
+  func.return %empty, %c0 : buffer, i64
+}
+
+func.def public @prepare_input(%text: buffer, %markers: buffer, %marker_count: i64, %format: i32, %boundary: i32, %capacity: i64) -> (buffer, i64, buffer) {
+  %add_special_tokens = scalar.constant 4 : i32
+  %c1 = scalar.constant 1 : i64
+  %measure = scalar.constant -1 : i64
+  %measuring = scalar.cmpi eq, %capacity, %measure : i64
+  %bounded_probe = scalar.addi %capacity, %c1 : i64
+  %probe = scf.select %measuring, %measure, %bounded_probe : i64
+  %tokens, %count = func.call @encode(%text, %add_special_tokens, %probe) : (buffer, i32, i64) -> (buffer, i64)
+  %fits = scalar.cmpi ule, %count, %capacity : i64
+  %empty = buffer.constant utf8("") : buffer
+  %output = scf.select %fits, %tokens, %empty : buffer
+  func.return %output, %count, %empty : buffer, i64, buffer
+}
+
+func.def public @output_next(%response: buffer, %previous: i64, %state: i64, %phase: i32) -> (i64, i64, i64, i64) {
+  %length = buffer.length %response
+  %end = index.cast %length : offset to i64
+  %content = scalar.constant 1 : i64
+  func.return %content, %previous, %end, %state : i64, i64, i64, i64
+}
+
+func.def public @parse_tools(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
+  %empty = buffer.constant utf8("[]") : buffer
+  func.return %empty : buffer
+}
+
+func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buffer, %reasoning: buffer, %tools: buffer, %initial_state: i64, %final_state: i64) -> (buffer, i32) {
+  %c0 = scalar.constant 0 : i32
+  func.return %prompt, %c0 : buffer, i32
+}
+)";
+
+  // ByteLevel BPE tokenizer where token 5 ("\u0120\u00C3") encodes [0x20, 0xC3]
+  // — space followed by the UTF-8 lead byte of Italian 'à' (0xC3 0xA0) — while
+  // token 4 ("\u0142") encodes the trailing byte 0xA0.
+  static constexpr char kByteLevelTokenizerJson[] = R"({
+  "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+  "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+  "model": {
+    "type": "BPE",
+    "byte_fallback": false,
+    "vocab": {
+      "a": 0,
+      "b": 1,
+      "\u0120": 2,
+      "\u00C3": 3,
+      "\u0142": 4,
+      "\u0120\u00C3": 5,
+      "x": 6
+    },
+    "merges": [["\u0120", "\u00C3"]]
+  }
+})";
+
+  const loom_runtime_package_file_t files[] = {
+      {.path = IREE_SV("raw_chat.loom"),
+       .contents =
+           iree_make_const_byte_span(kRawChatLoom, strlen(kRawChatLoom))},
+      {.path = IREE_SV("tokenizer_byte_level.json"),
+       .contents = iree_make_const_byte_span(kByteLevelTokenizerJson,
+                                             strlen(kByteLevelTokenizerJson))},
+  };
+  loom_runtime_package_t* local_package = nullptr;
+  IREE_ASSERT_OK(loom_runtime_package_create(
+      IREE_SV("model.json"), sizeof(files) / sizeof(files[0]), files,
+      host_allocator_, &local_package));
+  const loom_runtime_sources_t sources = {
+      .control = IREE_SV("raw_chat.loom"),
+      .package = local_package,
+  };
+  loom_runtime_compilation_report_t report = {};
+  loom_serve_test_text_policy_t* bl_owner = nullptr;
+  auto alloc_status = loom_serve_test_text_policy_allocate(
+      &sources, IREE_SV("tokenizer_byte_level.json"), IREE_SV("{}"), &report,
+      host_allocator_, &bl_owner);
+  loom_output_stream_t diagnostics;
+  loom_output_stream_for_file(stderr, &diagnostics);
+  IREE_EXPECT_OK(loom_runtime_compilation_write(&report, &diagnostics));
+  IREE_ASSERT_OK(alloc_status);
+  const auto* bl_policy = loom_serve_test_text_policy_chat(bl_owner);
+  const auto* bl_tokenizer = loom_serve_test_text_policy_tokenizer(bl_owner);
+
+  // Prompt bytes: "ab " (3 bytes) + "\xc3\xa0" ('à', 2 bytes) + "x" (1 byte).
+  // BPE tokens: [0("a"), 1("b"), 5("ĠÃ"=[0x20,0xC3]), 4("ł"=[0xA0]), 6("x")].
+  // After decoding token 2 ("ĠÃ"), emitted decoded_bytes == 3 == bp[0], BUT
+  // byte 0xC3 is buffered pending in the ByteLevel decoder! The mapper MUST
+  // back off bp[0] to token index 2 (strictly before "ĠÃ"), NOT overshoot to 3.
+  // bp[1] at byte 5 aligns cleanly after token 3 ("ł") completes 'à' -> index 4.
+  const std::string body =
+      std::string(R"({"model":"byte-level-chat","messages":[)") +
+      R"({"role":"user","content":"ab ","cache_control":{"type":"ephemeral"}},)" +
+      "{\"role\":\"user\",\"content\":\"\xc3\xa0\",\"cache_control\":{\"type\":\"ephemeral\"}}," +
+      R"({"role":"user","content":"x"}]})";
+  loom_serve_text_chat_t chat = {};
+  IREE_ASSERT_OK(loom_serve_text_chat_initialize(
+      bl_policy, bl_policy->name, iree_make_cstring_view(body.c_str()), 1, 4,
+      host_allocator_, &chat));
+  ASSERT_EQ(chat.cache_breakpoints.count, 2u);
+  EXPECT_EQ(chat.cache_breakpoints.byte_offsets[0], 3u);
+  EXPECT_EQ(chat.cache_breakpoints.byte_offsets[1], 5u);
+
+  loom_serve_text_input_t input = {};
+  IREE_ASSERT_OK(loom_serve_text_input_prepare(
+      &chat, {}, false, 96, bl_tokenizer, &input, host_allocator_));
+  EXPECT_EQ(std::vector<int32_t>(input.tokens, input.tokens + input.count),
+            (std::vector<int32_t>{0, 1, 5, 4, 6}));
+  ASSERT_EQ(input.breakpoint_count, 2u);
+  EXPECT_EQ(input.breakpoints[0], 2u);
+  EXPECT_EQ(input.breakpoints[1], 4u);
+
+  loom_serve_text_input_deinitialize(&input, host_allocator_);
+  loom_serve_text_chat_deinitialize(&chat);
+  loom_serve_test_text_policy_free(bl_owner);
+  loom_runtime_package_release(local_package);
+}
+
 }  // namespace

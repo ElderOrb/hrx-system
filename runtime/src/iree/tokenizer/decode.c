@@ -1109,3 +1109,25 @@ iree_status_t iree_tokenizer_decode_state_finalize(
       state, iree_tokenizer_token_id_list_empty(), text_output, true, &consumed,
       out_text_length);
 }
+
+bool iree_tokenizer_decode_state_has_pending(
+    const iree_tokenizer_decode_state_t* state) {
+  if (!state) {
+    return false;
+  }
+  if (state->byte_fallback_pending_count > 0 ||
+      state->partial_byte_token_offset != state->partial_byte_token_end ||
+      state->strings_consumed < state->string_count ||
+      state->transform_read < state->transform_write) {
+    return true;
+  }
+  if (state->decoder_state &&
+      iree_tokenizer_decoder_state_has_pending(state->decoder_state)) {
+    return true;
+  }
+  if (state->transform_state &&
+      iree_tokenizer_normalizer_state_has_pending(state->transform_state)) {
+    return true;
+  }
+  return false;
+}

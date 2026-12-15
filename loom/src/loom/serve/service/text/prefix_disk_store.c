@@ -644,8 +644,17 @@ static void loom_prefix_disk_evict_locked(
         }
       }
     }
-    // Pass 3: fallback to oldest live entry with active reads (file remains on
+    // Pass 3: oldest non-pinned live entry with active reads (file remains on
     // disk in retired list until active_reads drains to zero).
+    if (!victim) {
+      for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
+        if (e == protected_entry || e->removed || e->pinned) continue;
+        if (!victim || e->last_used_serial < victim->last_used_serial) {
+          victim = e;
+        }
+      }
+    }
+    // Pass 4: fallback to oldest pinned live entry with active reads.
     if (!victim) {
       for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
         if (e == protected_entry || e->removed) continue;
@@ -665,11 +674,12 @@ static void loom_prefix_disk_evict_locked(
 static bool loom_prefix_disk_has_exact_match_locked(
     const loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens,
-    bool include_inflight) {
+    iree_host_size_t token_count, const int32_t* tokens, bool include_inflight,
+    bool require_pinned) {
   for (const loom_prefix_disk_entry_t* e = store->entries_head; e;
        e = e->next) {
     if (e->removed) continue;
+    if (require_pinned && !e->pinned) continue;
     if (e->token_count == token_count &&
         loom_prefix_disk_media_equal(e->media_digest_count, e->media_digests,
                                      media_digest_count, media_digests) &&
@@ -680,7 +690,7 @@ static bool loom_prefix_disk_has_exact_match_locked(
   if (!include_inflight) return false;
   if (store->active_write) {
     const loom_prefix_disk_write_job_t* j = store->active_write;
-    if (j->position == token_count &&
+    if ((!require_pinned || j->pinned) && j->position == token_count &&
         loom_prefix_disk_media_equal(j->media_digest_count, j->media_digests,
                                      media_digest_count, media_digests) &&
         loom_prefix_disk_tokens_prefix_equal(token_count, j->tokens, tokens)) {
@@ -689,7 +699,7 @@ static bool loom_prefix_disk_has_exact_match_locked(
   }
   for (const loom_prefix_disk_write_job_t* j = store->write_head; j;
        j = j->next) {
-    if (j->position == token_count &&
+    if ((!require_pinned || j->pinned) && j->position == token_count &&
         loom_prefix_disk_media_equal(j->media_digest_count, j->media_digests,
                                      media_digest_count, media_digests) &&
         loom_prefix_disk_tokens_prefix_equal(token_count, j->tokens, tokens)) {
@@ -1040,11 +1050,15 @@ static iree_status_t loom_prefix_disk_scan_directory(
     }
 
     if (existing) {
-      const bool entry_is_newer =
-          (entry->created_ns > existing->created_ns) ||
-          (entry->created_ns == existing->created_ns &&
-           entry->entry_id > existing->entry_id);
-      if (entry_is_newer) {
+      // Prefer pinned over unpinned across crash-recovery duplicates; break
+      // ties on newer created_ns, then higher entry_id.
+      const bool entry_wins =
+          (entry->pinned && !existing->pinned) ||
+          (entry->pinned == existing->pinned &&
+           ((entry->created_ns > existing->created_ns) ||
+            (entry->created_ns == existing->created_ns &&
+             entry->entry_id > existing->entry_id)));
+      if (entry_wins) {
         loom_prefix_disk_list_remove(&store->entries_head, &store->entries_tail,
                                      existing);
         --store->stats.entry_count;
@@ -1479,7 +1493,8 @@ static void loom_prefix_disk_execute_write(
     ++store->stats.errors;
   } else if (loom_prefix_disk_has_exact_match_locked(
                  store, wjob->media_digest_count, wjob->media_digests,
-                 wjob->position, wjob->tokens, /*include_inflight=*/false)) {
+                 wjob->position, wjob->tokens, /*include_inflight=*/false,
+                 /*require_pinned=*/wjob->pinned)) {
     // Defensive dedup: unlink redundant newly written file.
     new_entry->entry_id = wjob->entry_id;
     new_entry->next = to_unlink;
@@ -1510,14 +1525,42 @@ static void loom_prefix_disk_execute_write(
     ++store->stats.writes;
     store->stats.write_bytes += new_entry->payload_bytes;
 
-    // Supersede older tail ancestor AFTER new file is durable and indexed.
+    // Supersede older unpinned entry AFTER new file is durable and indexed.
+    // Never supersede a pinned entry; for pinned writes, only supersede an
+    // exact-matching unpinned entry (upgrade) rather than shorter ancestors.
     if (wjob->supersede_id != 0) {
       for (loom_prefix_disk_entry_t* e = store->entries_head; e; e = e->next) {
-        if (e != new_entry && !e->removed &&
-            e->entry_id == wjob->supersede_id) {
+        if (e != new_entry && !e->removed && !e->pinned &&
+            e->entry_id == wjob->supersede_id &&
+            (!wjob->pinned ||
+             (e->token_count == new_entry->token_count &&
+              loom_prefix_disk_media_equal(e->media_digest_count,
+                                           e->media_digests,
+                                           new_entry->media_digest_count,
+                                           new_entry->media_digests) &&
+              loom_prefix_disk_tokens_prefix_equal(
+                  new_entry->token_count, e->tokens, new_entry->tokens)))) {
           loom_prefix_disk_retire_live_entry_locked(store, e, &to_unlink);
           break;
         }
+      }
+    }
+    if (wjob->pinned) {
+      // Also retire any unpinned exact-match entry (e.g. an unpinned write
+      // that was in-flight at plan time and finished before this pinned write).
+      for (loom_prefix_disk_entry_t* e = store->entries_head; e;) {
+        loom_prefix_disk_entry_t* next = e->next;
+        if (e != new_entry && !e->removed && !e->pinned &&
+            e->token_count == new_entry->token_count &&
+            loom_prefix_disk_media_equal(e->media_digest_count,
+                                         e->media_digests,
+                                         new_entry->media_digest_count,
+                                         new_entry->media_digests) &&
+            loom_prefix_disk_tokens_prefix_equal(
+                new_entry->token_count, e->tokens, new_entry->tokens)) {
+          loom_prefix_disk_retire_live_entry_locked(store, e, &to_unlink);
+        }
+        e = next;
       }
     }
 
@@ -1929,7 +1972,9 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
   if (store->active_write) {
     const loom_prefix_disk_write_job_t* j = store->active_write;
     if ((iree_host_size_t)j->position <= token_count &&
-        (iree_host_size_t)j->position > best_count &&
+        ((iree_host_size_t)j->position > best_count ||
+         ((iree_host_size_t)j->position == best_count && j->pinned &&
+          !best_pinned)) &&
         loom_prefix_disk_media_equal(j->media_digest_count, j->media_digests,
                                      media_digest_count, media_digests) &&
         loom_prefix_disk_tokens_prefix_equal(j->position, j->tokens, tokens)) {
@@ -1943,7 +1988,9 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
   for (const loom_prefix_disk_write_job_t* j = store->write_head; j;
        j = j->next) {
     if ((iree_host_size_t)j->position <= token_count &&
-        (iree_host_size_t)j->position > best_count &&
+        ((iree_host_size_t)j->position > best_count ||
+         ((iree_host_size_t)j->position == best_count && j->pinned &&
+          !best_pinned)) &&
         loom_prefix_disk_media_equal(j->media_digest_count, j->media_digests,
                                      media_digest_count, media_digests) &&
         loom_prefix_disk_tokens_prefix_equal(j->position, j->tokens, tokens)) {
@@ -1956,7 +2003,7 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
   }
 
   bool result = true;
-  if (best_count == token_count) {
+  if (best_count == token_count && (!pinned || best_pinned)) {
     result = false;
   } else if (!pinned && best_count > 0 &&
              (token_count - best_count) < store->min_delta_tokens) {
@@ -1966,6 +2013,9 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
       *out_dropped = true;
     }
     result = false;
+  } else if (pinned && best_count == token_count && best_is_persisted &&
+             !best_pinned && out_supersede_id) {
+    *out_supersede_id = best_entry_id;
   } else if (tail && !pinned && best_is_persisted && best_tail &&
              !best_pinned && out_supersede_id) {
     *out_supersede_id = best_entry_id;
@@ -2037,7 +2087,7 @@ bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
   }
   if (loom_prefix_disk_has_exact_match_locked(
           store, media_digest_count, media_digests, position, tokens,
-          /*include_inflight=*/true)) {
+          /*include_inflight=*/true, /*require_pinned=*/pinned)) {
     pthread_mutex_unlock(&store->mutex);
     return false;
   }
@@ -2075,7 +2125,7 @@ bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
   wjob->source_position = source_position;
   wjob->tail = pinned ? false : tail;
   wjob->pinned = pinned;
-  wjob->supersede_id = pinned ? 0 : supersede_id;
+  wjob->supersede_id = supersede_id;
   wjob->media_digest_count = (uint32_t)media_digest_count;
   wjob->payload_bytes = payload_bytes;
   wjob->file_bytes = total_file_bytes;
@@ -2095,7 +2145,7 @@ bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
   }
   if (loom_prefix_disk_has_exact_match_locked(
           store, media_digest_count, media_digests, position, tokens,
-          /*include_inflight=*/true)) {
+          /*include_inflight=*/true, /*require_pinned=*/pinned)) {
     pthread_mutex_unlock(&store->mutex);
     loom_prefix_disk_write_job_free(store->host_allocator, wjob);
     return false;

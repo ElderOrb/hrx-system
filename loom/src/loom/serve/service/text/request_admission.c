@@ -511,13 +511,15 @@ static iree_status_t loom_serve_text_prepare_media(
       // Short-circuit hot RAM hits when no strict disk prefix (< input.count)
       // could possibly exceed ram_count by at least min_delta: zero mutex lock
       // and zero disk index scan. Requests carrying explicit cache_control
-      // breakpoints check disk so pinned composable layers below min_delta can
-      // still be restored.
+      // breakpoints still short-circuit when ram_count already covers up to
+      // input.count - 1, and otherwise check disk so pinned composable layers
+      // below min_delta can be restored.
       const bool has_breakpoints = pending->input.breakpoint_count > 0;
+      const iree_host_size_t cover_delta = has_breakpoints ? 1 : needed_delta;
       const bool ram_covers =
-          !has_breakpoints && ram_count > 0 &&
+          ram_count > 0 &&
           (pending->input.count <= ram_count ||
-           pending->input.count - ram_count <= needed_delta);
+           pending->input.count - ram_count <= cover_delta);
       const bool can_import =
           !ram_covers && loom_serve_text_prefix_cache_can_import(
                              &service->prefixes, ram_entry);
@@ -778,13 +780,31 @@ static iree_status_t loom_serve_text_admit_request(
   loom_serve_text_media_projector_cancel(service->projector, pending->media);
   loom_serve_text_prefix_disk_read_cancel_and_release(pending->disk_restore);
   pending->disk_restore = NULL;
-  if (service->pending.prepared.prefix) {
-    loom_serve_text_prefix_cache_touch(&service->prefixes,
-                                       service->pending.prepared.prefix);
+  loom_serve_text_prefix_entry_t* hit = service->pending.prepared.prefix;
+  bool promoted_pinned = false;
+  if (hit) {
+    if (!hit->pinned) {
+      for (iree_host_size_t i = 0; i < pending->input.breakpoint_count; ++i) {
+        if (pending->input.breakpoints[i] == hit->count) {
+          hit->pinned = true;
+          hit->tail = false;
+          promoted_pinned = true;
+          break;
+        }
+      }
+    }
+    loom_serve_text_prefix_cache_touch(&service->prefixes, hit);
   }
-  const iree_status_t status = loom_serve_text_pending_queue_admit(
+  iree_status_t status = loom_serve_text_pending_queue_admit(
       &service->pending, &service->cache, service->name);
   loom_serve_text_pending_observe(service);
+  if (iree_status_is_ok(status) && promoted_pinned &&
+      service->prefix_disk.store &&
+      service->completion.work == TEXT_WORK_NONE) {
+    bool started_disk_capture = false;
+    status = loom_serve_text_start_prefix_disk_capture(service, hit,
+                                                       &started_disk_capture);
+  }
   return status;
 }
 
@@ -966,6 +986,9 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
       continue;
     }
     status = loom_serve_text_admit_request(service, flags);
+    if (loom_serve_text_has_work(service)) {
+      break;
+    }
   }
   return status;
 }

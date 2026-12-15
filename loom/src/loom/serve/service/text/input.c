@@ -85,6 +85,9 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
   iree_host_size_t bp_idx = 0;
   iree_host_size_t span_idx = 0;
   iree_host_size_t decoded_bytes = 0;
+  char stack_chunk[IREE_TOKENIZER_DECODE_OUTPUT_RECOMMENDED_SIZE];
+  iree_string_builder_t dynamic_chunk;
+  iree_string_builder_initialize(host_allocator, &dynamic_chunk);
 
   for (iree_host_size_t i = 0;
        i < count && bp_idx < bp_total && iree_status_is_ok(status);) {
@@ -120,35 +123,47 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
     iree_host_size_t token_bytes = 0;
     iree_host_size_t consumed = 0;
     bool synthetic_bos = false;
-    char chunk[512];
+    iree_host_size_t minimum_capacity = sizeof(stack_chunk);
     while (!consumed && iree_status_is_ok(status)) {
+      char* text = stack_chunk;
+      iree_host_size_t capacity = sizeof(stack_chunk);
+      if (minimum_capacity > sizeof(stack_chunk)) {
+        iree_string_builder_reset(&dynamic_chunk);
+        status = iree_string_builder_reserve_for_append(
+            &dynamic_chunk, minimum_capacity, &text, &capacity);
+        if (!iree_status_is_ok(status)) {
+          break;
+        }
+      }
       iree_host_size_t produced = 0;
       status = iree_tokenizer_decode_state_feed(
           decode_state, iree_tokenizer_make_token_id_list(&tokens[i], 1),
-          iree_make_mutable_string_view(chunk, sizeof(chunk)), &consumed,
-          &produced);
+          iree_make_mutable_string_view(text, capacity), &consumed, &produced);
       if (!iree_status_is_ok(status)) {
         break;
       }
       if (i == 0 && !synthetic_bos && token_bytes == 0 && produced > 0 &&
           (produced > prompt.size ||
-           memcmp(chunk, prompt.data, produced) != 0)) {
+           memcmp(text, prompt.data, produced) != 0)) {
         synthetic_bos = true;
       }
       if (!synthetic_bos) {
         token_bytes += produced;
       }
       if (!consumed && !produced) {
-        break;
+        minimum_capacity = capacity + 1;
       }
     }
     if (!iree_status_is_ok(status)) {
       break;
     }
     decoded_bytes += token_bytes;
+    const bool has_pending =
+        iree_tokenizer_decode_state_has_pending(decode_state);
     while (bp_idx < bp_total && decoded_bytes >= bp_bytes[bp_idx]) {
-      const iree_host_size_t frontier =
-          decoded_bytes == bp_bytes[bp_idx] ? (i + 1) : i;
+      const bool exact_boundary =
+          decoded_bytes == bp_bytes[bp_idx] && !has_pending;
+      const iree_host_size_t frontier = exact_boundary ? (i + 1) : i;
       loom_serve_text_input_record_breakpoint(frontier, 0, count, out_count,
                                               out_breakpoints);
       ++bp_idx;
@@ -156,6 +171,7 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
     ++i;
   }
 
+  iree_string_builder_deinitialize(&dynamic_chunk);
   iree_tokenizer_decode_state_deinitialize(decode_state);
   iree_allocator_free(host_allocator, heap_storage);
   return status;

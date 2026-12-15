@@ -448,7 +448,7 @@ static iree_host_size_t loom_serve_text_prefix_breakpoint_pause(
 // cache_control breakpoint and the prompt-end tail pause.
 static iree_host_size_t loom_serve_text_prefix_pause(
     const loom_serve_text_service_t* service,
-    const loom_serve_text_session_t* session, bool* out_pinned_breakpoint) {
+    const loom_serve_text_session_t* session) {
   const iree_host_size_t bp_pause =
       loom_serve_text_prefix_breakpoint_pause(service, session);
   const iree_host_size_t tail_pause =
@@ -456,13 +456,7 @@ static iree_host_size_t loom_serve_text_prefix_pause(
   const iree_host_size_t next_tail =
       tail_pause > session->request.input.offset ? tail_pause : 0;
   if (bp_pause && (!next_tail || bp_pause <= next_tail)) {
-    if (out_pinned_breakpoint) {
-      *out_pinned_breakpoint = true;
-    }
     return bp_pause;
-  }
-  if (out_pinned_breakpoint) {
-    *out_pinned_breakpoint = false;
   }
   return next_tail;
 }
@@ -472,7 +466,7 @@ static iree_host_size_t loom_serve_text_prefix_pause_remaining(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
   const iree_host_size_t pause =
-      loom_serve_text_prefix_pause(service, session, NULL);
+      loom_serve_text_prefix_pause(service, session);
   return pause > session->request.input.offset
              ? pause - session->request.input.offset
              : 0;
@@ -910,6 +904,7 @@ static void loom_serve_text_complete_output(
     }
   }
   service->epoch.count = 0;
+  service->prefix_capture_cursor = 0;
 }
 
 // Output processing borrows the VM only after any captured prefix has retired.
@@ -923,78 +918,197 @@ static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
                                  loom_serve_text_process_output);
   } else {
     service->epoch.count = 0;
+    service->prefix_capture_cursor = 0;
   }
 }
 
-// Capture at most one new frontier per retired epoch. Decode rows perform no
-// token lookup; capture adds no model traversal, prefill split or cohort hold.
+iree_status_t loom_serve_text_start_prefix_disk_capture(
+    loom_serve_text_service_t* service,
+    loom_serve_text_prefix_entry_t* captured, bool* out_started) {
+  *out_started = false;
+  if (!service->prefix_disk.store || !captured || !captured->state ||
+      (!captured->pinned && captured->from_disk)) {
+    return iree_ok_status();
+  }
+  const uint8_t* media_digests =
+      captured->media.count ? (const uint8_t*)iree_vm_buffer_const_data(
+                                  captured->media.storage)
+                            : NULL;
+  uint64_t supersede_id = 0;
+  bool write_dropped = false;
+  if (!loom_serve_text_prefix_disk_store_plan_write_pinned(
+          service->prefix_disk.store, captured->media.count, media_digests,
+          captured->count, captured->tokens, captured->tail, captured->pinned,
+          &supersede_id, &write_dropped)) {
+    if (write_dropped) {
+      loom_serve_text_prefix_disk_store_record_write_dropped(
+          service->prefix_disk.store);
+    }
+    return iree_ok_status();
+  }
+  loom_runtime_snapshot_t* snapshot = NULL;
+  loom_runtime_execution_frontier_t frontier = {0};
+  iree_status_t copy_status =
+      loom_serve_text_checkpoint_submit_copy(captured->state, &snapshot,
+                                             &frontier);
+  if (!iree_status_is_ok(copy_status)) {
+    // Pre-submission host OOM (guaranteed zero queued transfers by
+    // loom_serve_text_checkpoint_submit_copy) must not fail active serving;
+    // post-submission failures arrive as ABORTED and remain fatal so teardown
+    // drains the model timeline.
+    if (iree_status_code(copy_status) == IREE_STATUS_RESOURCE_EXHAUSTED) {
+      iree_status_ignore(copy_status);
+      loom_serve_text_prefix_disk_store_record_write_dropped(
+          service->prefix_disk.store);
+      return iree_ok_status();
+    }
+    return copy_status;
+  }
+  if (!snapshot) {
+    return iree_ok_status();
+  }
+  ++captured->pending;
+  service->prefix_disk.capturing_entry = captured;
+  service->prefix_disk.capturing_snapshot = snapshot;
+  service->prefix_disk.capturing_supersede_id = supersede_id;
+  service->completion.frontier = frontier;
+  loom_serve_text_observe(service, "prefix_disk_capture");
+  iree_status_t status =
+      loom_serve_text_await_work(service, TEXT_WORK_PREFIX_DISK_CAPTURE);
+  if (iree_status_is_ok(status)) {
+    *out_started = true;
+  } else {
+    --captured->pending;
+    service->prefix_disk.capturing_entry = NULL;
+    loom_runtime_snapshot_release(service->prefix_disk.capturing_snapshot);
+    service->prefix_disk.capturing_snapshot = NULL;
+    service->prefix_disk.capturing_supersede_id = 0;
+  }
+  return status;
+}
+
+// Capture prefix frontiers for a retired epoch. Every row retiring on an
+// explicit cache_control breakpoint is captured sequentially by resuming from
+// `service->prefix_capture_cursor`; ordinary (non-breakpoint) chunk/tail
+// capture remains capped at one per epoch and only runs when no explicit
+// breakpoint capture ran in the epoch.
 static iree_status_t loom_serve_text_capture_prefix(
     loom_serve_text_service_t* service) {
   if (!service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE) {
+    service->prefix_capture_cursor = service->epoch.count;
     return iree_ok_status();
   }
   iree_status_t status = iree_ok_status();
-  bool submitted_capture = false;
-  for (int pass = 0; pass < 2 && !submitted_capture && iree_status_is_ok(status);
-       ++pass) {
-    for (iree_host_size_t i = 0;
-         i < service->epoch.count && iree_status_is_ok(status); ++i) {
-      loom_serve_text_session_t* session =
-          service->sessions[service->epoch.spans[i].row_index];
-      const iree_host_size_t count =
-          session->request.input.origin + session->request.input.offset;
-      if (!service->epoch.prefill[i] ||
-          session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
-          session->request.retained_count != session->request.input.origin ||
-          count < service->pool.geometry.block_size ||
-          !session->request.consumer.vtable->is_open(
-              session->request.consumer.self)) {
-        continue;
+  const iree_host_size_t start = service->prefix_capture_cursor;
+  // Pass 0: capture every eligible row retiring on an explicit cache_control
+  // breakpoint, resuming from `prefix_capture_cursor`.
+  for (iree_host_size_t i = start;
+       i < service->epoch.count && iree_status_is_ok(status); ++i) {
+    loom_serve_text_session_t* session =
+        service->sessions[service->epoch.spans[i].row_index];
+    const iree_host_size_t count =
+        session->request.input.origin + session->request.input.offset;
+    if (!service->epoch.prefill[i] ||
+        session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
+        session->request.retained_count != session->request.input.origin ||
+        count < service->pool.geometry.block_size ||
+        !session->request.consumer.vtable->is_open(
+            session->request.consumer.self) ||
+        !loom_serve_text_is_cache_breakpoint(session, count)) {
+      continue;
+    }
+    service->prefix_capture_cursor = i + 1;
+    bool evicted = false;
+    loom_runtime_execution_frontier_t frontier;
+    loom_serve_text_prefix_entry_t* captured = NULL;
+    status = loom_serve_text_prefix_cache_submit(
+        &service->prefixes, &session->request.chat, session->row, count,
+        iree_vm_buffer_const_data(session->request.input.storage),
+        /*extension_start=*/0, /*tail=*/false, /*pinned=*/true,
+        service->pending.prepared.prefix, &evicted, &frontier, &captured);
+    service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && frontier.semaphores[0]) {
+      service->completion.frontier = frontier;
+      if (service->prefix_disk.store && captured) {
+        ++captured->pending;
+        service->prefix_disk.capturing_entry = captured;
       }
-      const bool is_breakpoint =
-          loom_serve_text_is_cache_breakpoint(session, count);
-      if ((pass == 0) != is_breakpoint) {
-        continue;
+      loom_serve_text_observe(service, "prefix_capture");
+      status = loom_serve_text_await_work(service, TEXT_WORK_PREFIX);
+      if (!iree_status_is_ok(status) && service->prefix_disk.capturing_entry) {
+        --service->prefix_disk.capturing_entry->pending;
+        service->prefix_disk.capturing_entry = NULL;
       }
-      // A later checkpoint uses spare capacity near the prompt's end without
-      // forcing a new epoch boundary or replacing an already useful ancestor.
-      const iree_host_size_t window = service->scheduling.chunk_size *
-                                      service->scheduling.continuation_epochs;
-      const iree_host_size_t input_count =
-          session->request.input.origin + session->request.input.count;
-      const iree_host_size_t extension_start =
-          input_count - iree_min(input_count, window);
-      const iree_host_size_t tail_pause =
-          loom_serve_text_prefix_tail_pause(service, session);
-      const bool tail = !is_breakpoint && tail_pause &&
-                        session->request.input.offset == tail_pause;
-      const bool pinned = is_breakpoint;
-      bool evicted = false;
-      loom_runtime_execution_frontier_t frontier;
-      loom_serve_text_prefix_entry_t* captured = NULL;
-      status = loom_serve_text_prefix_cache_submit(
-          &service->prefixes, &session->request.chat, session->row, count,
-          iree_vm_buffer_const_data(session->request.input.storage),
-          extension_start, tail, pinned, service->pending.prepared.prefix,
-          &evicted, &frontier, &captured);
-      service->pool.trim.pending |= evicted;
-      if (iree_status_is_ok(status) && frontier.semaphores[0]) {
-        service->completion.frontier = frontier;
-        if (service->prefix_disk.store && captured) {
-          ++captured->pending;
-          service->prefix_disk.capturing_entry = captured;
-        }
-        loom_serve_text_observe(service, "prefix_capture");
-        status = loom_serve_text_await_work(service, TEXT_WORK_PREFIX);
-        if (!iree_status_is_ok(status) &&
-            service->prefix_disk.capturing_entry) {
-          --service->prefix_disk.capturing_entry->pending;
-          service->prefix_disk.capturing_entry = NULL;
-        }
-        submitted_capture = true;
-        break;
+      return status;
+    }
+    if (iree_status_is_ok(status) && captured && captured->pinned &&
+        service->prefix_disk.store) {
+      // An existing unpinned RAM entry was promoted to pinned in place; its
+      // checkpoint is already retired, so schedule NVMe persistence directly.
+      bool started_disk_capture = false;
+      status = loom_serve_text_start_prefix_disk_capture(service, captured,
+                                                         &started_disk_capture);
+      if (started_disk_capture || !iree_status_is_ok(status)) {
+        return status;
       }
+    }
+  }
+  service->prefix_capture_cursor = service->epoch.count;
+  // Pass 1: ordinary non-breakpoint chunk/tail capture, at most one per epoch
+  // and only when no explicit breakpoint capture already ran.
+  if (start > 0 || !iree_status_is_ok(status)) {
+    return status;
+  }
+  for (iree_host_size_t i = 0;
+       i < service->epoch.count && iree_status_is_ok(status); ++i) {
+    loom_serve_text_session_t* session =
+        service->sessions[service->epoch.spans[i].row_index];
+    const iree_host_size_t count =
+        session->request.input.origin + session->request.input.offset;
+    if (!service->epoch.prefill[i] ||
+        session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
+        session->request.retained_count != session->request.input.origin ||
+        count < service->pool.geometry.block_size ||
+        !session->request.consumer.vtable->is_open(
+            session->request.consumer.self) ||
+        loom_serve_text_is_cache_breakpoint(session, count)) {
+      continue;
+    }
+    // A later checkpoint uses spare capacity near the prompt's end without
+    // forcing a new epoch boundary or replacing an already useful ancestor.
+    const iree_host_size_t window = service->scheduling.chunk_size *
+                                    service->scheduling.continuation_epochs;
+    const iree_host_size_t input_count =
+        session->request.input.origin + session->request.input.count;
+    const iree_host_size_t extension_start =
+        input_count - iree_min(input_count, window);
+    const iree_host_size_t tail_pause =
+        loom_serve_text_prefix_tail_pause(service, session);
+    const bool tail =
+        tail_pause && session->request.input.offset == tail_pause;
+    bool evicted = false;
+    loom_runtime_execution_frontier_t frontier;
+    loom_serve_text_prefix_entry_t* captured = NULL;
+    status = loom_serve_text_prefix_cache_submit(
+        &service->prefixes, &session->request.chat, session->row, count,
+        iree_vm_buffer_const_data(session->request.input.storage),
+        extension_start, tail, /*pinned=*/false,
+        service->pending.prepared.prefix, &evicted, &frontier, &captured);
+    service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && frontier.semaphores[0]) {
+      service->completion.frontier = frontier;
+      if (service->prefix_disk.store && captured) {
+        ++captured->pending;
+        service->prefix_disk.capturing_entry = captured;
+      }
+      loom_serve_text_observe(service, "prefix_capture");
+      status = loom_serve_text_await_work(service, TEXT_WORK_PREFIX);
+      if (!iree_status_is_ok(status) && service->prefix_disk.capturing_entry) {
+        --service->prefix_disk.capturing_entry->pending;
+        service->prefix_disk.capturing_entry = NULL;
+      }
+      break;
     }
   }
   return status;
@@ -1041,6 +1155,7 @@ static iree_status_t loom_serve_text_complete_epoch(
           /*reset_row=*/false);
     }
     service->epoch.count = 0;
+    service->prefix_capture_cursor = 0;
     service->pool.trim.pending = true;
     IREE_TRACE_ZONE_END(z0);
     return iree_ok_status();
@@ -1069,6 +1184,7 @@ static iree_status_t loom_serve_text_complete_epoch(
     }
     loom_serve_text_publish_epoch(service);
     service->epoch.count = 0;
+    service->prefix_capture_cursor = 0;
     IREE_RETURN_AND_END_ZONE(z0, iree_ok_status());
   }
   if (service->scheduling.schedule_mode != LOOM_SERVICE_TEXT_SCHEDULE_PACKED &&
@@ -1082,6 +1198,7 @@ static iree_status_t loom_serve_text_complete_epoch(
     IREE_RETURN_AND_END_ZONE(z0, status);
   }
   loom_serve_text_publish_epoch(service);
+  service->prefix_capture_cursor = 0;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(z0,
                                     loom_serve_text_capture_prefix(service));
   if (service->completion.work == TEXT_WORK_NONE) {
@@ -1170,6 +1287,7 @@ static void loom_serve_text_stop(loom_serve_text_service_t* service,
   service->prefix_disk.capturing_snapshot = NULL;
   service->prefix_disk.capturing_entry = NULL;
   service->prefix_disk.capturing_supersede_id = 0;
+  service->prefix_capture_cursor = 0;
   loom_serve_text_prefix_cache_reset(&service->prefixes, terminal_code);
   service->pool.trim.pending = false;
   loom_serve_text_observe(
@@ -1609,60 +1727,11 @@ static iree_status_t loom_serve_text_advance_work(
         service->prefix_disk.capturing_entry = NULL;
         bool started_disk_capture = false;
         if (!iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) &&
-            service->prefix_disk.store && captured && captured->state &&
-            !captured->from_disk) {
-          const uint8_t* media_digests =
-              captured->media.count ? (const uint8_t*)iree_vm_buffer_const_data(
-                                          captured->media.storage)
-                                    : NULL;
-          uint64_t supersede_id = 0;
-          bool write_dropped = false;
-          if (loom_serve_text_prefix_disk_store_plan_write_pinned(
-                  service->prefix_disk.store, captured->media.count,
-                  media_digests, captured->count, captured->tokens,
-                  captured->tail, captured->pinned, &supersede_id,
-                  &write_dropped)) {
-            loom_runtime_snapshot_t* snapshot = NULL;
-            loom_runtime_execution_frontier_t frontier = {0};
-            iree_status_t copy_status = loom_serve_text_checkpoint_submit_copy(
-                captured->state, &snapshot, &frontier);
-            if (iree_status_is_ok(copy_status) && snapshot) {
-              service->prefix_disk.capturing_entry = captured;
-              service->prefix_disk.capturing_snapshot = snapshot;
-              service->prefix_disk.capturing_supersede_id = supersede_id;
-              service->completion.frontier = frontier;
-              loom_serve_text_observe(service, "prefix_disk_capture");
-              status = loom_serve_text_await_work(
-                  service, TEXT_WORK_PREFIX_DISK_CAPTURE);
-              if (iree_status_is_ok(status)) {
-                started_disk_capture = true;
-              } else {
-                service->prefix_disk.capturing_entry = NULL;
-                loom_runtime_snapshot_release(
-                    service->prefix_disk.capturing_snapshot);
-                service->prefix_disk.capturing_snapshot = NULL;
-                service->prefix_disk.capturing_supersede_id = 0;
-              }
-            } else if (!iree_status_is_ok(copy_status)) {
-              // Pre-submission host OOM (guaranteed zero queued transfers by
-              // loom_serve_text_checkpoint_submit_copy) must not fail active
-              // serving; post-submission failures arrive as ABORTED and remain
-              // fatal so teardown drains the model timeline.
-              if (iree_status_code(copy_status) ==
-                  IREE_STATUS_RESOURCE_EXHAUSTED) {
-                iree_status_ignore(copy_status);
-                loom_serve_text_prefix_disk_store_record_write_dropped(
-                    service->prefix_disk.store);
-              } else {
-                status = copy_status;
-              }
-            }
-          } else if (write_dropped) {
-            loom_serve_text_prefix_disk_store_record_write_dropped(
-                service->prefix_disk.store);
-          }
+            captured) {
+          status = loom_serve_text_start_prefix_disk_capture(
+              service, captured, &started_disk_capture);
         }
-        if (!started_disk_capture && captured) {
+        if (captured) {
           --captured->pending;
         }
         if (started_disk_capture || !iree_status_is_ok(status)) {
@@ -1670,8 +1739,15 @@ static iree_status_t loom_serve_text_advance_work(
         }
         if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
           service->epoch.count = 0;
-        } else {
-          loom_serve_text_begin_output(service);
+          service->prefix_capture_cursor = 0;
+        } else if (service->epoch.count) {
+          if (service->prefix_capture_cursor < service->epoch.count) {
+            status = loom_serve_text_capture_prefix(service);
+          }
+          if (iree_status_is_ok(status) &&
+              service->completion.work == TEXT_WORK_NONE) {
+            loom_serve_text_begin_output(service);
+          }
         }
         break;
       }
@@ -1710,8 +1786,15 @@ static iree_status_t loom_serve_text_advance_work(
         loom_runtime_snapshot_release(snapshot);
         if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
           service->epoch.count = 0;
-        } else {
-          loom_serve_text_begin_output(service);
+          service->prefix_capture_cursor = 0;
+        } else if (service->epoch.count) {
+          if (service->prefix_capture_cursor < service->epoch.count) {
+            status = loom_serve_text_capture_prefix(service);
+          }
+          if (iree_status_is_ok(status) &&
+              service->completion.work == TEXT_WORK_NONE) {
+            loom_serve_text_begin_output(service);
+          }
         }
         break;
       }

@@ -148,6 +148,9 @@ struct loom_serve_text_service_t {
   loom_serve_text_session_cache_t cache;
   // Shared consumed-token frontiers, independent of completed chat histories.
   loom_serve_text_prefix_cache_t prefixes;
+  // Next epoch span index to inspect when capturing multiple explicit
+  // cache_control breakpoints sequentially after a retired epoch.
+  iree_host_size_t prefix_capture_cursor;
   // Persistent NVMe prefix cache store and in-flight write-behind capture.
   struct {
     loom_serve_text_prefix_disk_store_t* store;
@@ -193,5 +196,13 @@ void loom_serve_text_schedule_cpu(loom_serve_text_service_t* service,
 // Publishes owner-only model/session facts to the heartbeat snapshot.
 void loom_serve_text_observe(loom_serve_text_service_t* service,
                              const char* phase);
+
+// Plans and starts an asynchronous snapshot copy for NVMe write-behind of an
+// already-retired RAM prefix cache entry. When `*out_started` is true,
+// `captured->pending` is incremented and `TEXT_WORK_PREFIX_DISK_CAPTURE` is
+// armed on `service`.
+iree_status_t loom_serve_text_start_prefix_disk_capture(
+    loom_serve_text_service_t* service,
+    loom_serve_text_prefix_entry_t* captured, bool* out_started);
 
 #endif  // LOOM_SERVE_SERVICE_TEXT_SERVICE_OWNER_H_

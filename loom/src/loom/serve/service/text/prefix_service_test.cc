@@ -1750,4 +1750,265 @@ TEST_F(PrefixDiskServiceTest,
   }
 }
 
+TEST_F(PrefixDiskServiceTest,
+       ComposableContextConcurrentTwoRowBreakpointsBothCaptured) {
+  auto model_options = ModelOptions();
+  model_options.row_count = 2;
+  model_options.checkpoint_capacity = 4;
+  IREE_ASSERT_OK(loom_serve_text_model_allocate(
+      device_, storage_owner_, &model_options, host_allocator_, &model_));
+
+  auto options = DiskServiceOptions(/*prefix_capacity=*/3, /*chunk_size=*/24,
+                                    /*enable_disk=*/true);
+  options.row_count = 2;
+  options.prefix_disk.min_tokens = 16;
+  options.prefix_disk.min_delta_tokens = 16;
+
+  {
+    ScopedService scoped;
+    IREE_ASSERT_OK(loom_serve_text_service_allocate(
+        model_, &options, nullptr, host_allocator_, &scoped.service));
+    scoped.interface = loom_serve_text_service_interface(scoped.service);
+    const auto& interface = scoped.interface;
+    Observe(interface);
+
+    // Enqueue two distinct requests simultaneously so both pack into the SAME
+    // prefill epoch and pause on their explicit 4-token cache_control
+    // breakpoints concurrently.
+    const std::string req_a =
+        CachedMessage("user", "abxa") + "," + Message("user", "bbbb");
+    const std::string req_b =
+        CachedMessage("user", "baxa") + "," + Message("user", "aaaa");
+    const int c1 = Send(Request(req_a, 2));
+    const int c2 = Send(Request(req_b, 2));
+    loom_serve_http_connection_t* conn1 = nullptr;
+    loom_serve_http_connection_t* conn2 = nullptr;
+    ASSERT_NO_FATAL_FAILURE(Accept(c1, interface, &conn1));
+    ASSERT_NO_FATAL_FAILURE(Accept(c2, interface, &conn2));
+
+    const auto both_done = [&] {
+      return interface.telemetry.counters->completed == 2u &&
+             !interface.runtime.vtable->is_pending(interface.runtime.self) &&
+             !interface.runtime.vtable->is_active(interface.runtime.self) &&
+             interface.snapshot(interface.runtime.self).queued_requests == 0u;
+    };
+    ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, both_done));
+    ExpectResponse(Read(c1), "abxabbbb", 2, 0);
+    ExpectResponse(Read(c2), "baxaaaaa", 2, 0);
+
+    // Confirm both rows packed together into a single 2-row prefill epoch and
+    // BOTH explicit breakpoints were captured sequentially from that same epoch
+    // (RAM + NVMe) with zero intervening epochs.
+    bool saw_packed_two_row_prefill = false;
+    uint64_t captures_after_packed_epoch = 0;
+    {
+      uint64_t cursor = 0;
+      const uint64_t head =
+          loom_runtime_telemetry_stream_head(interface.telemetry.stream);
+      bool counting_captures = false;
+      while (cursor < head) {
+        loom_runtime_telemetry_record_t record;
+        ASSERT_EQ(loom_runtime_telemetry_stream_read(interface.telemetry.stream,
+                                                     &cursor, &record),
+                  LOOM_RUNTIME_TELEMETRY_READ_RECORD);
+        if (record.event == &LOOM_SERVICE_TEXT_EPOCH) {
+          loom_service_text_epoch_record_t epoch_rec = {};
+          std::memcpy(&epoch_rec, record.data.words, sizeof(epoch_rec));
+          if (!saw_packed_two_row_prefill && epoch_rec.spans == 2u &&
+              epoch_rec.prefill_tokens == 8u) {
+            saw_packed_two_row_prefill = true;
+            counting_captures = true;
+          } else if (counting_captures) {
+            counting_captures = false;
+          }
+        } else if (counting_captures &&
+                   record.event == &LOOM_SERVICE_TEXT_PREFIX_CAPTURE) {
+          ++captures_after_packed_epoch;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_packed_two_row_prefill);
+    EXPECT_EQ(captures_after_packed_epoch, 2u);
+
+    loom_serve_text_service_flush_prefix_disk_for_test(scoped.service);
+    loom_serve_text_prefix_disk_stats_t stats = {};
+    ASSERT_TRUE(
+        loom_serve_text_service_prefix_disk_stats(scoped.service, &stats));
+    EXPECT_EQ(stats.writes, 2u);
+    EXPECT_EQ(stats.entry_count, 2u);
+
+    // Follow-up requests extending EACH row's prefix must BOTH hit RAM.
+    const int c3 = Send(Request(Message("user", "abxaxxxx"), 2));
+    const int c4 = Send(Request(Message("user", "baxaxxxx"), 2));
+    loom_serve_http_connection_t* conn3 = nullptr;
+    loom_serve_http_connection_t* conn4 = nullptr;
+    ASSERT_NO_FATAL_FAILURE(Accept(c3, interface, &conn3));
+    ASSERT_NO_FATAL_FAILURE(Accept(c4, interface, &conn4));
+    const auto all_four_done = [&] {
+      return interface.telemetry.counters->completed == 4u &&
+             !interface.runtime.vtable->is_pending(interface.runtime.self) &&
+             !interface.runtime.vtable->is_active(interface.runtime.self) &&
+             interface.snapshot(interface.runtime.self).queued_requests == 0u;
+    };
+    ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface, all_four_done));
+    ExpectResponse(Read(c3), "abxaxxxx", 2, 4);
+    ExpectResponse(Read(c4), "baxaxxxx", 2, 4);
+
+    scoped.Reset();
+  }
+  IREE_ASSERT_OK(loom_serve_text_model_free(model_));
+  model_ = nullptr;
+
+  // Fresh service after restart must restore BOTH pinned layers from NVMe.
+  {
+    auto instance = CreateInstanceWithModelOptions(model_options, options);
+    ASSERT_FALSE(HasFatalFailure());
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    EXPECT_EQ(before.entry_count, 2u);
+
+    ExpectResponse(instance->Complete("abxaabab", 2), "abxaabab", 2, 4);
+    ExpectResponse(instance->Complete("baxababa", 2), "baxababa", 2, 4);
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_GE(after.hits, 2u);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest,
+       ComposableContextUnpinnedToPinnedPromotionUpgradesRamAndDisk) {
+  // Part A: An unpinned RAM prefix below disk min_tokens gets promoted to
+  // pinned when a cache_control request hits it, persisting it to NVMe so it
+  // survives restart.
+  {
+    auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/4,
+                                      /*enable_disk=*/true);
+    options.prefix_disk.min_tokens = 16;
+    options.prefix_disk.min_delta_tokens = 16;
+
+    {
+      auto instance = CreateInstance(options);
+      ASSERT_FALSE(HasFatalFailure());
+
+      // Request 1 (no cache_control): natural 4-token chunk capture into RAM,
+      // NOT written to disk (4 < min_tokens=16).
+      ExpectResponse(instance->Complete("abxabb", 2), "abxabb", 2, 0);
+      instance->FlushDisk();
+      loom_serve_text_prefix_disk_stats_t s1 = {};
+      ASSERT_TRUE(instance->Stats(&s1));
+      EXPECT_EQ(s1.writes, 0u);
+      EXPECT_EQ(s1.entry_count, 0u);
+
+      // Request 2 (with cache_control at 4 tokens): hits the unpinned RAM entry
+      // at admission, promotes it to pinned, and schedules NVMe persistence.
+      ExpectResponse(
+          instance->CompleteMessages(
+              CachedMessage("user", "abxa") + "," + Message("user", "xxxx"), 2),
+          "abxaxxxx", 2, 4);
+      instance->FlushDisk();
+      loom_serve_text_prefix_disk_stats_t s2 = {};
+      ASSERT_TRUE(instance->Stats(&s2));
+      EXPECT_EQ(s2.writes, 1u);
+      EXPECT_EQ(s2.entry_count, 1u);
+      instance->Stop();
+    }
+
+    // Restart: the promoted 4-token layer reloads from NVMe despite
+    // min_tokens=16.
+    {
+      auto instance = CreateInstance(options);
+      ASSERT_FALSE(HasFatalFailure());
+      loom_serve_text_prefix_disk_stats_t before = {};
+      ASSERT_TRUE(instance->Stats(&before));
+      EXPECT_EQ(before.entry_count, 1u);
+
+      ExpectResponse(instance->Complete("abxaaaaa", 2), "abxaaaaa", 2, 4);
+      loom_serve_text_prefix_disk_stats_t after = {};
+      ASSERT_TRUE(instance->Stats(&after));
+      EXPECT_GE(after.hits, 1u);
+      instance->Stop();
+    }
+  }
+
+  // Clear directory for Part B.
+  {
+    std::error_code ec;
+    std::filesystem::remove_all(cache_dir_, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(cache_dir_, ec))
+        << ec.message();
+  }
+
+  // Part B: An entry ALREADY persisted to disk as unpinned (tail=true) gets
+  // upgraded on disk to LOOM_PREFIX_DISK_FLAG_PINNED when promoted, superseding
+  // the old unpinned file and surviving restart below min_tokens.
+  {
+    ScopedPrefixPause pause("2", "1");
+    auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/24,
+                                      /*enable_disk=*/true);
+    options.prefix_disk.min_tokens = 4;
+    options.prefix_disk.min_delta_tokens = 4;
+
+    {
+      auto instance = CreateInstance(options);
+      ASSERT_FALSE(HasFatalFailure());
+
+      // Turn 1 (no cache_control): 6 tokens pauses at 4 (tail=true, unpinned)
+      // and writes 1 unpinned file on disk.
+      ExpectResponse(instance->Complete("abxabb", 2), "abxabb", 2, 0);
+      instance->FlushDisk();
+      loom_serve_text_prefix_disk_stats_t s1 = {};
+      ASSERT_TRUE(instance->Stats(&s1));
+      ASSERT_EQ(s1.writes, 1u);
+      ASSERT_EQ(s1.entry_count, 1u);
+      const auto files1 = FindCacheFiles();
+      ASSERT_EQ(files1.size(), 1u);
+      const std::filesystem::path old_unpinned_file = files1[0];
+
+      // Turn 2 (cache_control at 4 and 8): hits the unpinned 4-token RAM entry
+      // at admission -> upgrades it on disk (superseding old_unpinned_file) AND
+      // pins layer 8!
+      ExpectResponse(
+          instance->CompleteMessages(CachedMessage("user", "abxa") + "," +
+                                         CachedMessage("user", "bbxa") + "," +
+                                         Message("user", "aa"),
+                                     2),
+          "abxabbxaaa", 2, 4);
+      instance->FlushDisk();
+      loom_serve_text_prefix_disk_stats_t s2 = {};
+      ASSERT_TRUE(instance->Stats(&s2));
+      EXPECT_EQ(s2.entry_count, 2u);
+      EXPECT_FALSE(std::filesystem::exists(old_unpinned_file));
+      EXPECT_EQ(FindCacheFiles().size(), 2u);
+      instance->Stop();
+    }
+
+    // Restart with min_tokens=16: BOTH upgraded 4-token "abxa" (now pinned!)
+    // and 8-token "abxabbxa" reload and serve below min_tokens=16!
+    options.prefix_disk.min_tokens = 16;
+    options.prefix_disk.min_delta_tokens = 16;
+    {
+      auto instance = CreateInstance(options);
+      ASSERT_FALSE(HasFatalFailure());
+      loom_serve_text_prefix_disk_stats_t before = {};
+      ASSERT_TRUE(instance->Stats(&before));
+      EXPECT_EQ(before.entry_count, 2u);
+
+      ExpectResponse(instance->Complete("abxaxxxx", 2), "abxaxxxx", 2, 4);
+      // A cache_control request checks disk even when 8 - 4 < min_delta_tokens
+      // and restores the 8-token pinned layer.
+      ExpectResponse(
+          instance->CompleteMessages(CachedMessage("user", "abxa") + "," +
+                                         CachedMessage("user", "bbxa") + "," +
+                                         Message("user", "xx"),
+                                     2),
+          "abxabbxaxx", 2, 8);
+      loom_serve_text_prefix_disk_stats_t after = {};
+      ASSERT_TRUE(instance->Stats(&after));
+      EXPECT_GE(after.hits, 2u);
+      instance->Stop();
+    }
+  }
+}
+
 }  // namespace

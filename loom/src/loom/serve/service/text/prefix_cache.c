@@ -144,9 +144,13 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   loom_serve_text_prefix_entry_t* entry = NULL;
   if (pinned) {
     if (ancestor && ancestor->count == count) {
+      const bool promoted = !ancestor->pinned;
       ancestor->pinned = true;
       ancestor->tail = false;
       loom_serve_text_prefix_cache_touch(cache, ancestor);
+      if (promoted && out_entry) {
+        *out_entry = ancestor;
+      }
       return iree_ok_status();
     }
   } else if (tail) {

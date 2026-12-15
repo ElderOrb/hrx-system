@@ -691,6 +691,12 @@ iree_status_t iree_tokenizer_decode_state_finalize(
     iree_tokenizer_decode_state_t* state,
     iree_mutable_string_view_t text_output, iree_host_size_t* out_text_length);
 
+// Returns true if |state| retains buffered incomplete output (for example,
+// partial multi-byte UTF-8 bytes or unemitted decoder/transform state) from
+// previously fed tokens.
+bool iree_tokenizer_decode_state_has_pending(
+    const iree_tokenizer_decode_state_t* state);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

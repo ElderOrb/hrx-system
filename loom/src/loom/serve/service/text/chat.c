@@ -261,9 +261,14 @@ static bool loom_serve_text_chat_has_ephemeral_cache_control(
   return length == 9 && memcmp(buffer, "ephemeral", 9) == 0;
 }
 
+static bool loom_serve_text_chat_is_ascii_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
 static bool loom_serve_text_chat_find_content_substring(
     iree_string_view_t prompt, iree_string_view_t needle,
     iree_host_size_t range_begin, iree_host_size_t range_end,
+    bool prefer_header_delimiter, bool require_boundary,
     iree_host_size_t* out_pos) {
   if (!needle.size || range_end > prompt.size || range_begin > range_end ||
       needle.size > range_end - range_begin) {
@@ -276,6 +281,10 @@ static bool loom_serve_text_chat_find_content_substring(
   for (iree_host_size_t pos = range_begin; pos <= limit; ++pos) {
     if (memcmp(prompt.data + pos, needle.data, needle.size) != 0) {
       continue;
+    }
+    if (!prefer_header_delimiter) {
+      *out_pos = pos;
+      return true;
     }
     if (!has_first) {
       has_first = true;
@@ -298,7 +307,7 @@ static bool loom_serve_text_chat_find_content_substring(
     *out_pos = range_begin;
     return true;
   }
-  if (has_first) {
+  if (!require_boundary && has_first) {
     *out_pos = first_pos;
     return true;
   }
@@ -1372,120 +1381,192 @@ static iree_status_t loom_serve_text_chat_history_tool(
 
 static void loom_serve_text_chat_resolve_part_breakpoints(
     loom_serve_text_chat_t* chat, iree_host_size_t prompt_before,
-    iree_host_size_t prompt_after, iree_host_size_t first_projection,
-    iree_string_view_t decoded_text, iree_host_size_t content_count,
-    iree_host_size_t part_bp_count,
+    iree_host_size_t prompt_after, iree_host_size_t first_image,
+    iree_host_size_t first_projection, iree_string_view_t decoded_text,
+    iree_string_view_t content_records, iree_host_size_t content_count,
+    bool has_tool_calls, iree_host_size_t part_bp_count,
     const loom_serve_text_chat_part_breakpoint_t* part_bps) {
   if (!part_bp_count) {
     return;
   }
   const iree_string_view_t prompt = iree_string_builder_view(&chat->prompt);
+  iree_host_size_t trim_begin = 0;
+  while (trim_begin < decoded_text.size &&
+         loom_serve_text_chat_is_ascii_space(decoded_text.data[trim_begin])) {
+    ++trim_begin;
+  }
+  iree_host_size_t trim_end = decoded_text.size;
+  while (trim_end > trim_begin &&
+         loom_serve_text_chat_is_ascii_space(decoded_text.data[trim_end - 1])) {
+    --trim_end;
+  }
+
   if (chat->projections.count == first_projection && decoded_text.size > 0) {
+    const bool all_whitespace = trim_begin == trim_end;
     iree_host_size_t full_pos = 0;
-    if (loom_serve_text_chat_find_content_substring(
-            prompt, decoded_text, prompt_before, prompt_after, &full_pos)) {
+    bool matched_full = loom_serve_text_chat_find_content_substring(
+        prompt, decoded_text, prompt_before, prompt_after,
+        /*prefer_header_delimiter=*/true,
+        /*require_boundary=*/all_whitespace, &full_pos);
+    iree_host_size_t match_base_text_offset = 0;
+    iree_host_size_t match_end_text_offset = decoded_text.size;
+    if (!matched_full && !all_whitespace &&
+        (trim_begin > 0 || trim_end < decoded_text.size)) {
+      const iree_string_view_t trimmed = iree_string_view_substr(
+          decoded_text, trim_begin, trim_end - trim_begin);
+      if (loom_serve_text_chat_find_content_substring(
+              prompt, trimmed, prompt_before, prompt_after,
+              /*prefer_header_delimiter=*/true,
+              /*require_boundary=*/false, &full_pos)) {
+        matched_full = true;
+        match_base_text_offset = trim_begin;
+        match_end_text_offset = trim_end;
+      }
+    }
+    if (matched_full) {
       for (iree_host_size_t i = 0; i < part_bp_count; ++i) {
-        if (part_bps[i].part_index + 1 == content_count) {
+        if (part_bps[i].part_index + 1 == content_count && !has_tool_calls) {
           loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
         } else {
+          iree_host_size_t clamped = part_bps[i].text_end;
+          if (clamped < match_base_text_offset) {
+            clamped = match_base_text_offset;
+          } else if (clamped > match_end_text_offset) {
+            clamped = match_end_text_offset;
+          }
           loom_serve_text_chat_record_cache_breakpoint(
-              chat, full_pos + part_bps[i].text_end);
+              chat, full_pos + (clamped - match_base_text_offset));
         }
       }
       return;
     }
   }
+
+  // Walk ALL ordered content parts monotonically (both unmarked and marked) so
+  // duplicate text parts never alias onto an earlier unmarked part.
+  const iree_host_size_t record_stride =
+      LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_COUNT * sizeof(uint32_t);
   iree_host_size_t search_pos = prompt_before;
-  iree_host_size_t search_text_pos = 0;
-  for (iree_host_size_t i = 0; i < part_bp_count; ++i) {
-    const loom_serve_text_chat_part_breakpoint_t* bp = &part_bps[i];
-    if (bp->part_index + 1 == content_count) {
+  iree_host_size_t bp_cursor = 0;
+  iree_host_size_t proj_cursor = first_projection;
+  for (iree_host_size_t p = 0; p < content_count && bp_cursor < part_bp_count;
+       ++p) {
+    const bool is_marked = part_bps[bp_cursor].part_index == p;
+    if (is_marked && p + 1 == content_count && !has_tool_calls) {
       loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
-      search_pos = prompt_after;
-      search_text_pos = bp->text_end;
-      continue;
+      ++bp_cursor;
+      break;
     }
-    if (bp->kind != LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT) {
-      bool matched = false;
-      iree_host_size_t marker_end = prompt_after;
-      for (iree_host_size_t p = first_projection; p < chat->projections.count;
-           ++p) {
-        const loom_serve_text_media_projection_t* proj =
-            &chat->projections.values[p];
-        if ((iree_host_size_t)proj->image_begin + proj->image_count <=
-            bp->image_end) {
-          marker_end = (iree_host_size_t)proj->marker_offset +
-                       proj->marker_length;
-          matched = true;
-        }
-      }
-      if (matched && marker_end >= search_pos && marker_end <= prompt_after) {
-        search_pos = marker_end;
-        search_text_pos = bp->text_end;
-        loom_serve_text_chat_record_cache_breakpoint(chat, marker_end);
-      } else {
+    if ((p + 1) * record_stride > content_records.size) {
+      if (is_marked) {
         loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
+        ++bp_cursor;
       }
       continue;
     }
-    iree_host_size_t range_begin = search_pos;
-    iree_host_size_t range_end = prompt_after;
-    iree_host_size_t run_text_start = search_text_pos;
-    for (iree_host_size_t p = first_projection; p < chat->projections.count;
-         ++p) {
-      const loom_serve_text_media_projection_t* proj =
-          &chat->projections.values[p];
-      if ((iree_host_size_t)proj->image_begin + proj->image_count <=
-          bp->image_end) {
-        const iree_host_size_t proj_end =
-            (iree_host_size_t)proj->marker_offset + proj->marker_length;
-        if (proj_end > range_begin && proj_end <= prompt_after) {
-          range_begin = proj_end;
-          if (proj->image_begin < chat->images.count &&
-              chat->images.values[proj->image_begin].text_offset >
-                  run_text_start) {
-            run_text_start = chat->images.values[proj->image_begin].text_offset;
-          }
+    const char* record = content_records.data + p * record_stride;
+    const uint32_t kind = iree_unaligned_load_le_u32(
+        record + LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_KIND * sizeof(uint32_t));
+    if (kind == LOOM_SERVE_TEXT_CHAT_CONTENT_TEXT) {
+      const uint32_t text_offset = iree_unaligned_load_le_u32(
+          record +
+          LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_TEXT_OFFSET * sizeof(uint32_t));
+      const uint32_t text_length = iree_unaligned_load_le_u32(
+          record +
+          LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_TEXT_LENGTH * sizeof(uint32_t));
+      iree_host_size_t range_end = prompt_after;
+      if (proj_cursor < chat->projections.count) {
+        const iree_host_size_t next_marker =
+            chat->projections.values[proj_cursor].marker_offset;
+        if (next_marker >= search_pos && next_marker < range_end) {
+          range_end = next_marker;
         }
-      } else if ((iree_host_size_t)proj->image_begin >= bp->image_end) {
-        if ((iree_host_size_t)proj->marker_offset < range_end) {
-          range_end = (iree_host_size_t)proj->marker_offset;
-        }
-        break;
       }
-    }
-    iree_host_size_t match_pos = 0;
-    bool matched_text = false;
-    if (bp->text_end > run_text_start) {
-      const iree_string_view_t run_slice = iree_string_view_substr(
-          decoded_text, run_text_start, bp->text_end - run_text_start);
-      if (loom_serve_text_chat_find_content_substring(
-              prompt, run_slice, range_begin, range_end, &match_pos)) {
-        const iree_host_size_t end_pos = match_pos + run_slice.size;
-        search_pos = end_pos;
-        search_text_pos = bp->text_end;
-        loom_serve_text_chat_record_cache_breakpoint(chat, end_pos);
-        matched_text = true;
+      const iree_string_view_t slice =
+          iree_string_view_substr(decoded_text, text_offset, text_length);
+      const bool prefer_header = search_pos == prompt_before;
+      iree_host_size_t part_trim_begin = 0;
+      while (part_trim_begin < slice.size &&
+             loom_serve_text_chat_is_ascii_space(slice.data[part_trim_begin])) {
+        ++part_trim_begin;
       }
-    }
-    if (!matched_text) {
-      const iree_string_view_t slice = iree_string_view_substr(
-          decoded_text, bp->text_offset, bp->text_end - bp->text_offset);
+      iree_host_size_t part_trim_end = slice.size;
+      while (part_trim_end > part_trim_begin &&
+             loom_serve_text_chat_is_ascii_space(
+                 slice.data[part_trim_end - 1])) {
+        --part_trim_end;
+      }
+      const bool slice_all_ws = part_trim_begin == part_trim_end;
+      iree_host_size_t match_pos = 0;
+      iree_host_size_t matched_len = 0;
+      bool matched = false;
       if (slice.size > 0 &&
           loom_serve_text_chat_find_content_substring(
-              prompt, slice, range_begin, range_end, &match_pos)) {
-        const iree_host_size_t end_pos = match_pos + slice.size;
-        search_pos = end_pos;
-        search_text_pos = bp->text_end;
-        loom_serve_text_chat_record_cache_breakpoint(chat, end_pos);
-      } else if (!slice.size && range_begin > prompt_before &&
-                 range_begin <= range_end) {
-        search_pos = range_begin;
-        search_text_pos = bp->text_end;
-        loom_serve_text_chat_record_cache_breakpoint(chat, range_begin);
-      } else {
+              prompt, slice, search_pos, range_end, prefer_header,
+              /*require_boundary=*/prefer_header && slice_all_ws, &match_pos)) {
+        matched = true;
+        matched_len = slice.size;
+      } else if (!slice_all_ws &&
+                 (part_trim_begin > 0 || part_trim_end < slice.size)) {
+        const iree_string_view_t trimmed_slice = iree_string_view_substr(
+            slice, part_trim_begin, part_trim_end - part_trim_begin);
+        if (loom_serve_text_chat_find_content_substring(
+                prompt, trimmed_slice, search_pos, range_end, prefer_header,
+                /*require_boundary=*/false, &match_pos)) {
+          matched = true;
+          matched_len = trimmed_slice.size;
+        }
+      }
+      if (matched) {
+        search_pos = match_pos + matched_len;
+        if (is_marked) {
+          loom_serve_text_chat_record_cache_breakpoint(chat, search_pos);
+        }
+      } else if (is_marked) {
+        if ((slice.size == 0 || slice_all_ws) && search_pos > prompt_before &&
+            search_pos <= range_end) {
+          loom_serve_text_chat_record_cache_breakpoint(chat, search_pos);
+        } else {
+          loom_serve_text_chat_record_cache_breakpoint(chat, range_end);
+        }
+      }
+    } else {
+      const uint32_t local_begin = iree_unaligned_load_le_u32(
+          record +
+          LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_IMAGE_BEGIN * sizeof(uint32_t));
+      const uint32_t image_count = iree_unaligned_load_le_u32(
+          record +
+          LOOM_SERVE_TEXT_CHAT_CONTENT_FIELD_IMAGE_COUNT * sizeof(uint32_t));
+      const iree_host_size_t part_image_end =
+          first_image + local_begin + image_count;
+      bool matched_proj = false;
+      iree_host_size_t marker_end = search_pos;
+      while (proj_cursor < chat->projections.count) {
+        const loom_serve_text_media_projection_t* proj =
+            &chat->projections.values[proj_cursor];
+        if ((iree_host_size_t)proj->image_begin + proj->image_count >
+            part_image_end) {
+          break;
+        }
+        const iree_host_size_t end =
+            (iree_host_size_t)proj->marker_offset + proj->marker_length;
+        if (end >= search_pos && end <= prompt_after) {
+          marker_end = end;
+          matched_proj = true;
+        }
+        ++proj_cursor;
+      }
+      if (matched_proj) {
+        search_pos = marker_end;
+        if (is_marked) {
+          loom_serve_text_chat_record_cache_breakpoint(chat, marker_end);
+        }
+      } else if (is_marked) {
         loom_serve_text_chat_record_cache_breakpoint(chat, prompt_after);
       }
+    }
+    if (is_marked) {
+      ++bp_cursor;
     }
   }
 }
@@ -1514,7 +1595,9 @@ static iree_status_t loom_serve_text_chat_history_message(
   const bool message_cache_control =
       loom_serve_text_chat_has_ephemeral_cache_control(&fields[6]);
   const bool is_system =
-      iree_string_view_equal(fields[0].value, IREE_SV("system"));
+      iree_string_view_equal(fields[0].value, IREE_SV("system")) ||
+      iree_string_view_equal(fields[0].value, IREE_SV("developer"));
+  const bool has_tool_calls = fields[3].value.data != NULL;
   const iree_host_size_t prompt_before =
       iree_string_builder_size(&history->chat->prompt);
   if (index == 0 && history->tools_cache_control && !is_system) {
@@ -1533,7 +1616,7 @@ static iree_status_t loom_serve_text_chat_history_message(
   IREE_RETURN_IF_ERROR(
       loom_serve_text_chat_text_content(&fields[2], &history->reasoning));
   iree_string_builder_reset(&history->calls);
-  if (fields[3].value.data) {
+  if (has_tool_calls) {
     IREE_RETURN_IF_ERROR(iree_json_enumerate_array_typed(
         fields[3].value, loom_serve_text_chat_history_tool, history));
   }
@@ -1547,7 +1630,7 @@ static iree_status_t loom_serve_text_chat_history_message(
       iree_string_builder_view(&history->calls)};
   const int64_t scalars[] = {history->state, (int64_t)index,
                              (fields[2].value.data ? 1 : 0) |
-                                 (fields[3].value.data ? 2 : 0) |
+                                 (has_tool_calls ? 2 : 0) |
                                  (fields[4].value.data ? 4 : 0),
                              (int64_t)content_count};
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_render_message(
@@ -1558,9 +1641,10 @@ static iree_status_t loom_serve_text_chat_history_message(
       iree_string_builder_size(&history->chat->prompt);
   if (part_breakpoint_count) {
     loom_serve_text_chat_resolve_part_breakpoints(
-        history->chat, prompt_before, prompt_after, first_projection,
-        iree_string_builder_view(&history->scratch), content_count,
-        part_breakpoint_count, part_breakpoints);
+        history->chat, prompt_before, prompt_after, first_image,
+        first_projection, iree_string_builder_view(&history->scratch),
+        iree_string_builder_view(&history->content_records), content_count,
+        has_tool_calls, part_breakpoint_count, part_breakpoints);
   }
   if (message_cache_control ||
       (index == 0 && history->tools_cache_control && is_system)) {

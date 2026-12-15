@@ -45,8 +45,10 @@ typedef struct loom_serve_text_input_t {
   iree_vm_buffer_t* history;
   // Consumed native positions preceding tokens.
   iree_host_size_t retained_count;
-  // Strictly increasing full-prompt absolute token indices for explicit
-  // cache_control breakpoints, in (retained_count, retained_count + count).
+  // Strictly increasing full-prompt absolute token indices in (0, count) for
+  // explicit cache_control breakpoints. Populated only on full-prompt replay
+  // (retained_count == 0) when a tokenizer is supplied; left empty on retained
+  // row continuations.
   iree_host_size_t breakpoint_count;
   iree_host_size_t breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
 } loom_serve_text_input_t;
