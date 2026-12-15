@@ -2000,16 +2000,21 @@ TEST(PrefixDiskStoreTest,
   const std::vector<int32_t> tokens = MakeTokens(24, 100);
   uint64_t supersede_id = 0;
   bool dropped = false;
+  bool already_persisted = true;
 
-  // 1. Pinned writes bypass min_tokens and min_delta_tokens.
+  // 1. Pinned writes bypass min_tokens and min_delta_tokens; non-matches and
+  //    below-min_tokens rejections must never report already_persisted=true.
   EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/false,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_FALSE(already_persisted);
+  EXPECT_FALSE(dropped);
   EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
   EXPECT_EQ(supersede_id, 0u);
   EXPECT_FALSE(dropped);
+  EXPECT_FALSE(already_persisted);
 
   loom_runtime_snapshot_t* snap4 = MakeSnapshot(payload_bytes, 4);
   ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
@@ -2022,8 +2027,9 @@ TEST(PrefixDiskStoreTest,
   // coexists without superseding layer 4.
   EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 6, tokens.data(), /*tail=*/false, /*pinned=*/true,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
   EXPECT_EQ(supersede_id, 0u);
+  EXPECT_FALSE(already_persisted);
   loom_runtime_snapshot_t* snap6 = MakeSnapshot(payload_bytes, 6);
   ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
       store, 6, 6, /*tail=*/false, /*pinned=*/true, 0, 0, nullptr,
@@ -2031,11 +2037,20 @@ TEST(PrefixDiskStoreTest,
   loom_runtime_snapshot_release(snap6);
   loom_serve_text_prefix_disk_store_flush_for_test(store);
 
-  // Exact pinned duplicate rejected by plan_write_pinned and
-  // enqueue_write_pinned.
+  // Exact pinned duplicate rejected by plan_write_pinned with
+  // already_persisted=true and dropped=false.
   EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_TRUE(already_persisted);
+  EXPECT_FALSE(dropped);
+
+  // Invalid inputs (token_count=0) must set already_persisted=false.
+  already_persisted = true;
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      store, 0, nullptr, 0, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_FALSE(already_persisted);
 
   // 2. Reload preserves LOOM_PREFIX_DISK_FLAG_PINNED and finds entries below
   // min_tokens.
@@ -2076,8 +2091,9 @@ TEST(PrefixDiskStoreTest,
   // enqueue_write.
   EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 16, tokens.data(), /*tail=*/true, /*pinned=*/false,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
   EXPECT_EQ(supersede_id, 0u);
+  EXPECT_FALSE(already_persisted);
   loom_runtime_snapshot_t* snap16 = MakeSnapshot(payload_bytes, 16);
   ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
       store, 16, 16, /*tail=*/true, /*pinned=*/false, pinned_id_4, 0, nullptr,
@@ -2102,9 +2118,10 @@ TEST(PrefixDiskStoreTest,
 
   EXPECT_TRUE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 16, tokens.data(), /*tail=*/false, /*pinned=*/true,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
   EXPECT_EQ(supersede_id, unpinned_id_16);
   EXPECT_FALSE(dropped);
+  EXPECT_FALSE(already_persisted);
 
   loom_runtime_snapshot_t* snap16_pin = MakeSnapshot(payload_bytes, 16);
   ASSERT_TRUE(loom_serve_text_prefix_disk_store_enqueue_write_pinned(
@@ -2126,7 +2143,45 @@ TEST(PrefixDiskStoreTest,
   EXPECT_FALSE(match16.tail);
   EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, 0, nullptr, 16, tokens.data(), /*tail=*/false, /*pinned=*/true,
-      &supersede_id, &dropped));
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_TRUE(already_persisted);
+  EXPECT_FALSE(dropped);
+
+  // Oversized pinned entry and expected_bytes==0 rejected by plan_write_pinned
+  // must set already_persisted=false.
+  auto fixed_expected = [](void* ctx, uint32_t) -> iree_host_size_t {
+    return *static_cast<const iree_host_size_t*>(ctx);
+  };
+  TempDir tiny_max_dir("prefix_disk_pin_oversized");
+  loom_serve_text_prefix_disk_options_t tiny_opts = options;
+  tiny_opts.directory = tiny_max_dir.view();
+  tiny_opts.max_bytes = 64;  // Smaller than header + payload.
+  loom_serve_text_prefix_disk_store_t* tiny_store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &tiny_opts, fp.data(), +fixed_expected,
+      const_cast<iree_host_size_t*>(&payload_bytes), iree_allocator_system(),
+      &tiny_store));
+  already_persisted = true;
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      tiny_store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_TRUE(dropped);
+  EXPECT_FALSE(already_persisted);
+  loom_serve_text_prefix_disk_store_destroy(tiny_store);
+
+  const iree_host_size_t zero_bytes = 0;
+  loom_serve_text_prefix_disk_store_t* zero_store = nullptr;
+  IREE_ASSERT_OK(loom_serve_text_prefix_disk_store_create(
+      &tiny_opts, fp.data(), +fixed_expected,
+      const_cast<iree_host_size_t*>(&zero_bytes), iree_allocator_system(),
+      &zero_store));
+  already_persisted = true;
+  EXPECT_FALSE(loom_serve_text_prefix_disk_store_plan_write_pinned(
+      zero_store, 0, nullptr, 4, tokens.data(), /*tail=*/false, /*pinned=*/true,
+      &supersede_id, &dropped, &already_persisted));
+  EXPECT_FALSE(dropped);
+  EXPECT_FALSE(already_persisted);
+  loom_serve_text_prefix_disk_store_destroy(zero_store);
   loom_serve_text_prefix_disk_stats_t stats = {};
   loom_serve_text_prefix_disk_store_stats(store, &stats);
   EXPECT_EQ(stats.entry_count, 3u);

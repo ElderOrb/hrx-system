@@ -14,7 +14,6 @@
 #include "iree/base/internal/unicode.h"
 #include "loom/serve/service/text/chat_fields.h"
 #include "loom/serve/service/text/http.h"
-#include "loom/serve/service/text/session.h"
 #include "loom/service/telemetry/record.h"
 #include "loom/util/json.h"
 #include "loom/util/stream.h"
@@ -39,8 +38,7 @@ static iree_status_t loom_serve_text_context_http_decode_id_field(
   IREE_RETURN_IF_ERROR(iree_json_unescape_string(raw, 64, out_buf, &length));
   out_buf[length] = '\0';
   const iree_string_view_t decoded = iree_make_string_view(out_buf, length);
-  if (!loom_serve_text_session_name_valid(decoded) ||
-      !loom_serve_text_context_id_valid(decoded)) {
+  if (!loom_serve_text_context_id_valid(decoded)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "context field '%s' must be 1..64 ASCII "
                             "identifier characters",
@@ -77,8 +75,7 @@ iree_status_t loom_serve_text_context_http_parse_route(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "invalid /v1/contexts path");
   }
-  if (!id.size || !loom_serve_text_session_name_valid(id) ||
-      !loom_serve_text_context_id_valid(id)) {
+  if (!loom_serve_text_context_id_valid(id)) {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
         "context id must be 1..64 ASCII identifier characters");
@@ -153,8 +150,10 @@ iree_status_t loom_serve_text_context_http_parse_create(
   if (fields[1].value.data && fields[1].type != IREE_JSON_VALUE_TYPE_NULL) {
     IREE_RETURN_IF_ERROR(loom_serve_text_context_http_decode_id_field(
         fields[1].value, "id", out_request->id));
+    out_request->id_generated = false;
   } else {
     snprintf(out_request->id, sizeof(out_request->id), "ctx-%" PRIu64, serial);
+    out_request->id_generated = true;
   }
 
   // Decode optional parent.

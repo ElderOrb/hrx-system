@@ -1902,12 +1902,16 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
-    uint64_t* out_supersede_id, bool* out_dropped) {
+    uint64_t* out_supersede_id, bool* out_dropped,
+    bool* out_already_persisted) {
   if (out_supersede_id) {
     *out_supersede_id = 0;
   }
   if (out_dropped) {
     *out_dropped = false;
+  }
+  if (out_already_persisted) {
+    *out_already_persisted = false;
   }
   if (!store || token_count == 0 || token_count > UINT32_MAX || !tokens ||
       media_digest_count > UINT32_MAX ||
@@ -2004,6 +2008,9 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
 
   bool result = true;
   if (best_count == token_count && (!pinned || best_pinned)) {
+    if (out_already_persisted) {
+      *out_already_persisted = true;
+    }
     result = false;
   } else if (!pinned && best_count > 0 &&
              (token_count - best_count) < store->min_delta_tokens) {
@@ -2032,7 +2039,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
     uint64_t* out_supersede_id, bool* out_dropped) {
   return loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, media_digest_count, media_digests, token_count, tokens, tail,
-      /*pinned=*/false, out_supersede_id, out_dropped);
+      /*pinned=*/false, out_supersede_id, out_dropped, NULL);
 }
 
 bool loom_serve_text_prefix_disk_store_should_persist(
@@ -2042,7 +2049,7 @@ bool loom_serve_text_prefix_disk_store_should_persist(
     uint64_t* out_supersede_id) {
   return loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, media_digest_count, media_digests, token_count, tokens, tail,
-      /*pinned=*/false, out_supersede_id, NULL);
+      /*pinned=*/false, out_supersede_id, NULL, NULL);
 }
 
 bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
@@ -2423,7 +2430,8 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
-    uint64_t* out_supersede_id, bool* out_dropped) {
+    uint64_t* out_supersede_id, bool* out_dropped,
+    bool* out_already_persisted) {
   (void)store;
   (void)media_digest_count;
   (void)media_digests;
@@ -2437,6 +2445,9 @@ bool loom_serve_text_prefix_disk_store_plan_write_pinned(
   if (out_dropped) {
     *out_dropped = false;
   }
+  if (out_already_persisted) {
+    *out_already_persisted = false;
+  }
   return false;
 }
 
@@ -2447,7 +2458,7 @@ bool loom_serve_text_prefix_disk_store_plan_write(
     uint64_t* out_supersede_id, bool* out_dropped) {
   return loom_serve_text_prefix_disk_store_plan_write_pinned(
       store, media_digest_count, media_digests, token_count, tokens, tail,
-      /*pinned=*/false, out_supersede_id, out_dropped);
+      /*pinned=*/false, out_supersede_id, out_dropped, NULL);
 }
 
 bool loom_serve_text_prefix_disk_store_should_persist(

@@ -31,6 +31,7 @@ typedef struct loom_serve_text_context_route_t {
 // Parsed POST /v1/contexts body fields.
 typedef struct loom_serve_text_context_create_request_t {
   char id[65];
+  bool id_generated;
   char parent[65];
   iree_string_view_t messages_json;
   bool has_tools;

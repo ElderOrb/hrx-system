@@ -1083,7 +1083,6 @@ loom_cc_library(
         ":chat_fields",
         ":context_registry",
         ":http",
-        ":session",
         ":telemetry",
         "//loom/src/loom/serve/transport/http:request",
         "//loom/src/loom/serve/transport/http:server",

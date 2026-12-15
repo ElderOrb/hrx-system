@@ -147,12 +147,15 @@ bool loom_serve_text_prefix_disk_store_plan_write(
 
 // Variant of plan_write supporting explicit composable-context |pinned| layers.
 // When |pinned| is true, min_tokens and min_delta_tokens thresholds are
-// bypassed and tail superseding is disabled.
+// bypassed and tail superseding is disabled. When |out_already_persisted| is
+// non-null, sets it to true ONLY when returning false because an exact match
+// (with pinned=true if |pinned| is requested) already exists on disk or in an
+// in-flight write.
 bool loom_serve_text_prefix_disk_store_plan_write_pinned(
     loom_serve_text_prefix_disk_store_t* store,
     iree_host_size_t media_digest_count, const uint8_t* media_digests,
     iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
-    uint64_t* out_supersede_id, bool* out_dropped);
+    uint64_t* out_supersede_id, bool* out_dropped, bool* out_already_persisted);
 
 // Increments the writes_dropped counter when the caller skips or aborts a
 // policy-eligible write before enqueue_write (e.g., plan_write backpressure,
