@@ -1242,6 +1242,14 @@ iree_status_t loom_serve_text_service_allocate(
   }
   loom_runtime_host_t* host =
       loom_runtime_device_host(loom_serve_text_model_device(model));
+  if (options->preopened_prefix_disk_store &&
+      (!options->prefix_cache_capacity ||
+       model_mode == LOOM_SERVE_TEXT_MODE_ENCODE)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "preopened prefix disk store requires prefix caching on a generate "
+        "model");
+  }
   iree_async_proactor_t* proactor = NULL;
   IREE_RETURN_IF_ERROR(iree_async_proactor_pool_get(
       loom_runtime_host_proactor_pool(host), 0, &proactor));
@@ -1307,8 +1315,8 @@ iree_status_t loom_serve_text_service_allocate(
         loom_serve_text_model_execution_update(model),
         options->variant_capacity, host_allocator, &service->reconfiguration);
   }
-  if (iree_status_is_ok(status) && options->prefix_disk.directory.size &&
-      options->prefix_cache_capacity &&
+  if (iree_status_is_ok(status) && !options->preopened_prefix_disk_store &&
+      options->prefix_disk.directory.size && options->prefix_cache_capacity &&
       model_mode != LOOM_SERVE_TEXT_MODE_ENCODE) {
     uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
     if (options->has_model_fingerprint) {
@@ -1323,6 +1331,9 @@ iree_status_t loom_serve_text_service_allocate(
         &service->prefix_disk.store);
   }
   if (iree_status_is_ok(status)) {
+    if (options->preopened_prefix_disk_store) {
+      service->prefix_disk.store = options->preopened_prefix_disk_store;
+    }
     loom_serve_text_heartbeat_configure(
         &service->heartbeat, proactor, service->telemetry.stream,
         &service->telemetry.counters, options->heartbeat_interval);

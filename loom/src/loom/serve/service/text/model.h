@@ -13,6 +13,7 @@
 #include "loom/runtime/execution/execution.h"
 #include "loom/runtime/parameter/weights.h"
 #include "loom/runtime/program/compilation.h"
+#include "loom/runtime/program/preparation.h"
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/program/variant_pool.h"
 #include "loom/runtime/storage/memory.h"
@@ -161,6 +162,11 @@ typedef struct loom_serve_text_options_t {
 
 // Cold resolved cache counts retained independently of resident growth.
 loom_serve_text_cache_selection_t loom_serve_text_model_cache_selection(
+    const loom_serve_text_model_t* model);
+
+// Borrowed evaluated preparation declarations retained through model
+// retirement.
+const loom_runtime_preparation_t* loom_serve_text_model_preparation(
     const loom_serve_text_model_t* model);
 
 enum loom_serve_text_span_flag_bits_e {

@@ -441,6 +441,8 @@ loom_cc_library(
         "//loom/src/loom/runtime/parameter:activation",
         "//loom/src/loom/runtime/parameter:residency",
         "//loom/src/loom/runtime/program:compilation",
+        "//loom/src/loom/runtime/program:package",
+        "//loom/src/loom/runtime/program:preparation",
         "//loom/src/loom/runtime/program:sources",
         "//loom/src/loom/runtime/storage:memory",
         "//loom/src/loom/serve/service",
@@ -465,6 +467,7 @@ loom_cc_library(
         "//loom/src/loom/util:digest",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal:path",
+        "//runtime/src/iree/base/threading",
     ],
 )
 
@@ -569,17 +572,30 @@ loom_cc_test(
     ],
 )
 
+_POSIX_TEST_COMPATIBILITY = select({
+    "@platforms//os:linux": [],
+    "@platforms//os:macos": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
 loom_cc_test(
     name = "model_fingerprint_test",
     srcs = ["model_fingerprint_test.cc"],
+    target_compatible_with = _POSIX_TEST_COMPATIBILITY + loom_config_compatible_with([
+        "//loom/config/emit:vm_binary",
+    ]),
     deps = [
         ":configuration",
         ":model_registration",
+        "//loom/binding/c:loomc",
+        "//loom/binding/c/target/vm",
         "//loom/src/loom/runtime/program:package",
+        "//loom/src/loom/runtime/program:preparation",
         "//loom/src/loom/serve/service/text:prefix_disk_store",
         "//runtime/src/iree/base",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
         "//runtime/src/iree/testing:temp_file",
+        "//runtime/src/iree/vm",
     ],
 )

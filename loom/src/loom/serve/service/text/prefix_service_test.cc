@@ -443,7 +443,10 @@ TEST_F(RegisteredPrefixServiceTest,
   EXPECT_GT(bytes, 0u);
   EXPECT_GT(write_bytes, 0u);
   EXPECT_EQ(errors, 0u);
-  EXPECT_NE(metrics_after_write.find("topic=\"prefix_disk\""),
+  // Dedicated loom_serve_model_prefix_disk_* families replace generic
+  // loom_serve_model_observation{topic="prefix_disk"} lines in /metrics to
+  // avoid double cardinality.
+  EXPECT_EQ(metrics_after_write.find("topic=\"prefix_disk\""),
             std::string::npos)
       << metrics_after_write;
 
@@ -513,18 +516,22 @@ TEST_F(RegisteredPrefixServiceTest,
     }
   } cleanup{cache_dir};
 
-  // Start managed server with NO global prefix_cache_dir.
+  // Start managed server with NO global prefix_cache_dir. Use distinct cache
+  // directories per deployment so two live stores never contend on the same
+  // <dir>/<fingerprint>/ directory.
   StartManaged();
-  const std::string overrides =
-      R"(,"prefix_cache_capacity":2,"prefix_cache_dir":")" +
-      cache_dir.string() +
-      R"(","prefix_cache_max_bytes":16777216,"prefix_cache_min_tokens":16,"prefix_cache_min_delta_tokens":16)";
-  const std::string decl =
-      Declaration("fixture-text", directory_, "open", overrides);
+  const auto cache_dir_m1 = cache_dir / "m1";
+  const auto cache_dir_m2 = cache_dir / "m2";
+  const auto make_overrides = [](const std::filesystem::path& dir) {
+    return R"(,"prefix_cache_capacity":2,"prefix_cache_dir":")" + dir.string() +
+           R"(","prefix_cache_max_bytes":16777216,"prefix_cache_min_tokens":16,"prefix_cache_min_delta_tokens":16)";
+  };
+  const std::string decl = Declaration("fixture-text", directory_, "open",
+                                       make_overrides(cache_dir_m1));
   ASSERT_EQ(Read(Send(decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
             0u);
-  const std::string decl2 =
-      Declaration("fixture-text-2", directory_, "open", overrides);
+  const std::string decl2 = Declaration("fixture-text-2", directory_, "open",
+                                        make_overrides(cache_dir_m2));
   ASSERT_EQ(Read(Send(decl2, "", "/v1/models/register")).find("HTTP/1.1 202"),
             0u);
   WaitModelState("fixture-text", R"("registration":"ready")");
@@ -532,9 +539,17 @@ TEST_F(RegisteredPrefixServiceTest,
 
   const std::string prompt = std::string(36, 'a') + "bx";
   ExpectResponse(Read(Send(Request(Message("user", prompt), 2))), prompt, 2, 0);
+  const std::string req2 =
+      R"({"model":"fixture-text-2","stream":true,"stream_options":{"include_usage":true},"max_tokens":2,"messages":[)" +
+      Message("user", prompt) + "]}";
+  ExpectResponse(Read(Send(req2)), prompt, 2, 0);
+
+  WaitForMetricAtLeast("loom_serve_model_prefix_disk_writes_total",
+                       "fixture-text", 1);
   const std::string metrics = WaitForMetricAtLeast(
-      "loom_serve_model_prefix_disk_writes_total", "fixture-text", 1);
-  uint64_t writes = 0, entries = 0, bytes = 0, m2_entries = 99;
+      "loom_serve_model_prefix_disk_writes_total", "fixture-text-2", 1);
+  uint64_t writes = 0, entries = 0, bytes = 0;
+  uint64_t m2_writes = 0, m2_entries = 0, m2_bytes = 0;
   ASSERT_TRUE(ParseMetricValue(metrics,
                                "loom_serve_model_prefix_disk_writes_total",
                                "fixture-text", &writes));
@@ -543,24 +558,101 @@ TEST_F(RegisteredPrefixServiceTest,
                                "fixture-text", &entries));
   ASSERT_TRUE(ParseMetricValue(metrics, "loom_serve_model_prefix_disk_bytes",
                                "fixture-text", &bytes));
+  ASSERT_TRUE(ParseMetricValue(metrics,
+                               "loom_serve_model_prefix_disk_writes_total",
+                               "fixture-text-2", &m2_writes));
   ASSERT_TRUE(ParseMetricValue(metrics, "loom_serve_model_prefix_disk_entries",
                                "fixture-text-2", &m2_entries));
+  ASSERT_TRUE(ParseMetricValue(metrics, "loom_serve_model_prefix_disk_bytes",
+                               "fixture-text-2", &m2_bytes));
   EXPECT_GE(writes, 1u);
   EXPECT_GE(entries, 1u);
   EXPECT_GT(bytes, 0u);
-  // Every Prometheus family header must appear exactly once even with 2 active
-  // models.
-  const std::string help_line =
-      "# HELP loom_serve_model_prefix_disk_writes_total ";
-  const size_t first_help = metrics.find(help_line);
-  ASSERT_NE(first_help, std::string::npos);
-  EXPECT_EQ(metrics.find(help_line, first_help + 1), std::string::npos)
-      << metrics;
-  const std::string type_line =
-      "# TYPE loom_serve_model_prefix_disk_writes_total counter\n";
-  const size_t first_type = metrics.find(type_line);
-  ASSERT_NE(first_type, std::string::npos);
-  EXPECT_EQ(metrics.find(type_line, first_type + 1), std::string::npos)
+  EXPECT_GE(m2_writes, 1u);
+  EXPECT_GE(m2_entries, 1u);
+  EXPECT_GT(m2_bytes, 0u);
+
+  // Every one of the 10 Prometheus metric family headers (# HELP and # TYPE)
+  // must appear exactly once even with 2 active models.
+  const std::pair<const char*, const char*> kAllFamilies[] = {
+      {"loom_serve_model_prefix_disk_hits_total", "counter"},
+      {"loom_serve_model_prefix_disk_misses_total", "counter"},
+      {"loom_serve_model_prefix_disk_writes_total", "counter"},
+      {"loom_serve_model_prefix_disk_writes_dropped_total", "counter"},
+      {"loom_serve_model_prefix_disk_evictions_total", "counter"},
+      {"loom_serve_model_prefix_disk_errors_total", "counter"},
+      {"loom_serve_model_prefix_disk_read_bytes_total", "counter"},
+      {"loom_serve_model_prefix_disk_write_bytes_total", "counter"},
+      {"loom_serve_model_prefix_disk_entries", "gauge"},
+      {"loom_serve_model_prefix_disk_bytes", "gauge"},
+  };
+  for (const auto& [name, type] : kAllFamilies) {
+    const std::string help_line = std::string("# HELP ") + name + " ";
+    const size_t first_help = metrics.find(help_line);
+    ASSERT_NE(first_help, std::string::npos) << name << "\n" << metrics;
+    EXPECT_EQ(metrics.find(help_line, first_help + 1), std::string::npos)
+        << name << "\n"
+        << metrics;
+    const std::string type_line =
+        std::string("# TYPE ") + name + " " + type + "\n";
+    const size_t first_type = metrics.find(type_line);
+    ASSERT_NE(first_type, std::string::npos) << name << "\n" << metrics;
+    EXPECT_EQ(metrics.find(type_line, first_type + 1), std::string::npos)
+        << name << "\n"
+        << metrics;
+  }
+}
+
+TEST_F(RegisteredPrefixServiceTest,
+       SequenceModelDisablesPersistentPrefixDiskAndMetrics) {
+  iree::testing::TempFilePath marker("loom-reg-seq-prefix", ".dir");
+  const std::filesystem::path cache_dir = marker.path();
+  marker.Remove();
+  std::filesystem::create_directories(cache_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{cache_dir};
+
+  loom_serve_text_prefix_disk_options_t disk_opts =
+      loom_serve_text_prefix_disk_options_default();
+  const std::string dir_str = cache_dir.string();
+  disk_opts.directory = iree_make_string_view(dir_str.data(), dir_str.size());
+  disk_opts.max_bytes = 16 * 1024 * 1024;
+  disk_opts.min_tokens = 16;
+  disk_opts.min_delta_tokens = 16;
+  StartManagedWithPrefixDisk(disk_opts);
+
+  const std::string seq_decl =
+      "{\"name\":\"fixture-seq\",\"pool\":\"pool0\",\"base_directory\":\"" +
+      std::filesystem::absolute(directory_).string() +
+      R"(","definition":{"kind":"sequence","prepare":"prepare.loom","control":"control.loom","sources":["advance.loom","sequence.loom","storage.loom"],"weights":")" +
+      weights_ +
+      R"(","rows":4,"context_capacity":96,"prefill_capacity":32,"checkpoint_capacity":4,"session_cache_capacity":1}})";
+  ASSERT_EQ(Read(Send(seq_decl, "", "/v1/models/register")).find("HTTP/1.1 202"),
+            0u);
+  WaitModelState("fixture-seq", R"("registration":"ready")");
+
+  std::string token_list = "[";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) token_list += ",";
+    token_list += std::to_string(i % 4);
+  }
+  token_list += "]";
+  const std::string seq_req =
+      R"({"model":"fixture-seq","position":0,"token_ids":)" + token_list + "}";
+  const std::string seq_resp = Read(Send(seq_req, "", "/v1/sequences"));
+  EXPECT_EQ(seq_resp.find("HTTP/1.1 200"), 0u) << seq_resp;
+
+  // SEQUENCE models must never open a persistent prefix disk store or emit
+  // prefix_disk Prometheus metrics even when server-wide prefix_cache_dir is
+  // enabled.
+  EXPECT_TRUE(std::filesystem::is_empty(cache_dir));
+  const std::string metrics = Read(Send("", "", "/metrics", "GET"));
+  EXPECT_EQ(metrics.find("loom_serve_model_prefix_disk_"), std::string::npos)
       << metrics;
 }
 

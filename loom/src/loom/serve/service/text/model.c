@@ -968,6 +968,11 @@ loom_serve_text_cache_selection_t loom_serve_text_model_cache_selection(
   return model->source.cache;
 }
 
+const loom_runtime_preparation_t* loom_serve_text_model_preparation(
+    const loom_serve_text_model_t* model) {
+  return model ? model->source.preparation : NULL;
+}
+
 loom_serve_text_pool_usage_t loom_serve_text_model_pool_usage(
     const loom_serve_text_model_t* model) {
   const uint32_t live_blocks =

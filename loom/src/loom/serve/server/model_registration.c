@@ -4,6 +4,18 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+
 #include "loom/serve/server/model_registration.h"
 
 #include <stdlib.h>
@@ -18,7 +30,11 @@
 #endif  // !IREE_PLATFORM_WINDOWS
 
 #include "iree/base/internal/path.h"
+#include "iree/base/threading/mutex.h"
 #include "loom/model/card.h"
+#include "loom/runtime/host/host.h"
+#include "loom/runtime/program/package.h"
+#include "loom/runtime/program/preparation.h"
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/storage/memory.h"
 #include "loom/runtime/wake.h"
@@ -39,7 +55,9 @@
 #include "loom/service/finite/registration.h"
 #include "loom/service/finite/service.h"
 #include "loom/util/digest.h"
+#include "loomc/iree.h"
 #include "loomc/source.h"
+#include "loomc/task.h"
 
 static loom_serve_registration_parameters_t
 loom_serve_registration_prepared_parameters(
@@ -711,6 +729,82 @@ static iree_status_t loom_serve_recognition_registration_create(
   return status;
 }
 
+typedef struct loom_serve_text_prefix_disk_load_t {
+  // Intrusive worker task submitted to the shared host preparation sink.
+  loomc_task_t task;
+  // Allocation policy for this worker operation and its pre-opened store.
+  iree_allocator_t host_allocator;
+  // Shared host preparation intent retained through task completion.
+  loom_runtime_host_t* host;
+  // Borrowed immutable declaration alive until registration retirement.
+  const loom_serve_model_configuration_t* configuration;
+  // Borrowed prepared text model alive until registration retirement.
+  loom_serve_text_model_t* model;
+  // Copied resolved persistent prefix cache options (directory view borrowed).
+  loom_serve_text_prefix_disk_options_t options;
+  // Nonblocking serialized-owner wake callback.
+  loom_runtime_wake_callback_t observer;
+  // Synchronizes completion publication between worker and owner.
+  iree_slim_mutex_t mutex;
+  // Set true by execute() before release() publishes completion.
+  bool executed;
+  // Set true by the task's final release after status and store are written.
+  bool complete;
+  // Worker result consumed by the serialized owner once complete is true.
+  iree_status_t status;
+  // Owned pre-opened disk store transferred to text service on success.
+  loom_serve_text_prefix_disk_store_t* store;
+} loom_serve_text_prefix_disk_load_t;
+
+static iree_host_size_t loom_serve_text_registration_prefix_disk_expected_bytes(
+    void* user_data, uint32_t position) {
+  return loom_serve_text_model_snapshot_bytes(
+      (const loom_serve_text_model_t*)user_data, position);
+}
+
+static void loom_serve_text_prefix_disk_load_execute(
+    loomc_task_t* task, loomc_host_size_t worker_ordinal) {
+  (void)worker_ordinal;
+  loom_serve_text_prefix_disk_load_t* load =
+      (loom_serve_text_prefix_disk_load_t*)task;
+  load->executed = true;
+  uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+  uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+  loom_serve_text_model_storage_fingerprint(load->model, storage_fingerprint);
+  iree_status_t status = loom_serve_text_compute_model_fingerprint(
+      storage_fingerprint, load->configuration,
+      loom_serve_text_model_preparation(load->model), load->host_allocator,
+      model_fingerprint);
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_text_prefix_disk_store_create(
+        &load->options, model_fingerprint,
+        loom_serve_text_registration_prefix_disk_expected_bytes, load->model,
+        load->host_allocator, &load->store);
+  }
+  load->status = status;
+}
+
+static void loom_serve_text_prefix_disk_load_release(loomc_task_t* task) {
+  loom_serve_text_prefix_disk_load_t* load =
+      (loom_serve_text_prefix_disk_load_t*)task;
+  if (!load->executed && iree_status_is_ok(load->status)) {
+    load->status = iree_make_status(
+        IREE_STATUS_CANCELLED,
+        "prefix disk cache preparation aborted before execution");
+  }
+  iree_slim_mutex_lock(&load->mutex);
+  load->complete = true;
+  if (load->observer.wake) {
+    load->observer.wake(load->observer.user_data);
+  }
+  iree_slim_mutex_unlock(&load->mutex);
+}
+
+static const loomc_task_vtable_t text_prefix_disk_load_vtable = {
+    .execute = loom_serve_text_prefix_disk_load_execute,
+    .destroy = loom_serve_text_prefix_disk_load_release,
+};
+
 typedef struct loom_serve_text_registration_t {
   // Allocator owning this registration and its load operation.
   iree_allocator_t host_allocator;
@@ -727,6 +821,10 @@ typedef struct loom_serve_text_registration_t {
   loom_runtime_telemetry_stream_t* stream;
   // Owned preparation operation, transferred on every terminal outcome.
   loom_serve_text_load_t* load;
+  // Saved compilation report while prefix_disk_load finishes off-thread.
+  loom_runtime_compilation_report_t report;
+  // Optional worker operation computing model_fingerprint and scanning disk.
+  loom_serve_text_prefix_disk_load_t* prefix_disk_load;
   // Partial or prepared model retained through actual consumer retirement.
   loom_serve_text_model_t* model;
   // Owned dormant/on-demand image model, independent of text residency.
@@ -739,73 +837,166 @@ typedef struct loom_serve_text_registration_t {
   bool retiring;
 } loom_serve_text_registration_t;
 
+static iree_status_t loom_serve_text_prefix_disk_load_start(
+    loom_serve_text_registration_t* registration,
+    const loom_serve_text_prefix_disk_options_t* prefix_disk,
+    loom_serve_text_prefix_disk_load_t** out_load) {
+  *out_load = NULL;
+  loom_serve_text_prefix_disk_load_t* disk_load = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+      registration->host_allocator, sizeof(*disk_load), (void**)&disk_load));
+  loomc_task_initialize(&text_prefix_disk_load_vtable, &disk_load->task);
+  disk_load->host_allocator = registration->host_allocator;
+  disk_load->host = loom_runtime_device_host(registration->device);
+  disk_load->configuration = registration->configuration;
+  disk_load->model = registration->model;
+  disk_load->options = *prefix_disk;
+  disk_load->observer = registration->observer;
+  iree_slim_mutex_initialize(&disk_load->mutex);
+  loom_runtime_host_preparation_begin(disk_load->host);
+  iree_status_t status = iree_status_from_loomc(loomc_task_sink_submit(
+      loom_runtime_host_preparation_sink(disk_load->host), &disk_load->task));
+  if (iree_status_is_ok(status)) {
+    *out_load = disk_load;
+  } else {
+    loom_runtime_host_preparation_end(disk_load->host);
+    iree_slim_mutex_deinitialize(&disk_load->mutex);
+    iree_allocator_free(registration->host_allocator, disk_load);
+  }
+  return status;
+}
+
+static iree_status_t loom_serve_text_registration_finalize_service(
+    loom_serve_text_registration_t* registration,
+    loom_serve_text_prefix_disk_store_t* preopened_store,
+    loom_serve_service_t* out_service) {
+  const loom_serve_model_configuration_t* configuration =
+      registration->configuration;
+  const loom_serve_text_configuration_t* text = &configuration->text;
+  const loom_serve_text_cache_selection_t cache =
+      loom_serve_text_model_cache_selection(registration->model);
+  const loom_serve_text_service_options_t options = {
+      .name = configuration->name,
+      .image = registration->image,
+      .row_count = text->rows,
+      .max_sessions = text->max_sessions,
+      .variant_capacity = configuration->variant_capacity,
+      .chunk_size = text->prefill_capacity,
+      .default_max_tokens = text->max_tokens,
+      .pending_capacity = configuration->pending_requests,
+      .session_cache_capacity = cache.session_capacity,
+      .prefix_cache_capacity = cache.prefix_capacity,
+      .admission_overtakes = text->admission_overtakes,
+      .heartbeat_interval = registration->options->heartbeat_interval,
+      .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
+      .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
+      .continuation_epochs = text->continuation_epochs,
+      .preopened_prefix_disk_store = preopened_store};
+  iree_status_t status = loom_serve_text_service_allocate(
+      registration->model, &options, registration->stream,
+      registration->host_allocator, &registration->service);
+  if (iree_status_is_ok(status)) {
+    *out_service = loom_serve_text_service_interface(registration->service);
+  } else {
+    loom_serve_text_prefix_disk_store_destroy(preopened_store);
+  }
+  return status;
+}
+
 static iree_status_t loom_serve_text_registration_prepare(
     void* self, loom_serve_registration_prepare_flags_t flags,
     bool* out_complete, loom_serve_service_t* out_service,
     loom_runtime_compilation_report_t* out_report) {
   loom_serve_text_registration_t* registration = self;
-  loom_serve_text_load_flags_t load_flags = 0;
-  if (iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_CANCEL)) {
-    load_flags |= LOOM_SERVE_TEXT_LOAD_FLAG_CANCEL;
-  }
-  if (iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_DEMAND)) {
-    load_flags |= LOOM_SERVE_TEXT_LOAD_FLAG_DEMAND;
-  }
-  iree_status_t status = loom_serve_text_load_advance(registration->load,
-                                                      load_flags, out_complete);
-  if (!*out_complete) {
-    return status;
-  }
-  *out_report = *loom_serve_text_load_report(registration->load);
-  registration->model = loom_serve_text_load_take_model(registration->load);
-  loom_serve_text_load_free(registration->load);
-  registration->load = NULL;
-  if (iree_status_is_ok(status)) {
+  const bool cancel =
+      iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_CANCEL);
+  if (registration->load) {
+    loom_serve_text_load_flags_t load_flags = 0;
+    if (cancel) {
+      load_flags |= LOOM_SERVE_TEXT_LOAD_FLAG_CANCEL;
+    }
+    if (iree_any_bit_set(flags, LOOM_SERVE_REGISTRATION_PREPARE_FLAG_DEMAND)) {
+      load_flags |= LOOM_SERVE_TEXT_LOAD_FLAG_DEMAND;
+    }
+    bool loaded = false;
+    iree_status_t status =
+        loom_serve_text_load_advance(registration->load, load_flags, &loaded);
+    if (!loaded) {
+      *out_complete = false;
+      return status;
+    }
+    registration->report = *loom_serve_text_load_report(registration->load);
+    *out_report = registration->report;
+    registration->model = loom_serve_text_load_take_model(registration->load);
+    loom_serve_text_load_free(registration->load);
+    registration->load = NULL;
+    if (!iree_status_is_ok(status)) {
+      *out_complete = true;
+      return status;
+    }
     const loom_serve_model_configuration_t* configuration =
         registration->configuration;
-    const loom_serve_text_configuration_t* text = &configuration->text;
     const loom_serve_text_cache_selection_t cache =
         loom_serve_text_model_cache_selection(registration->model);
-    loom_serve_text_service_options_t options = {
-        .name = configuration->name,
-        .image = registration->image,
-        .row_count = text->rows,
-        .max_sessions = text->max_sessions,
-        .variant_capacity = configuration->variant_capacity,
-        .chunk_size = text->prefill_capacity,
-        .default_max_tokens = text->max_tokens,
-        .pending_capacity = configuration->pending_requests,
-        .session_cache_capacity = cache.session_capacity,
-        .prefix_cache_capacity = cache.prefix_capacity,
-        .admission_overtakes = text->admission_overtakes,
-        .heartbeat_interval = registration->options->heartbeat_interval,
-        .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
-        .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
-        .continuation_epochs = text->continuation_epochs,
-        .prefix_disk = loom_serve_text_merge_prefix_disk_options(
-            &registration->options->prefix_disk, text)};
-    if (options.prefix_disk.directory.size && cache.prefix_capacity &&
+    const loom_serve_text_prefix_disk_options_t prefix_disk =
+        loom_serve_text_merge_prefix_disk_options(
+            &registration->options->prefix_disk, &configuration->text);
+    if (prefix_disk.directory.size && cache.prefix_capacity &&
         configuration->kind != LOOM_SERVICE_KIND_SEQUENCE) {
-      uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
-      loom_serve_text_model_storage_fingerprint(registration->model,
-                                                storage_fingerprint);
-      status = loom_serve_text_compute_model_fingerprint(
-          storage_fingerprint, configuration, registration->host_allocator,
-          options.model_fingerprint);
-      if (iree_status_is_ok(status)) {
-        options.has_model_fingerprint = true;
+      if (cancel) {
+        *out_complete = true;
+        return iree_make_status(IREE_STATUS_CANCELLED, "model load cancelled");
       }
+      status = loom_serve_text_prefix_disk_load_start(
+          registration, &prefix_disk, &registration->prefix_disk_load);
+      if (!iree_status_is_ok(status)) {
+        *out_complete = true;
+        return status;
+      }
+      *out_complete = false;
+      return iree_ok_status();
     }
-    if (iree_status_is_ok(status)) {
-      status = loom_serve_text_service_allocate(
-          registration->model, &options, registration->stream,
-          registration->host_allocator, &registration->service);
+    *out_complete = true;
+    return loom_serve_text_registration_finalize_service(registration, NULL,
+                                                         out_service);
+  }
+  if (registration->prefix_disk_load) {
+    loom_serve_text_prefix_disk_load_t* disk_load =
+        registration->prefix_disk_load;
+    iree_slim_mutex_lock(&disk_load->mutex);
+    const bool complete = disk_load->complete;
+    iree_slim_mutex_unlock(&disk_load->mutex);
+    if (!complete) {
+      *out_complete = false;
+      return iree_ok_status();
     }
+    *out_complete = true;
+    *out_report = registration->report;
+    iree_status_t status = disk_load->status;
+    loom_serve_text_prefix_disk_store_t* store = disk_load->store;
+    disk_load->store = NULL;
+    loom_runtime_host_t* host = disk_load->host;
+    iree_slim_mutex_deinitialize(&disk_load->mutex);
+    iree_allocator_free(disk_load->host_allocator, disk_load);
+    registration->prefix_disk_load = NULL;
+    loom_runtime_host_preparation_end(host);
+    if (cancel) {
+      loom_serve_text_prefix_disk_store_destroy(store);
+      if (iree_status_is_ok(status)) {
+        return iree_make_status(IREE_STATUS_CANCELLED, "model load cancelled");
+      }
+      return status;
+    }
+    if (!iree_status_is_ok(status)) {
+      loom_serve_text_prefix_disk_store_destroy(store);
+      return status;
+    }
+    return loom_serve_text_registration_finalize_service(registration, store,
+                                                         out_service);
   }
-  if (iree_status_is_ok(status)) {
-    *out_service = loom_serve_text_service_interface(registration->service);
-  }
-  return status;
+  *out_complete = true;
+  return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                          "text registration has no active preparation");
 }
 
 static iree_status_t loom_serve_text_registration_retire(void* self,
@@ -1114,6 +1305,7 @@ loom_serve_text_prefix_disk_options_t loom_serve_text_merge_prefix_disk_options(
 }
 
 #define LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES ((iree_host_size_t)64 * 1024)
+#define LOOM_SERVE_MODEL_FP_MAX_DIR_DEPTH 32
 
 static void loom_fp_update_u64(loom_sha256_state_t* hash, uint64_t value) {
   uint8_t encoded[8];
@@ -1136,14 +1328,23 @@ static void loom_fp_update_sv(loom_sha256_state_t* hash,
 
 static iree_status_t loom_fp_update_source_file(
     loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
-    iree_string_view_t locator, iree_allocator_t host_allocator) {
+    iree_string_view_t locator, bool optional_missing,
+    iree_allocator_t host_allocator) {
   if (iree_string_view_is_empty(locator)) {
     loom_fp_update_u64(hash, 0);
     return iree_ok_status();
   }
   loomc_source_t* source = NULL;
-  IREE_RETURN_IF_ERROR(
-      loom_runtime_sources_open(sources, locator, host_allocator, &source));
+  iree_status_t status =
+      loom_runtime_sources_open(sources, locator, host_allocator, &source);
+  if (!iree_status_is_ok(status)) {
+    if (optional_missing && iree_status_is_not_found(status)) {
+      iree_status_ignore(status);
+      loom_fp_update_u64(hash, 2);
+      return iree_ok_status();
+    }
+    return status;
+  }
   const loomc_byte_span_t bytes = loomc_source_contents(source);
   loom_fp_update_u64(hash, 1);
   loom_fp_update_bytes(hash, bytes.data, bytes.data_length);
@@ -1152,6 +1353,22 @@ static iree_status_t loom_fp_update_source_file(
 }
 
 #if !defined(IREE_PLATFORM_WINDOWS)
+static int loom_fp_open_nonblock(const char* path) {
+  int fd = -1;
+  do {
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+static int loom_fp_openat_nonblock(int dir_fd, const char* name) {
+  int fd = -1;
+  do {
+    fd = openat(dir_fd, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
 static iree_status_t loom_fp_pread_all(int fd, uint64_t offset, void* buffer,
                                        iree_host_size_t length) {
   uint8_t* dst = (uint8_t*)buffer;
@@ -1179,138 +1396,151 @@ static iree_status_t loom_fp_pread_all(int fd, uint64_t offset, void* buffer,
   return iree_ok_status();
 }
 
-static iree_status_t loom_fp_update_parameter_file_resolved(
-    loom_sha256_state_t* hash, const char* resolved_path,
-    iree_allocator_t host_allocator) {
-  int fd = open(resolved_path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return iree_make_status(
-        iree_status_code_from_errno(errno),
-        "failed to open parameter file '%s' for model fingerprint",
-        resolved_path);
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    const int saved_errno = errno;
-    close(fd);
-    return iree_make_status(
-        iree_status_code_from_errno(saved_errno),
-        "failed to stat parameter file '%s' for model fingerprint",
-        resolved_path);
-  }
-  if (!S_ISREG(st.st_mode) || st.st_size < 0) {
-    close(fd);
-    return iree_make_status(
-        IREE_STATUS_INVALID_ARGUMENT,
-        "parameter path '%s' is not a regular file", resolved_path);
-  }
-  const uint64_t file_size = (uint64_t)st.st_size;
+static iree_status_t loom_fp_hash_regular_fd(int fd, uint64_t file_size,
+                                             loom_sha256_t* out_head,
+                                             loom_sha256_t* out_tail,
+                                             iree_allocator_t host_allocator) {
   const iree_host_size_t window =
       file_size < LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES
           ? (iree_host_size_t)file_size
           : LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES;
-  loom_sha256_t head_digest = {{0}};
-  loom_sha256_t tail_digest = {{0}};
-  iree_status_t status = iree_ok_status();
   if (window == 0) {
-    loom_sha256_compute(iree_const_byte_span_empty(), &head_digest);
-    tail_digest = head_digest;
-  } else {
-    void* scratch = NULL;
-    status = iree_allocator_malloc(host_allocator, window, &scratch);
-    if (iree_status_is_ok(status)) {
-      status = loom_fp_pread_all(fd, 0, scratch, window);
-    }
-    if (iree_status_is_ok(status)) {
-      loom_sha256_compute(iree_make_const_byte_span(scratch, window),
-                          &head_digest);
-      if (file_size <= LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES) {
-        tail_digest = head_digest;
-      } else {
-        status = loom_fp_pread_all(fd, file_size - window, scratch, window);
-        if (iree_status_is_ok(status)) {
-          loom_sha256_compute(iree_make_const_byte_span(scratch, window),
-                              &tail_digest);
-        }
+    loom_sha256_compute(iree_const_byte_span_empty(), out_head);
+    *out_tail = *out_head;
+    return iree_ok_status();
+  }
+  void* scratch = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, window, &scratch));
+  iree_status_t status = loom_fp_pread_all(fd, 0, scratch, window);
+  if (iree_status_is_ok(status)) {
+    loom_sha256_compute(iree_make_const_byte_span(scratch, window), out_head);
+    if (file_size <= LOOM_SERVE_MODEL_FP_WEIGHT_WINDOW_BYTES) {
+      *out_tail = *out_head;
+    } else {
+      status = loom_fp_pread_all(fd, file_size - window, scratch, window);
+      if (iree_status_is_ok(status)) {
+        loom_sha256_compute(iree_make_const_byte_span(scratch, window),
+                            out_tail);
       }
     }
-    iree_allocator_free(host_allocator, scratch);
   }
-  close(fd);
-  if (!iree_status_is_ok(status)) {
-    return status;
+  iree_allocator_free(host_allocator, scratch);
+  return status;
+}
+
+typedef struct loom_fp_dir_file_t {
+  char* rel_path;
+  uint64_t file_size;
+  loom_sha256_t head_digest;
+  loom_sha256_t tail_digest;
+} loom_fp_dir_file_t;
+
+typedef struct loom_fp_dir_file_list_t {
+  loom_fp_dir_file_t* entries;
+  iree_host_size_t count;
+  iree_host_size_t capacity;
+} loom_fp_dir_file_list_t;
+
+static void loom_fp_dir_file_list_deinitialize(
+    loom_fp_dir_file_list_t* list, iree_allocator_t host_allocator) {
+  for (iree_host_size_t i = 0; i < list->count; ++i) {
+    iree_allocator_free(host_allocator, list->entries[i].rel_path);
   }
-  iree_string_view_t dirname = iree_string_view_empty();
-  iree_string_view_t basename = iree_string_view_empty();
-  iree_file_path_split(iree_make_cstring_view(resolved_path), &dirname,
-                       &basename);
-  loom_fp_update_u64(hash, 1);
-  loom_fp_update_sv(hash, basename);
-  loom_fp_update_u64(hash, file_size);
-  loom_sha256_update(
-      hash, iree_make_const_byte_span(head_digest.bytes, sizeof(head_digest)));
-  loom_sha256_update(
-      hash, iree_make_const_byte_span(tail_digest.bytes, sizeof(tail_digest)));
+  iree_allocator_free(host_allocator, list->entries);
+  memset(list, 0, sizeof(*list));
+}
+
+static iree_status_t loom_fp_dir_file_list_push(
+    loom_fp_dir_file_list_t* list, char* rel_path, uint64_t file_size,
+    const loom_sha256_t* head_digest, const loom_sha256_t* tail_digest,
+    iree_allocator_t host_allocator) {
+  if (list->count == list->capacity) {
+    if (list->capacity > IREE_HOST_SIZE_MAX / 2) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "directory manifest capacity overflow");
+    }
+    const iree_host_size_t new_capacity =
+        list->capacity ? list->capacity * 2 : 16;
+    loom_fp_dir_file_t* grown = NULL;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+        host_allocator, new_capacity, sizeof(*grown), (void**)&grown));
+    if (list->count) {
+      memcpy(grown, list->entries, list->count * sizeof(*list->entries));
+    }
+    iree_allocator_free(host_allocator, list->entries);
+    list->entries = grown;
+    list->capacity = new_capacity;
+  }
+  list->entries[list->count++] = (loom_fp_dir_file_t){
+      .rel_path = rel_path,
+      .file_size = file_size,
+      .head_digest = *head_digest,
+      .tail_digest = *tail_digest,
+  };
   return iree_ok_status();
 }
 
-static int loom_fp_compare_cstrings(const void* lhs, const void* rhs) {
-  const char* const* a = (const char* const*)lhs;
-  const char* const* b = (const char* const*)rhs;
-  return strcmp(*a, *b);
+static int loom_fp_compare_dir_files(const void* lhs, const void* rhs) {
+  const loom_fp_dir_file_t* a = (const loom_fp_dir_file_t*)lhs;
+  const loom_fp_dir_file_t* b = (const loom_fp_dir_file_t*)rhs;
+  return strcmp(a->rel_path, b->rel_path);
 }
 
-static iree_status_t loom_fp_update_assets_path(
-    loom_sha256_state_t* hash, iree_string_view_t base_directory,
-    iree_string_view_t locator, iree_allocator_t host_allocator) {
-  if (iree_string_view_is_empty(locator)) {
-    loom_fp_update_u64(hash, 0);
-    return iree_ok_status();
+static iree_status_t loom_fp_join_rel_path(iree_string_view_t prefix,
+                                           const char* name,
+                                           iree_allocator_t host_allocator,
+                                           char** out_path) {
+  *out_path = NULL;
+  const iree_host_size_t name_len = strlen(name);
+  iree_host_size_t total = 0;
+  bool ok = true;
+  if (prefix.size > 0) {
+    ok = iree_host_size_checked_add(prefix.size, 1, &total) &&
+         iree_host_size_checked_add(total, name_len, &total) &&
+         iree_host_size_checked_add(total, 1, &total);
+  } else {
+    ok = iree_host_size_checked_add(name_len, 1, &total);
   }
-  if (iree_string_view_is_empty(base_directory) &&
-      !loom_runtime_path_is_absolute(locator)) {
-    // Package-relative asset directory without a filesystem base.
-    loom_fp_update_u64(hash, 3);
-    loom_fp_update_sv(hash, locator);
-    return iree_ok_status();
+  if (!ok) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "relative asset path exceeds representable size");
   }
-  char* resolved = NULL;
-  IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(base_directory, locator,
-                                                 host_allocator, &resolved));
-  struct stat st;
-  if (stat(resolved, &st) != 0) {
-    const int saved_errno = errno;
-    iree_status_t status = iree_make_status(
-        iree_status_code_from_errno(saved_errno),
-        "failed to stat asset path '%s' for model fingerprint", resolved);
-    iree_allocator_free(host_allocator, resolved);
-    return status;
+  char* copy = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(host_allocator, total, (void**)&copy));
+  char* cursor = copy;
+  if (prefix.size > 0) {
+    memcpy(cursor, prefix.data, prefix.size);
+    cursor += prefix.size;
+    *cursor++ = '/';
   }
-  if (S_ISREG(st.st_mode)) {
-    loom_fp_update_u64(hash, 1);
-    iree_status_t status =
-        loom_fp_update_parameter_file_resolved(hash, resolved, host_allocator);
-    iree_allocator_free(host_allocator, resolved);
-    return status;
+  memcpy(cursor, name, name_len);
+  cursor[name_len] = '\0';
+  *out_path = copy;
+  return iree_ok_status();
+}
+
+// Consumes |dir_fd| in all outcomes.
+static iree_status_t loom_fp_collect_dir_files(
+    int dir_fd, iree_string_view_t rel_prefix, uint32_t depth,
+    loom_fp_dir_file_list_t* list, iree_allocator_t host_allocator) {
+  if (depth > LOOM_SERVE_MODEL_FP_MAX_DIR_DEPTH) {
+    close(dir_fd);
+    return iree_make_status(
+        IREE_STATUS_RESOURCE_EXHAUSTED,
+        "directory traversal exceeded maximum nesting depth for fingerprint");
   }
-  if (!S_ISDIR(st.st_mode)) {
-    iree_allocator_free(host_allocator, resolved);
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "asset path is neither regular file nor directory");
-  }
-  DIR* dir = opendir(resolved);
+  DIR* dir = fdopendir(dir_fd);
   if (!dir) {
     const int saved_errno = errno;
-    iree_status_t status = iree_make_status(
+    close(dir_fd);
+    return iree_make_status(
         iree_status_code_from_errno(saved_errno),
-        "failed to open asset directory '%s' for model fingerprint", resolved);
-    iree_allocator_free(host_allocator, resolved);
-    return status;
+        "failed to open directory stream for model fingerprint");
   }
-  char** names = NULL;
-  iree_host_size_t count = 0;
-  iree_host_size_t capacity = 0;
   iree_status_t status = iree_ok_status();
+  const int underlying_fd = dirfd(dir);
   for (;;) {
     errno = 0;
     struct dirent* entry = readdir(dir);
@@ -1318,107 +1548,111 @@ static iree_status_t loom_fp_update_assets_path(
       if (errno != 0) {
         status = iree_make_status(
             iree_status_code_from_errno(errno),
-            "failed to read asset directory '%s' for model fingerprint",
-            resolved);
+            "failed to read directory entry for model fingerprint");
       }
       break;
     }
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
       continue;
     }
-    char* child_path = NULL;
-    status = iree_file_path_join(iree_make_cstring_view(resolved),
-                                 iree_make_cstring_view(entry->d_name),
-                                 host_allocator, &child_path);
-    if (!iree_status_is_ok(status)) {
+    int child_fd = loom_fp_openat_nonblock(underlying_fd, entry->d_name);
+    if (child_fd < 0) {
+      status = iree_make_status(
+          iree_status_code_from_errno(errno),
+          "failed to open directory entry '%s' for model fingerprint",
+          entry->d_name);
       break;
     }
     struct stat child_st;
-    const bool is_reg =
-        stat(child_path, &child_st) == 0 && S_ISREG(child_st.st_mode);
-    iree_allocator_free(host_allocator, child_path);
-    if (!is_reg) {
-      continue;
+    if (fstat(child_fd, &child_st) != 0) {
+      const int saved_errno = errno;
+      close(child_fd);
+      status = iree_make_status(
+          iree_status_code_from_errno(saved_errno),
+          "failed to stat directory entry '%s' for model fingerprint",
+          entry->d_name);
+      break;
     }
-    if (count == capacity) {
-      const iree_host_size_t new_capacity = capacity ? capacity * 2 : 16;
-      char** grown = NULL;
-      status = iree_allocator_malloc_array(host_allocator, new_capacity,
-                                           sizeof(*grown), (void**)&grown);
+    char* child_rel = NULL;
+    status = loom_fp_join_rel_path(rel_prefix, entry->d_name, host_allocator,
+                                   &child_rel);
+    if (!iree_status_is_ok(status)) {
+      close(child_fd);
+      break;
+    }
+    if (S_ISREG(child_st.st_mode) && child_st.st_size >= 0) {
+      const uint64_t file_size = (uint64_t)child_st.st_size;
+      loom_sha256_t head_digest = {{0}};
+      loom_sha256_t tail_digest = {{0}};
+      status = loom_fp_hash_regular_fd(child_fd, file_size, &head_digest,
+                                       &tail_digest, host_allocator);
+      close(child_fd);
+      if (iree_status_is_ok(status)) {
+        status = loom_fp_dir_file_list_push(list, child_rel, file_size,
+                                            &head_digest, &tail_digest,
+                                            host_allocator);
+      }
+      if (!iree_status_is_ok(status)) {
+        iree_allocator_free(host_allocator, child_rel);
+        break;
+      }
+    } else if (S_ISDIR(child_st.st_mode)) {
+      // Transfers child_fd ownership to recursive call.
+      status = loom_fp_collect_dir_files(child_fd,
+                                         iree_make_cstring_view(child_rel),
+                                         depth + 1, list, host_allocator);
+      iree_allocator_free(host_allocator, child_rel);
       if (!iree_status_is_ok(status)) {
         break;
       }
-      if (count) {
-        memcpy(grown, names, count * sizeof(*names));
-      }
-      iree_allocator_free(host_allocator, names);
-      names = grown;
-      capacity = new_capacity;
-    }
-    char* name_copy = NULL;
-    const iree_host_size_t name_len = strlen(entry->d_name);
-    status = iree_allocator_malloc(host_allocator, name_len + 1,
-                                   (void**)&name_copy);
-    if (!iree_status_is_ok(status)) {
+    } else {
+      close(child_fd);
+      iree_allocator_free(host_allocator, child_rel);
+      status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "directory entry '%s' is neither a regular file nor a directory",
+          entry->d_name);
       break;
     }
-    memcpy(name_copy, entry->d_name, name_len + 1);
-    names[count++] = name_copy;
   }
   closedir(dir);
-  if (iree_status_is_ok(status)) {
-    if (count > 1) {
-      qsort(names, count, sizeof(*names), loom_fp_compare_cstrings);
-    }
-    loom_fp_update_u64(hash, 2);
-    loom_fp_update_u64(hash, (uint64_t)count);
-    for (iree_host_size_t i = 0; i < count && iree_status_is_ok(status); ++i) {
-      char* child_path = NULL;
-      status = iree_file_path_join(iree_make_cstring_view(resolved),
-                                   iree_make_cstring_view(names[i]),
-                                   host_allocator, &child_path);
-      if (iree_status_is_ok(status)) {
-        status = loom_fp_update_parameter_file_resolved(hash, child_path,
-                                                        host_allocator);
-      }
-      iree_allocator_free(host_allocator, child_path);
-    }
-  }
-  for (iree_host_size_t i = 0; i < count; ++i) {
-    iree_allocator_free(host_allocator, names[i]);
-  }
-  iree_allocator_free(host_allocator, names);
-  iree_allocator_free(host_allocator, resolved);
   return status;
 }
-#else
-static iree_status_t loom_fp_update_parameter_file_resolved(
-    loom_sha256_state_t* hash, const char* resolved_path,
+
+// Consumes |dir_fd| in all outcomes.
+static iree_status_t loom_fp_hash_dir_fd(loom_sha256_state_t* hash, int dir_fd,
+                                         iree_allocator_t host_allocator) {
+  loom_fp_dir_file_list_t list;
+  memset(&list, 0, sizeof(list));
+  iree_status_t status = loom_fp_collect_dir_files(
+      dir_fd, iree_string_view_empty(), 0, &list, host_allocator);
+  if (iree_status_is_ok(status)) {
+    if (list.count > 1) {
+      qsort(list.entries, list.count, sizeof(*list.entries),
+            loom_fp_compare_dir_files);
+    }
+    loom_fp_update_u64(hash, 4);
+    loom_fp_update_u64(hash, (uint64_t)list.count);
+    for (iree_host_size_t i = 0; i < list.count; ++i) {
+      const loom_fp_dir_file_t* entry = &list.entries[i];
+      loom_fp_update_sv(hash, iree_make_cstring_view(entry->rel_path));
+      loom_fp_update_u64(hash, entry->file_size);
+      loom_sha256_update(
+          hash, iree_make_const_byte_span(entry->head_digest.bytes,
+                                          sizeof(entry->head_digest)));
+      loom_sha256_update(
+          hash, iree_make_const_byte_span(entry->tail_digest.bytes,
+                                          sizeof(entry->tail_digest)));
+    }
+  }
+  loom_fp_dir_file_list_deinitialize(&list, host_allocator);
+  return status;
+}
+
+static iree_status_t loom_fp_update_fs_path(
+    loom_sha256_state_t* hash, iree_string_view_t base_directory,
+    iree_string_view_t locator, bool allow_directory, bool optional_missing,
     iree_allocator_t host_allocator) {
-  (void)hash;
-  (void)resolved_path;
-  (void)host_allocator;
-  return iree_make_status(
-      IREE_STATUS_UNIMPLEMENTED,
-      "persistent prefix disk cache fingerprinting requires POSIX");
-}
-
-static iree_status_t loom_fp_update_assets_path(
-    loom_sha256_state_t* hash, iree_string_view_t base_directory,
-    iree_string_view_t locator, iree_allocator_t host_allocator) {
-  (void)hash;
-  (void)base_directory;
-  (void)locator;
-  (void)host_allocator;
-  return iree_make_status(
-      IREE_STATUS_UNIMPLEMENTED,
-      "persistent prefix disk cache fingerprinting requires POSIX");
-}
-#endif  // !IREE_PLATFORM_WINDOWS
-
-static iree_status_t loom_fp_update_parameter_file(
-    loom_sha256_state_t* hash, iree_string_view_t base_directory,
-    iree_string_view_t locator, iree_allocator_t host_allocator) {
   if (iree_string_view_is_empty(locator)) {
     loom_fp_update_u64(hash, 0);
     return iree_ok_status();
@@ -1426,9 +1660,361 @@ static iree_status_t loom_fp_update_parameter_file(
   char* resolved = NULL;
   IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(base_directory, locator,
                                                  host_allocator, &resolved));
-  iree_status_t status =
-      loom_fp_update_parameter_file_resolved(hash, resolved, host_allocator);
+  int fd = loom_fp_open_nonblock(resolved);
+  if (fd < 0) {
+    const int saved_errno = errno;
+    if (optional_missing && saved_errno == ENOENT) {
+      iree_allocator_free(host_allocator, resolved);
+      loom_fp_update_u64(hash, 2);
+      return iree_ok_status();
+    }
+    iree_status_t status = iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to open path '%s' for model fingerprint", resolved);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    const int saved_errno = errno;
+    close(fd);
+    iree_status_t status = iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to stat path '%s' for model fingerprint", resolved);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (S_ISREG(st.st_mode) && st.st_size >= 0) {
+    const uint64_t file_size = (uint64_t)st.st_size;
+    loom_sha256_t head_digest = {{0}};
+    loom_sha256_t tail_digest = {{0}};
+    iree_status_t status = loom_fp_hash_regular_fd(
+        fd, file_size, &head_digest, &tail_digest, host_allocator);
+    close(fd);
+    if (iree_status_is_ok(status)) {
+      iree_string_view_t dirname = iree_string_view_empty();
+      iree_string_view_t basename = iree_string_view_empty();
+      iree_file_path_split(iree_make_cstring_view(resolved), &dirname,
+                           &basename);
+      loom_fp_update_u64(hash, 1);
+      loom_fp_update_sv(hash, basename);
+      loom_fp_update_u64(hash, file_size);
+      loom_sha256_update(hash, iree_make_const_byte_span(head_digest.bytes,
+                                                         sizeof(head_digest)));
+      loom_sha256_update(hash, iree_make_const_byte_span(tail_digest.bytes,
+                                                         sizeof(tail_digest)));
+    }
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (S_ISDIR(st.st_mode) && allow_directory) {
+    iree_allocator_free(host_allocator, resolved);
+    return loom_fp_hash_dir_fd(hash, fd, host_allocator);
+  }
+  close(fd);
+  iree_status_t status = iree_make_status(
+      IREE_STATUS_INVALID_ARGUMENT,
+      allow_directory
+          ? "path '%s' is neither a regular file nor a directory"
+          : "parameter path '%s' is not a regular file",
+      resolved);
   iree_allocator_free(host_allocator, resolved);
+  return status;
+}
+#else
+static iree_status_t loom_fp_update_fs_path(
+    loom_sha256_state_t* hash, iree_string_view_t base_directory,
+    iree_string_view_t locator, bool allow_directory, bool optional_missing,
+    iree_allocator_t host_allocator) {
+  (void)hash;
+  (void)base_directory;
+  (void)locator;
+  (void)allow_directory;
+  (void)optional_missing;
+  (void)host_allocator;
+  return iree_make_status(
+      IREE_STATUS_UNIMPLEMENTED,
+      "persistent prefix disk cache fingerprinting requires POSIX");
+}
+#endif  // !IREE_PLATFORM_WINDOWS
+
+static iree_status_t loom_fp_normalize_package_prefix(
+    const loom_runtime_sources_t* sources, iree_string_view_t locator,
+    iree_allocator_t host_allocator, iree_string_builder_t* out_prefix) {
+  iree_status_t status = iree_string_builder_append_string(
+      out_prefix, loom_runtime_package_directory(sources->package));
+  const iree_string_view_t parts[2] = {sources->package_directory, locator};
+  for (iree_host_size_t p = 0; p < 2 && iree_status_is_ok(status); ++p) {
+    iree_string_view_t remaining = parts[p];
+    while (remaining.size && iree_status_is_ok(status)) {
+      iree_string_view_t component = iree_string_view_empty();
+      iree_string_view_split(remaining, '/', &component, &remaining);
+      if (component.size == 0 ||
+          iree_string_view_equal(component, IREE_SV("."))) {
+        continue;
+      }
+      if (iree_string_view_equal(component, IREE_SV(".."))) {
+        if (out_prefix->size == 0) {
+          status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                    "asset locator escapes its package");
+        } else {
+          --out_prefix->size;
+          while (out_prefix->size &&
+                 out_prefix->buffer[out_prefix->size - 1] != '/') {
+            --out_prefix->size;
+          }
+          out_prefix->buffer[out_prefix->size] = '\0';
+        }
+      } else {
+        status = iree_string_builder_append_string(out_prefix, component);
+        if (iree_status_is_ok(status)) {
+          status = iree_string_builder_append_cstring(out_prefix, "/");
+        }
+      }
+    }
+  }
+  return status;
+}
+
+static bool loom_fp_package_member_matches(iree_string_view_t member_id,
+                                           iree_string_view_t prefix_no_slash) {
+  if (prefix_no_slash.size == 0) {
+    return true;
+  }
+  if (iree_string_view_equal(member_id, prefix_no_slash)) {
+    return true;
+  }
+  return member_id.size > prefix_no_slash.size &&
+         memcmp(member_id.data, prefix_no_slash.data, prefix_no_slash.size) ==
+             0 &&
+         member_id.data[prefix_no_slash.size] == '/';
+}
+
+static iree_status_t loom_fp_update_assets_path(
+    loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
+    iree_string_view_t locator, bool optional_missing,
+    iree_allocator_t host_allocator) {
+  if (iree_string_view_is_empty(locator)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  if (sources->package && !loom_runtime_path_is_absolute(locator)) {
+    iree_string_builder_t normalized;
+    iree_string_builder_initialize(host_allocator, &normalized);
+    iree_status_t status = loom_fp_normalize_package_prefix(
+        sources, locator, host_allocator, &normalized);
+    if (iree_status_is_ok(status)) {
+      iree_string_view_t prefix = iree_string_builder_view(&normalized);
+      if (prefix.size > 0 && prefix.data[prefix.size - 1] == '/') {
+        --prefix.size;
+      }
+      const iree_host_size_t file_count =
+          loom_runtime_package_file_count(sources->package);
+      iree_host_size_t match_count = 0;
+      for (iree_host_size_t i = 0; i < file_count; ++i) {
+        loomc_source_t* member =
+            loom_runtime_package_file_at(sources->package, i);
+        const iree_string_view_t id =
+            iree_string_view_from_loomc(loomc_source_identifier(member));
+        if (loom_fp_package_member_matches(id, prefix)) {
+          ++match_count;
+        }
+      }
+      if (match_count > 0) {
+        loom_fp_update_u64(hash, 3);
+        loom_fp_update_u64(hash, (uint64_t)match_count);
+        for (iree_host_size_t i = 0; i < file_count; ++i) {
+          loomc_source_t* member =
+              loom_runtime_package_file_at(sources->package, i);
+          const iree_string_view_t id =
+              iree_string_view_from_loomc(loomc_source_identifier(member));
+          if (loom_fp_package_member_matches(id, prefix)) {
+            const loomc_byte_span_t bytes = loomc_source_contents(member);
+            loom_fp_update_sv(hash, id);
+            loom_fp_update_bytes(hash, bytes.data, bytes.data_length);
+          }
+        }
+        iree_string_builder_deinitialize(&normalized);
+        return iree_ok_status();
+      }
+    }
+    iree_string_builder_deinitialize(&normalized);
+    if (!iree_status_is_ok(status)) {
+      return status;
+    }
+    if (sources->base_directory.size > 0) {
+      return loom_fp_update_fs_path(hash, sources->base_directory, locator,
+                                    /*allow_directory=*/true, optional_missing,
+                                    host_allocator);
+    }
+    if (optional_missing) {
+      loom_fp_update_u64(hash, 2);
+      return iree_ok_status();
+    }
+    return iree_make_status(IREE_STATUS_NOT_FOUND,
+                            "package asset locator '%.*s' matched no members",
+                            (int)locator.size, locator.data);
+  }
+  return loom_fp_update_fs_path(hash, sources->base_directory, locator,
+                                /*allow_directory=*/true, optional_missing,
+                                host_allocator);
+}
+
+typedef struct loom_fp_policy_entry_t {
+  iree_string_view_t policy;
+  loom_sha256_t digest;
+} loom_fp_policy_entry_t;
+
+typedef struct loom_fp_policy_cache_t {
+  loom_fp_policy_entry_t* entries;
+  iree_host_size_t count;
+  iree_host_size_t capacity;
+} loom_fp_policy_cache_t;
+
+static void loom_fp_policy_cache_deinitialize(loom_fp_policy_cache_t* cache,
+                                              iree_allocator_t host_allocator) {
+  iree_allocator_free(host_allocator, cache->entries);
+  memset(cache, 0, sizeof(*cache));
+}
+
+static iree_status_t loom_fp_policy_cache_digest(
+    loom_fp_policy_cache_t* cache, const loom_runtime_sources_t* sources,
+    iree_string_view_t policy, iree_allocator_t host_allocator,
+    loom_sha256_t* out_digest) {
+  for (iree_host_size_t i = 0; i < cache->count; ++i) {
+    if (iree_string_view_equal(cache->entries[i].policy, policy)) {
+      *out_digest = cache->entries[i].digest;
+      return iree_ok_status();
+    }
+  }
+  loomc_source_t* source = NULL;
+  IREE_RETURN_IF_ERROR(
+      loom_runtime_sources_open(sources, policy, host_allocator, &source));
+  const loomc_byte_span_t bytes = loomc_source_contents(source);
+  loom_sha256_t digest = {{0}};
+  loom_sha256_compute(iree_make_const_byte_span(bytes.data, bytes.data_length),
+                      &digest);
+  loomc_source_release(source);
+  if (cache->count == cache->capacity) {
+    if (cache->capacity > IREE_HOST_SIZE_MAX / 2) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "policy digest cache capacity overflow");
+    }
+    const iree_host_size_t new_capacity =
+        cache->capacity ? cache->capacity * 2 : 8;
+    loom_fp_policy_entry_t* grown = NULL;
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+        host_allocator, new_capacity, sizeof(*grown), (void**)&grown));
+    if (cache->count) {
+      memcpy(grown, cache->entries, cache->count * sizeof(*cache->entries));
+    }
+    iree_allocator_free(host_allocator, cache->entries);
+    cache->entries = grown;
+    cache->capacity = new_capacity;
+  }
+  cache->entries[cache->count++] =
+      (loom_fp_policy_entry_t){.policy = policy, .digest = digest};
+  *out_digest = digest;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_fp_update_preparation_parameter(
+    loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
+    const loom_runtime_preparation_parameter_t* parameter,
+    loom_fp_policy_cache_t* policy_cache, iree_allocator_t host_allocator) {
+  loom_fp_update_u64(hash, (uint64_t)parameter->binding);
+  loom_fp_update_u64(hash, (uint64_t)parameter->arena);
+  loom_fp_update_u64(hash, (uint64_t)parameter->source_count);
+  for (uint32_t i = 0; i < parameter->source_count; ++i) {
+    loom_fp_update_u64(hash, (uint64_t)parameter->source_ordinals[i]);
+  }
+  if (iree_string_view_is_empty(parameter->policy)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  loom_sha256_t digest = {{0}};
+  IREE_RETURN_IF_ERROR(loom_fp_policy_cache_digest(
+      policy_cache, sources, parameter->policy, host_allocator, &digest));
+  loom_fp_update_u64(hash, 1);
+  loom_sha256_update(hash,
+                     iree_make_const_byte_span(digest.bytes, sizeof(digest)));
+  return iree_ok_status();
+}
+
+static iree_status_t loom_fp_update_preparation(
+    loom_sha256_state_t* hash, const loom_runtime_sources_t* sources,
+    const loom_runtime_preparation_t* preparation,
+    iree_allocator_t host_allocator) {
+  if (!preparation) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  loom_fp_update_u64(hash, 1);
+  const uint32_t source_count =
+      loom_runtime_preparation_source_count(preparation);
+  loom_fp_update_u64(hash, (uint64_t)source_count);
+  for (uint32_t s = 0; s < source_count; ++s) {
+    const loom_model_file_list_t files =
+        loom_runtime_preparation_source(preparation, s);
+    loom_fp_update_u64(hash, (uint64_t)files.count);
+    for (iree_host_size_t j = 0; j < files.count; ++j) {
+      loom_fp_update_sv(hash, files.values[j].format);
+      IREE_RETURN_IF_ERROR(loom_fp_update_fs_path(
+          hash, sources->base_directory, files.values[j].path,
+          /*allow_directory=*/true, /*optional_missing=*/false,
+          host_allocator));
+    }
+  }
+  loom_fp_policy_cache_t policy_cache;
+  memset(&policy_cache, 0, sizeof(policy_cache));
+  iree_status_t status = iree_ok_status();
+  const iree_host_size_t stage_count =
+      loom_runtime_preparation_stage_count(preparation);
+  loom_fp_update_u64(hash, (uint64_t)stage_count);
+  for (iree_host_size_t i = 0; i < stage_count && iree_status_is_ok(status);
+       ++i) {
+    const loom_runtime_preparation_stage_t* stage =
+        loom_runtime_preparation_stage(preparation, i);
+    loom_fp_update_sv(hash, stage->root);
+    loom_fp_update_u64(hash, (uint64_t)stage->kind);
+    loom_fp_update_u64(hash, (uint64_t)stage->tag);
+    loom_fp_update_u64(hash, stage->workspace_limit_bytes);
+    loom_fp_update_u64(hash, (uint64_t)stage->config.flags);
+    loom_fp_update_sv(hash,
+                      iree_string_view_from_loomc(stage->config.json_object));
+    loom_fp_update_u64(hash, (uint64_t)stage->config.binding_count);
+    for (iree_host_size_t k = 0; k < stage->config.binding_count; ++k) {
+      loom_fp_update_sv(
+          hash, iree_string_view_from_loomc(stage->config.bindings[k].key));
+      loom_fp_update_sv(
+          hash, iree_string_view_from_loomc(stage->config.bindings[k].value));
+    }
+    loom_fp_update_u64(hash, (uint64_t)stage->parameter_count);
+    for (iree_host_size_t p = 0;
+         p < stage->parameter_count && iree_status_is_ok(status); ++p) {
+      status = loom_fp_update_preparation_parameter(
+          hash, sources, &stage->parameters[p], &policy_cache, host_allocator);
+    }
+  }
+  const uint32_t arena_count =
+      loom_runtime_preparation_arena_count(preparation);
+  loom_fp_update_u64(hash, (uint64_t)arena_count);
+  for (uint32_t a = 0; a < arena_count; ++a) {
+    loom_fp_update_u64(hash,
+                       loom_runtime_preparation_arena_capacity(preparation, a));
+  }
+  const uint32_t bank_count = loom_runtime_preparation_bank_count(preparation);
+  loom_fp_update_u64(hash, (uint64_t)bank_count);
+  for (uint32_t b = 0; b < bank_count && iree_status_is_ok(status); ++b) {
+    status = loom_fp_update_preparation_parameter(
+        hash, sources, loom_runtime_preparation_bank(preparation, b),
+        &policy_cache, host_allocator);
+  }
+  loom_fp_update_sv(hash,
+                    loom_runtime_preparation_bind_parameters(preparation));
+  loom_fp_update_sv(hash,
+                    loom_runtime_preparation_memory_forecast(preparation));
+  loom_fp_policy_cache_deinitialize(&policy_cache, host_allocator);
   return status;
 }
 
@@ -1439,7 +2025,8 @@ static iree_status_t loom_fp_update_card_providers(
   for (iree_host_size_t i = 0; i < providers.count; ++i) {
     const loom_model_provider_t* provider = &providers.values[i];
     IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-        hash, sources, provider->file.path, host_allocator));
+        hash, sources, provider->file.path, /*optional_missing=*/false,
+        host_allocator));
     loom_fp_update_sv(hash, provider->file.format);
     loom_fp_update_u64(hash, (uint64_t)provider->options.count);
     for (iree_host_size_t j = 0; j < provider->options.count; ++j) {
@@ -1448,7 +2035,8 @@ static iree_status_t loom_fp_update_card_providers(
     loom_fp_update_u64(hash, (uint64_t)provider->data.count);
     for (iree_host_size_t j = 0; j < provider->data.count; ++j) {
       IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-          hash, sources, provider->data.values[j].path, host_allocator));
+          hash, sources, provider->data.values[j].path,
+          /*optional_missing=*/false, host_allocator));
       loom_fp_update_sv(hash, provider->data.values[j].format);
     }
   }
@@ -1458,6 +2046,7 @@ static iree_status_t loom_fp_update_card_providers(
 iree_status_t loom_serve_text_compute_model_fingerprint(
     const uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES],
     const loom_serve_model_configuration_t* configuration,
+    const loom_runtime_preparation_t* preparation,
     iree_allocator_t host_allocator,
     uint8_t out_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES]) {
   if (!storage_fingerprint || !configuration || !out_fingerprint) {
@@ -1485,35 +2074,49 @@ iree_status_t loom_serve_text_compute_model_fingerprint(
   loom_fp_update_sv(&hash, configuration->options);
 
   // 4. Direct program & source provider inputs.
-  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
-                                                  sources->prepare,
-                                                  host_allocator));
-  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
-                                                  sources->control,
-                                                  host_allocator));
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+      &hash, sources, sources->prepare, /*optional_missing=*/false,
+      host_allocator));
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+      &hash, sources, sources->control, /*optional_missing=*/false,
+      host_allocator));
   loom_fp_update_u64(&hash, (uint64_t)sources->count);
   for (iree_host_size_t i = 0; i < sources->count; ++i) {
     IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-        &hash, sources, sources->values[i], host_allocator));
+        &hash, sources, sources->values[i], /*optional_missing=*/false,
+        host_allocator));
   }
 
   // 5. Direct tokenizer file.
-  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(&hash, sources,
-                                                  text->tokenizer,
-                                                  host_allocator));
+  IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
+      &hash, sources, text->tokenizer, /*optional_missing=*/false,
+      host_allocator));
 
-  // 6. Direct weights / parameter file (basename + size + head/tail 64 KiB).
-  IREE_RETURN_IF_ERROR(loom_fp_update_parameter_file(
-      &hash, sources->base_directory, text->weights, host_allocator));
+  // 6. Evaluated primary preparation (actual bound parameter shards, draft
+  // weights, weights.loom policies, stage configs, and arena/bank bindings).
+  IREE_RETURN_IF_ERROR(
+      loom_fp_update_preparation(&hash, sources, preparation, host_allocator));
 
-  // 7. Resolved model card selection (when card-backed).
+  // 7. Direct weights / parameter file or directory fallback (when preparation
+  // is absent or declared no bound sources).
+  if (!preparation || loom_runtime_preparation_source_count(preparation) == 0) {
+    IREE_RETURN_IF_ERROR(loom_fp_update_fs_path(
+        &hash, sources->base_directory, text->weights,
+        /*allow_directory=*/true, /*optional_missing=*/false, host_allocator));
+  } else {
+    loom_fp_update_u64(&hash, 0);
+  }
+
+  // 8. Resolved model card selection (when card-backed).
   if (sources->card) {
     const loom_model_selection_t* selection =
         loom_model_card_selection(sources->card);
     loom_fp_update_u64(&hash, 1);
     loom_fp_update_sv(&hash, selection->kind);
     loom_fp_update_u64(&hash, (uint64_t)selection->version);
+    loom_fp_update_sv(&hash, selection->directory);
     loom_fp_update_sv(&hash, selection->config);
+    loom_fp_update_sv(&hash, selection->options);
     IREE_RETURN_IF_ERROR(loom_fp_update_card_providers(
         &hash, sources, selection->inputs, host_allocator));
     IREE_RETURN_IF_ERROR(loom_fp_update_card_providers(
@@ -1524,25 +2127,36 @@ iree_status_t loom_serve_text_compute_model_fingerprint(
       loom_fp_update_sv(&hash, tok->name);
       loom_fp_update_sv(&hash, tok->file.format);
       IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-          &hash, sources, tok->file.path, host_allocator));
+          &hash, sources, tok->file.path, /*optional_missing=*/false,
+          host_allocator));
     }
     loom_fp_update_u64(&hash, (uint64_t)selection->parameter_count);
     for (iree_host_size_t i = 0; i < selection->parameter_count; ++i) {
       const loom_model_parameter_t* param = &selection->parameters[i];
+      // Primary bound sources were already strictly verified in section 6 when
+      // |preparation| is present; card scopes belonging to lazy optional
+      // components (such as "vision") must never block primary text load when
+      // absent on disk, while still hashing their bytes whenever present.
+      const bool optional_scope =
+          preparation != NULL ||
+          (selection->component_count > 0 &&
+           !iree_string_view_equal(param->scope, IREE_SV("model")) &&
+           !iree_string_view_equal(param->scope, IREE_SV("weights")));
       loom_fp_update_sv(&hash, param->scope);
       loom_fp_update_u64(&hash, (uint64_t)param->files.count);
       for (iree_host_size_t j = 0; j < param->files.count; ++j) {
         loom_fp_update_sv(&hash, param->files.values[j].format);
-        IREE_RETURN_IF_ERROR(loom_fp_update_parameter_file(
+        IREE_RETURN_IF_ERROR(loom_fp_update_fs_path(
             &hash, sources->base_directory, param->files.values[j].path,
-            host_allocator));
+            /*allow_directory=*/true, optional_scope, host_allocator));
       }
     }
   } else {
     loom_fp_update_u64(&hash, 0);
   }
 
-  // 8. Optional vision image component.
+  // 9. Optional vision image component. Absent optional files hash an explicit
+  // marker so lazy vision components never block primary text registration.
   const bool has_image =
       text->image.contract != NULL || text->image.prepare.size > 0;
   loom_fp_update_u64(&hash, has_image ? 1 : 0);
@@ -1554,15 +2168,19 @@ iree_status_t loom_serve_text_compute_model_fingerprint(
       loom_fp_update_sv(&hash, text->image.contract->export_prefix);
       loom_fp_update_u64(&hash, (uint64_t)text->image.contract->version);
       loom_fp_update_sv(&hash, text->image.contract->options);
+      loom_fp_update_sv(&hash, text->image.contract->execution);
     } else {
       loom_fp_update_u64(&hash, 0);
     }
     IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-        &hash, sources, text->image.prepare, host_allocator));
+        &hash, sources, text->image.prepare, /*optional_missing=*/true,
+        host_allocator));
     IREE_RETURN_IF_ERROR(loom_fp_update_source_file(
-        &hash, sources, text->image.control, host_allocator));
+        &hash, sources, text->image.control, /*optional_missing=*/true,
+        host_allocator));
     IREE_RETURN_IF_ERROR(loom_fp_update_assets_path(
-        &hash, sources->base_directory, text->image.assets, host_allocator));
+        &hash, sources, text->image.assets, /*optional_missing=*/true,
+        host_allocator));
   }
 
   loom_sha256_t digest = {{0}};

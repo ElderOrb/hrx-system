@@ -401,14 +401,14 @@ static iree_status_t loom_serve_model_configuration_text(
   }
   if (fields[DEFINITION_PREFIX_CACHE_MIN_TOKENS].value.data) {
     IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
-        &fields[DEFINITION_PREFIX_CACHE_MIN_TOKENS], 0, IREE_HOST_SIZE_MAX,
+        &fields[DEFINITION_PREFIX_CACHE_MIN_TOKENS], 0, INT32_MAX,
         &text->prefix_cache_min_tokens));
     text->has_prefix_cache_min_tokens = true;
   }
   if (fields[DEFINITION_PREFIX_CACHE_MIN_DELTA_TOKENS].value.data) {
     IREE_RETURN_IF_ERROR(loom_serve_model_configuration_size(
-        &fields[DEFINITION_PREFIX_CACHE_MIN_DELTA_TOKENS], 0,
-        IREE_HOST_SIZE_MAX, &text->prefix_cache_min_delta_tokens));
+        &fields[DEFINITION_PREFIX_CACHE_MIN_DELTA_TOKENS], 0, INT32_MAX,
+        &text->prefix_cache_min_delta_tokens));
     text->has_prefix_cache_min_delta_tokens = true;
   }
   return iree_ok_status();
@@ -595,7 +595,10 @@ static iree_status_t loom_serve_model_configuration_definition_parse(
                          DEFINITION_CHECKPOINT,
                          DEFINITION_ADAPTER,
                          DEFINITION_IMAGE,
-                         DEFINITION_PREFIX_CACHE_DIR};
+                         DEFINITION_PREFIX_CACHE_DIR,
+                         DEFINITION_PREFIX_CACHE_MAX_BYTES,
+                         DEFINITION_PREFIX_CACHE_MIN_TOKENS,
+                         DEFINITION_PREFIX_CACHE_MIN_DELTA_TOKENS};
     for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(facts); ++i) {
       if (defaults[facts[i]].value.data) {
         return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,

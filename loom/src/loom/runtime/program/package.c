@@ -219,3 +219,18 @@ iree_status_t loom_runtime_package_open(loom_runtime_package_t* package,
   iree_string_builder_deinitialize(&path);
   return status;
 }
+
+iree_string_view_t loom_runtime_package_directory(
+    const loom_runtime_package_t* package) {
+  return package ? package->directory : iree_string_view_empty();
+}
+
+iree_host_size_t loom_runtime_package_file_count(
+    const loom_runtime_package_t* package) {
+  return package ? package->count : 0;
+}
+
+loomc_source_t* loom_runtime_package_file_at(
+    const loom_runtime_package_t* package, iree_host_size_t index) {
+  return (package && index < package->count) ? package->files[index] : NULL;
+}

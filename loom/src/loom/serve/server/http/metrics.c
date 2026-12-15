@@ -179,6 +179,10 @@ static iree_status_t loom_serve_http_metrics_prefix_disk_capture(
     return iree_ok_status();
   }
   if (list->count == list->capacity) {
+    if (list->capacity > IREE_HOST_SIZE_MAX / 2) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "prefix disk metrics model list overflow");
+    }
     const iree_host_size_t new_capacity = list->capacity * 2;
     loom_serve_http_metrics_prefix_disk_entry_t* grown = NULL;
     IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
@@ -238,6 +242,15 @@ static iree_status_t loom_serve_http_metrics_extension_emit(
     void* self, const loom_runtime_telemetry_topic_t* topic,
     const uint64_t* values) {
   const loom_serve_http_metrics_extension_t* extension = self;
+  if (strcmp(topic->name, "prefix_disk") == 0) {
+    // Dedicated loom_serve_model_prefix_disk_* families represent this topic
+    // in Prometheus without duplicating series under observation{_total}.
+    if (extension->prefix_disk) {
+      return loom_serve_http_metrics_prefix_disk_capture(
+          extension->prefix_disk, extension->model, topic, values);
+    }
+    return iree_ok_status();
+  }
   iree_string_builder_t* output = extension->output;
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0; i < topic->count && iree_status_is_ok(status);
@@ -253,10 +266,6 @@ static iree_status_t loom_serve_http_metrics_extension_emit(
           output, ",schema=\"%u\",field=\"%s\",unit=\"%s\"} %" PRIu64 "\n",
           topic->version, field->name, field->unit, values[i]);
     }
-  }
-  if (iree_status_is_ok(status) && extension->prefix_disk) {
-    status = loom_serve_http_metrics_prefix_disk_capture(
-        extension->prefix_disk, extension->model, topic, values);
   }
   return status;
 }

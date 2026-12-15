@@ -70,6 +70,11 @@ typedef struct loom_serve_text_service_options_t {
   // geometry fingerprint.
   bool has_model_fingerprint;
   uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES];
+  // Optional pre-opened persistent prefix disk store prepared on a worker
+  // thread. On success, loom_serve_text_service_allocate takes ownership
+  // (bypassing synchronous store creation). On failure, the caller retains
+  // ownership and must destroy it.
+  loom_serve_text_prefix_disk_store_t* preopened_prefix_disk_store;
 } loom_serve_text_service_options_t;
 
 typedef struct loom_serve_text_service_t loom_serve_text_service_t;

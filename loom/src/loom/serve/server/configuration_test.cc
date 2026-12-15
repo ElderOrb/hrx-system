@@ -1130,10 +1130,12 @@ TEST_F(ConfigurationTest, TextPrefixDiskRejectsInvalidValuesAndOtherKinds) {
            R"(,"prefix_cache_min_tokens":-1)",
            R"(,"prefix_cache_min_tokens":1.5)",
            R"(,"prefix_cache_min_tokens":"2048")",
+           R"(,"prefix_cache_min_tokens":2147483648)",
            R"(,"prefix_cache_min_tokens":18446744073709551616)",
            R"(,"prefix_cache_min_delta_tokens":-1)",
            R"(,"prefix_cache_min_delta_tokens":1.5)",
            R"(,"prefix_cache_min_delta_tokens":"1024")",
+           R"(,"prefix_cache_min_delta_tokens":2147483648)",
            R"(,"prefix_cache_min_delta_tokens":18446744073709551616)",
        }) {
     SCOPED_TRACE(field);
@@ -1162,11 +1164,19 @@ TEST_F(ConfigurationTest, TextPrefixDiskRejectsInvalidValuesAndOtherKinds) {
     }
   }
 
-  // Portable model cards cannot hardcode a machine-local prefix_cache_dir.
-  auto card_json = Card("text", 2);
-  card_json.insert(card_json.find("\"pending_requests\""),
-                   R"("prefix_cache_dir":"/nvme/cache",)");
-  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Load(card_json));
+  // Portable model cards cannot redefine any machine-local prefix_cache_*
+  // directory, quota, or threshold in canonical execution.
+  for (const char* card_field : {
+           R"("prefix_cache_dir":"/nvme/cache",)",
+           R"("prefix_cache_max_bytes":1073741824,)",
+           R"("prefix_cache_min_tokens":512,)",
+           R"("prefix_cache_min_delta_tokens":256,)",
+       }) {
+    SCOPED_TRACE(card_field);
+    auto card_json = Card("text", 2);
+    card_json.insert(card_json.find("\"pending_requests\""), card_field);
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Load(card_json));
+  }
 }
 
 TEST_F(ConfigurationTest, TextPrefixDiskOverridesSurviveCardResolution) {

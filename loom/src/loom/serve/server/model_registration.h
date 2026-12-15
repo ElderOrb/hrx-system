@@ -8,6 +8,7 @@
 #define LOOM_SERVE_SERVER_MODEL_REGISTRATION_H_
 
 #include "loom/runtime/device/device.h"
+#include "loom/runtime/program/preparation.h"
 #include "loom/serve/server/configuration.h"
 #include "loom/serve/server/registry.h"
 #include "loom/serve/service/text/prefix_disk_store.h"
@@ -47,11 +48,14 @@ loom_serve_text_prefix_disk_options_t loom_serve_text_merge_prefix_disk_options(
 // prefix cache entries for a prepared text deployment. Covers
 // |storage_fingerprint|, structural text configuration fields, deployment
 // options JSON, tokenizer/program/source bytes (including card providers and
-// uploaded packages), parameter file basename + size + head/tail 64 KiB
+// uploaded packages), evaluated |preparation| bound parameter sources and
+// policy files (when non-NULL, covering weights.loom, shards, draft weights,
+// and directory weights), parameter file basename + size + head/tail 64 KiB
 // digests, and any optional vision image component.
 iree_status_t loom_serve_text_compute_model_fingerprint(
     const uint8_t storage_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES],
     const loom_serve_model_configuration_t* configuration,
+    const loom_runtime_preparation_t* preparation,
     iree_allocator_t host_allocator,
     uint8_t out_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES]);
 

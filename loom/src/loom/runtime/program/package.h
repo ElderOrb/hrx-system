@@ -48,6 +48,20 @@ iree_status_t loom_runtime_package_open(loom_runtime_package_t* package,
                                         iree_string_view_t locator,
                                         loomc_source_t** out_source);
 
+// Returns the document directory prefix inside the package (empty at root,
+// otherwise ending with '/').
+iree_string_view_t loom_runtime_package_directory(
+    const loom_runtime_package_t* package);
+
+// Returns the number of sorted members stored in |package|.
+iree_host_size_t loom_runtime_package_file_count(
+    const loom_runtime_package_t* package);
+
+// Borrows the sorted member at |index| (< file_count). Valid while |package|
+// is retained.
+loomc_source_t* loom_runtime_package_file_at(
+    const loom_runtime_package_t* package, iree_host_size_t index);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
