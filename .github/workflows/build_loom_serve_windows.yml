@@ -1,0 +1,73 @@
+# Copyright 2026 The HRX Authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+# Lean Windows build of loom-serve on a GitHub-hosted runner.
+#
+# The existing Build CMake Windows Core workflow covers the core runtime on
+# the self-hosted ROCm runner but never builds loom-serve (LOOM_BUILD=OFF),
+# so a POSIX-only construct in the serving tree (pthread.h, unistd.h, an
+# unsupported BUILD.bazel attribute) only shows up when someone builds by
+# hand on Windows. This job configures and builds exactly that target with
+# MSVC, no ROCm SDK required (checked-in device binaries are used when the
+# device compiler is absent).
+
+name: Build Loom Serve (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "win32/**"
+  pull_request:
+    paths:
+      - "loom/**"
+      - "build_tools/**"
+      - ".github/workflows/build_loom_serve_windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build_loom_serve_windows:
+    name: loom-serve (windows-2022, msvc)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: python -m pip install --upgrade cmake==4.4.4 ninja zstandard
+
+      - name: Bazel-to-CMake converter tests
+        run: >
+          python -m unittest
+          build_tools.bazel_to_cmake.bazel_to_cmake_loads_test
+          build_tools.bazel_to_cmake.config_test
+          build_tools.bazel_to_cmake.deps_test
+          build_tools.bazel_to_cmake.native_test
+          build_tools.bazel_to_cmake.bazel_to_cmake_test
+
+      - name: Configure and build loom-serve
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          python dev.py cmake setup
+          if errorlevel 1 exit /b 1
+          python dev.py cmake configure -DLIBHRX_BUILD=ON -DLOOM_BUILD=ON -DLOOM_IMPORT_CXX=ON -DIREE_BUILD_TESTS=OFF
+          if errorlevel 1 exit /b 1
+          python dev.py cmake build loom-serve
+          if errorlevel 1 exit /b 1
+
+      - name: Upload loom-serve
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loom-serve-windows-x64
+          path: build/cmake/loom/src/loom/tools/loom-serve/loom-serve.exe
+          if-no-files-found: error
