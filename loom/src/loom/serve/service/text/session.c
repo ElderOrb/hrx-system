@@ -102,8 +102,88 @@ void loom_serve_text_session_release_request(
   memset(&session->request, 0, sizeof(session->request));
 }
 
+void loom_serve_text_session_reset_history(loom_serve_text_session_t* session) {
+  if (!session) {
+    return;
+  }
+  iree_allocator_free(session->host_allocator, session->history.tokens);
+  memset(&session->history, 0, sizeof(session->history));
+}
+
+static bool loom_serve_text_session_reserve_history(
+    loom_serve_text_session_t* session, iree_host_size_t needed) {
+  if (needed <= session->history.capacity) {
+    return true;
+  }
+  iree_host_size_t new_capacity =
+      session->history.capacity ? session->history.capacity : 256;
+  while (new_capacity < needed) {
+    if (new_capacity > IREE_HOST_SIZE_MAX / 2) {
+      new_capacity = needed;
+      break;
+    }
+    new_capacity *= 2;
+  }
+  if (new_capacity > IREE_HOST_SIZE_MAX / sizeof(int32_t)) {
+    return false;
+  }
+  int32_t* grown = NULL;
+  iree_status_t status = iree_allocator_malloc_array(
+      session->host_allocator, new_capacity, sizeof(*grown), (void**)&grown);
+  if (!iree_status_is_ok(status)) {
+    iree_status_ignore(status);
+    return false;
+  }
+  if (session->history.count > 0) {
+    memcpy(grown, session->history.tokens,
+           session->history.count * sizeof(*grown));
+  }
+  iree_allocator_free(session->host_allocator, session->history.tokens);
+  session->history.tokens = grown;
+  session->history.capacity = new_capacity;
+  return true;
+}
+
+void loom_serve_text_session_set_history(
+    loom_serve_text_session_t* session, iree_host_size_t count,
+    const int32_t* tokens, iree_host_size_t last_prefix_capture) {
+  if (!session || (count > 0 && !tokens)) {
+    loom_serve_text_session_reset_history(session);
+    return;
+  }
+  session->history.count = 0;
+  if (count > 0) {
+    if (!loom_serve_text_session_reserve_history(session, count)) {
+      loom_serve_text_session_reset_history(session);
+      return;
+    }
+    memcpy(session->history.tokens, tokens, count * sizeof(*tokens));
+    session->history.count = count;
+  }
+  session->history.valid = true;
+  session->history.last_prefix_capture = last_prefix_capture;
+}
+
+void loom_serve_text_session_append_history(loom_serve_text_session_t* session,
+                                            iree_host_size_t count,
+                                            const int32_t* tokens) {
+  if (!session || !session->history.valid || count == 0) {
+    return;
+  }
+  if (!tokens || count > IREE_HOST_SIZE_MAX - session->history.count ||
+      !loom_serve_text_session_reserve_history(
+          session, session->history.count + count)) {
+    loom_serve_text_session_reset_history(session);
+    return;
+  }
+  memcpy(session->history.tokens + session->history.count, tokens,
+         count * sizeof(*tokens));
+  session->history.count += count;
+}
+
 void loom_serve_text_session_deinitialize(loom_serve_text_session_t* session) {
   loom_serve_text_session_release_request(session);
+  loom_serve_text_session_reset_history(session);
   iree_allocator_free(session->host_allocator, session->decoder_storage.data);
   iree_string_builder_deinitialize(&session->response);
   loom_serve_text_tool_stream_deinitialize(&session->tool_stream);

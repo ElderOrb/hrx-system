@@ -50,13 +50,14 @@ static void loom_serve_text_input_record_breakpoint(
 
 static iree_status_t loom_serve_text_input_map_breakpoints(
     const loom_serve_text_chat_t* chat, const iree_tokenizer_t* tokenizer,
-    iree_host_size_t count, const int32_t* tokens,
-    iree_host_size_t media_span_count,
+    iree_host_size_t prompt_offset, iree_host_size_t retained_count,
+    iree_host_size_t prefix_count, iree_host_size_t count,
+    const int32_t* tokens, iree_host_size_t media_span_count,
     const loom_serve_text_media_span_t* media_spans,
     iree_allocator_t host_allocator, iree_host_size_t* out_count,
     iree_host_size_t* out_breakpoints) {
   *out_count = 0;
-  if (!chat->cache_breakpoints.count || !tokenizer || !count) {
+  if (!chat->cache_breakpoints.count || !tokenizer || count <= prefix_count) {
     return iree_ok_status();
   }
   iree_host_size_t decoder_size = 0;
@@ -83,13 +84,18 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
   const iree_host_size_t bp_total = chat->cache_breakpoints.count;
   const iree_host_size_t* bp_bytes = chat->cache_breakpoints.byte_offsets;
   iree_host_size_t bp_idx = 0;
+  while (bp_idx < bp_total && bp_bytes[bp_idx] <= prompt_offset) {
+    ++bp_idx;
+  }
   iree_host_size_t span_idx = 0;
-  iree_host_size_t decoded_bytes = 0;
+  iree_host_size_t decoded_bytes = prompt_offset;
+  const iree_host_size_t min_exclusive = retained_count + prefix_count;
+  const iree_host_size_t max_exclusive = retained_count + count;
   char stack_chunk[IREE_TOKENIZER_DECODE_OUTPUT_RECOMMENDED_SIZE];
   iree_string_builder_t dynamic_chunk;
   iree_string_builder_initialize(host_allocator, &dynamic_chunk);
 
-  for (iree_host_size_t i = 0;
+  for (iree_host_size_t i = prefix_count;
        i < count && bp_idx < bp_total && iree_status_is_ok(status);) {
     if (span_idx < media_span_count &&
         i == (iree_host_size_t)media_spans[span_idx].input_offset) {
@@ -99,8 +105,9 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
             &chat->projections.values[span->projection_index];
         while (bp_idx < bp_total &&
                bp_bytes[bp_idx] <= (iree_host_size_t)proj->marker_offset) {
-          loom_serve_text_input_record_breakpoint(i, 0, count, out_count,
-                                                  out_breakpoints);
+          loom_serve_text_input_record_breakpoint(retained_count + i,
+                                                  min_exclusive, max_exclusive,
+                                                  out_count, out_breakpoints);
           ++bp_idx;
         }
         const iree_host_size_t span_end_token = i + span->input_count;
@@ -109,8 +116,9 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
         while (bp_idx < bp_total && bp_bytes[bp_idx] <= decoded_bytes) {
           const iree_host_size_t frontier =
               bp_bytes[bp_idx] == decoded_bytes ? span_end_token : i;
-          loom_serve_text_input_record_breakpoint(frontier, 0, count, out_count,
-                                                  out_breakpoints);
+          loom_serve_text_input_record_breakpoint(retained_count + frontier,
+                                                  min_exclusive, max_exclusive,
+                                                  out_count, out_breakpoints);
           ++bp_idx;
         }
         i = span_end_token;
@@ -122,7 +130,7 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
 
     iree_host_size_t token_bytes = 0;
     iree_host_size_t consumed = 0;
-    bool synthetic_bos = false;
+    bool synthetic_prefix = false;
     iree_host_size_t minimum_capacity = sizeof(stack_chunk);
     while (!consumed && iree_status_is_ok(status)) {
       char* text = stack_chunk;
@@ -142,12 +150,13 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
       if (!iree_status_is_ok(status)) {
         break;
       }
-      if (i == 0 && !synthetic_bos && token_bytes == 0 && produced > 0 &&
-          (produced > prompt.size ||
-           memcmp(text, prompt.data, produced) != 0)) {
-        synthetic_bos = true;
+      if (i == prefix_count && !synthetic_prefix && token_bytes == 0 &&
+          produced > 0 &&
+          (produced > prompt.size - prompt_offset ||
+           memcmp(text, prompt.data + prompt_offset, produced) != 0)) {
+        synthetic_prefix = true;
       }
-      if (!synthetic_bos) {
+      if (!synthetic_prefix) {
         token_bytes += produced;
       }
       if (!consumed && !produced) {
@@ -164,8 +173,9 @@ static iree_status_t loom_serve_text_input_map_breakpoints(
       const bool exact_boundary =
           decoded_bytes == bp_bytes[bp_idx] && !has_pending;
       const iree_host_size_t frontier = exact_boundary ? (i + 1) : i;
-      loom_serve_text_input_record_breakpoint(frontier, 0, count, out_count,
-                                              out_breakpoints);
+      loom_serve_text_input_record_breakpoint(retained_count + frontier,
+                                              min_exclusive, max_exclusive,
+                                              out_count, out_breakpoints);
       ++bp_idx;
     }
     ++i;
@@ -222,11 +232,11 @@ iree_status_t loom_serve_text_input_prepare(
   }
   iree_host_size_t breakpoint_count = 0;
   iree_host_size_t breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS] = {0};
-  if (!retained && chat->cache_breakpoints.count > 0 && tokenizer) {
+  if (chat->cache_breakpoints.count > 0 && tokenizer) {
     iree_status_t map_status = loom_serve_text_input_map_breakpoints(
-        chat, tokenizer, count, iree_vm_buffer_const_data(tokens),
-        media_span_count, media_spans, host_allocator, &breakpoint_count,
-        breakpoints);
+        chat, tokenizer, prompt_offset, retained_count, prefix_count, count,
+        iree_vm_buffer_const_data(tokens), media_span_count, media_spans,
+        host_allocator, &breakpoint_count, breakpoints);
     if (!iree_status_is_ok(map_status)) {
       iree_vm_buffer_release(tokens);
       iree_allocator_free(host_allocator, media_spans);

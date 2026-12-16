@@ -201,6 +201,7 @@ bool loom_serve_text_session_cache_evict(
   } else if (oldest) {
     loom_serve_text_telemetry_session_end(telemetry, &oldest->lifetime);
     loom_serve_text_row_reset_retired(oldest->row);
+    loom_serve_text_session_reset_history(oldest);
     loom_serve_text_chat_completion_deinitialize(&oldest->completion);
   } else {
     return false;

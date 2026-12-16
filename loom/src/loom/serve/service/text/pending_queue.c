@@ -223,6 +223,16 @@ iree_status_t loom_serve_text_pending_queue_admit(
     memset(&cached->lifetime, 0, sizeof(cached->lifetime));
     loom_serve_text_session_cache_release(cache, cached, queue->telemetry);
   }
+  if (session->mode != LOOM_SERVE_TEXT_MODE_GENERATE || cached ||
+      pending->checkpoint) {
+    loom_serve_text_session_reset_history(session);
+  } else if (pending->input.retained_count == 0) {
+    loom_serve_text_session_set_history(session, input_origin,
+                                        pending->input.tokens, input_origin);
+  } else if (!session->history.valid ||
+             session->history.count != pending->input.retained_count) {
+    loom_serve_text_session_reset_history(session);
+  }
   session->request.input.storage = pending->input.token_storage;
   pending->input.token_storage = NULL;
   pending->owned_body = NULL;

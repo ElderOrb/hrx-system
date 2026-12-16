@@ -818,4 +818,100 @@ TEST_F(ModelFingerprintTest, FailsCleanlyOnMissingFiles) {
   loom_serve_model_configuration_deinitialize(&config);
 }
 
+TEST_F(ModelFingerprintTest, InvariantToDynamicPoolCapacityBinding) {
+  auto make_prep_program = [](const std::string& key, int64_t value) {
+    return std::string(R"(
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+func.decl import("prepare") @source_scope(%scope: buffer) -> (i32)
+func.decl import("prepare") @parameter(%stage: i32, %binding: i32, %input: i32, %source: i32, %policy: buffer)
+
+func.def public @text_prepare_v2() {
+  %root = buffer.constant utf8("prefill") : buffer
+  %tag = scalar.constant 0 : i64
+  %stage = func.call @stage(%root, %tag) : (buffer, i64) -> (i32)
+  %k = buffer.constant utf8(")") +
+           key + R"(") : buffer
+  %v = scalar.constant )" +
+           std::to_string(value) + R"( : i64
+  func.call @config_i64(%stage, %k, %v) : (i32, buffer, i64)
+  %scope = buffer.constant utf8("model") : buffer
+  %s0 = func.call @source_scope(%scope) : (buffer) -> (i32)
+  %policy = buffer.constant utf8("weights.loom") : buffer
+  %b0 = scalar.constant 0 : i32
+  %i0 = scalar.constant 0 : i32
+  func.call @parameter(%stage, %b0, %i0, %s0, %policy) : (i32, i32, i32, i32, buffer)
+  func.return
+}
+)";
+  };
+
+  dir_->WriteFile("weights.loom", "weights-policy-v1");
+  // Keep the static prepare.loom source identical on disk across calls, and
+  // pass separately evaluated preparations whose stage config bindings differ
+  // only in dynamic pool_capacity (which scales with --memory_bytes).
+  const auto eval_with_binding = [&](const std::string& key,
+                                     int64_t value) -> Digest {
+    TempDir pdir("loom-fp-pool-cap");
+    pdir.WriteFile("prepare_eval.loom", make_prep_program(key, value));
+    pdir.WriteFile("weights.loom", "weights-policy-v1");
+    pdir.WriteFile("model.gguf", "weights-bytes-v1");
+    pdir.WriteFile("tokenizer.json", R"({"version":"1.0"})");
+    const std::string eval_card =
+        R"({"schema_version":1,"model":{"id":"test/pool","name":"Pool"},)"
+        R"("programs":{"source":{"inputs":[{"path":"prepare_eval.loom","data":["weights.loom"]}],"libraries":[]}},)"
+        R"("services":{"chat":{"kind":"text","version":2}},)"
+        R"("variants":{"v":{"services":{"chat":{"programs":["source"],)"
+        R"("parameters":{"model":{"files":["model.gguf"]}},)"
+        R"("tokenizers":{"text":{"path":"tokenizer.json","format":"huggingface-json"}}}}}},)"
+        R"("presets":{"default":{"service":"chat","variant":"v","programs":"source"}}})";
+    const auto eval_card_path = pdir.WriteFile("eval.card.json", eval_card);
+    loom_serve_model_configuration_t eval_cfg = {};
+    const std::string ep = eval_card_path.string();
+    IREE_EXPECT_OK(loom_serve_model_configuration_load(
+        iree_make_string_view(ep.data(), ep.size()), iree_string_view_empty(),
+        iree_allocator_system(), &eval_cfg));
+    loom_runtime_preparation_t* prep = nullptr;
+    EvaluatePreparation(&eval_cfg.sources, IREE_SV("prepare_eval.loom"), &prep);
+    EXPECT_NE(prep, nullptr);
+
+    // Fingerprint against the fixed base DirectJson config so only |prep|
+    // varies between calls.
+    loom_serve_model_configuration_t base_cfg = {};
+    const std::string base_json = DirectJson();
+    const std::string base_dir = dir_->path().string();
+    IREE_EXPECT_OK(loom_serve_model_configuration_initialize(
+        iree_make_string_view(base_json.data(), base_json.size()),
+        iree_make_string_view(base_dir.data(), base_dir.size()), nullptr,
+        iree_allocator_system(), &base_cfg));
+    Digest out = {};
+    IREE_EXPECT_OK(loom_serve_text_compute_model_fingerprint(
+        storage_fp_.data(), &base_cfg, prep, iree_allocator_system(),
+        out.data()));
+    loom_runtime_preparation_free(prep);
+    loom_serve_model_configuration_deinitialize(&base_cfg);
+    loom_serve_model_configuration_deinitialize(&eval_cfg);
+    return out;
+  };
+
+  // Varying dynamic pool_capacity (e.g. changing --memory_bytes 110GB -> 100GB)
+  // must preserve model_fingerprint so persisted .loomkv snapshots stay valid.
+  const Digest fp_pool_a =
+      eval_with_binding("flash_next.pool_capacity", 1048576);
+  const Digest fp_pool_b =
+      eval_with_binding("flash_next.pool_capacity", 851968);
+  EXPECT_EQ(fp_pool_a, fp_pool_b);
+
+  const Digest fp_bare_a = eval_with_binding("pool_capacity", 65536);
+  const Digest fp_bare_b = eval_with_binding("pool_capacity", 32768);
+  EXPECT_EQ(fp_bare_a, fp_bare_b);
+
+  // Non-pool stage bindings must still invalidate the fingerprint.
+  const Digest fp_ctx_a =
+      eval_with_binding("flash_next.context_capacity", 262144);
+  const Digest fp_ctx_b =
+      eval_with_binding("flash_next.context_capacity", 1048576);
+  EXPECT_NE(fp_ctx_a, fp_ctx_b);
+}
+
 }  // namespace

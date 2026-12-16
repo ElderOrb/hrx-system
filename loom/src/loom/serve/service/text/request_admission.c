@@ -205,6 +205,7 @@ static void loom_serve_text_reset_session(loom_serve_text_service_t* service,
   loom_serve_text_telemetry_session_end(&service->telemetry,
                                         &session->lifetime);
   loom_serve_text_row_reset_retired(session->row);
+  loom_serve_text_session_reset_history(session);
   service->pool.trim.pending = true;
   loom_serve_text_chat_completion_deinitialize(&session->completion);
 }
@@ -471,6 +472,7 @@ void loom_serve_text_complete_retention(loom_serve_text_service_t* service) {
                                         session);
   service->pending.prepared.detaching = NULL;
   loom_serve_text_row_reset_retired(session->row);
+  loom_serve_text_session_reset_history(session);
   service->pool.trim.pending = true;
 }
 

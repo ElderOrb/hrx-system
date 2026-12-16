@@ -147,6 +147,7 @@ static void loom_serve_text_request_finish(loom_serve_text_service_t* service,
     loom_serve_text_telemetry_session_end(&service->telemetry,
                                           &session->lifetime);
     loom_serve_text_row_reset_retired(session->row);
+    loom_serve_text_session_reset_history(session);
   }
   loom_serve_text_request_release(service, session);
   consumer.vtable->end(consumer.self, true, code);
@@ -631,9 +632,16 @@ static iree_host_size_t loom_serve_text_environment_size(
   return (iree_host_size_t)value;
 }
 
-// Input-relative position where a replayed prompt pauses once so the prefix
-// cache can retain a frontier the client's next turn still shares. Row
-// continuations hold only suffix IDs and image prompts keep ordinary chunking.
+static bool loom_serve_text_session_can_capture_prefix(
+    const loom_serve_text_session_t* session) {
+  return session->request.retained_count == session->request.input.origin ||
+         session->history.valid;
+}
+
+// Input-relative position where a prompt pauses once so the prefix cache (and
+// optional NVMe store) can retain a frontier shared by later turns. Supports
+// both full-prompt replay (retained == origin) and live-row continuations
+// backed by tracked consumed token history.
 static iree_host_size_t loom_serve_text_prefix_tail_pause(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
@@ -642,14 +650,37 @@ static iree_host_size_t loom_serve_text_prefix_tail_pause(
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
       session->request.context_create ||
       session->request.chat.images.count ||
-      session->request.retained_count != session->request.input.origin ||
-      session->request.input.count <= tail) {
+      !loom_serve_text_session_can_capture_prefix(session)) {
     return 0;
   }
-  const iree_host_size_t pause = session->request.input.count - tail;
-  if (pause < service->prefix_pause.minimum ||
-      session->request.input.origin + pause <
-          service->pool.geometry.block_size) {
+  if (session->request.retained_count == session->request.input.origin) {
+    if (session->request.input.count <= tail) {
+      return 0;
+    }
+    const iree_host_size_t pause = session->request.input.count - tail;
+    if (pause < service->prefix_pause.minimum ||
+        session->request.input.origin + pause <
+            service->pool.geometry.block_size) {
+      return 0;
+    }
+    return pause;
+  }
+  // Live-row continuation: measure growth from the last captured prefix
+  // position so conversations growing in small increments still checkpoint to
+  // RAM/NVMe. When the new suffix is shorter than |tail| (e.g. a brief follow-
+  // up after many small turns), pause right after the pending turn-close token
+  // (offset 1) as long as input.count > 1.
+  const iree_host_size_t pause = session->request.input.count > tail
+                                     ? session->request.input.count - tail
+                                     : (session->request.input.count > 1 ? 1 : 0);
+  if (!pause) {
+    return 0;
+  }
+  const iree_host_size_t abs_pos = session->request.retained_count + pause;
+  if (abs_pos < service->pool.geometry.block_size ||
+      abs_pos < session->history.last_prefix_capture ||
+      abs_pos - session->history.last_prefix_capture <
+          service->prefix_pause.minimum) {
     return 0;
   }
   return pause;
@@ -663,19 +694,19 @@ static iree_host_size_t loom_serve_text_prefix_breakpoint_pause(
   if (!service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
       session->request.context_create ||
-      session->request.retained_count != session->request.input.origin ||
+      !loom_serve_text_session_can_capture_prefix(session) ||
       !session->request.input.breakpoint_count) {
     return 0;
   }
   const iree_host_size_t current =
-      session->request.input.origin + session->request.input.offset;
+      session->request.retained_count + session->request.input.offset;
   const iree_host_size_t total =
-      session->request.input.origin + session->request.input.count;
+      session->request.retained_count + session->request.input.count;
   for (iree_host_size_t i = 0; i < session->request.input.breakpoint_count;
        ++i) {
     const iree_host_size_t bp = session->request.input.breakpoints[i];
     if (bp > current && bp > 0 && bp < total) {
-      return bp - session->request.input.origin;
+      return bp - session->request.retained_count;
     }
   }
   return 0;
@@ -735,6 +766,7 @@ static iree_status_t loom_serve_text_prepare_ready(
     loom_serve_text_request_cancel(service, session);
     *out_progress = true;
     loom_serve_text_row_reset_retired(session->row);
+    loom_serve_text_session_reset_history(session);
     return iree_ok_status();
   }
   bool ready = false;
@@ -747,6 +779,7 @@ static iree_status_t loom_serve_text_prepare_ready(
     loom_serve_text_request_cancel(service, session);
     *out_progress = true;
     loom_serve_text_row_reset_retired(session->row);
+    loom_serve_text_session_reset_history(session);
     return iree_ok_status();
   }
   *out_progress |= progress;
@@ -845,6 +878,7 @@ static bool loom_serve_text_shed_newest(
   loom_serve_text_row_release_reservation(victim->row);
   loom_serve_text_request_cancel(service, victim);
   loom_serve_text_row_reset_retired(victim->row);
+  loom_serve_text_session_reset_history(victim);
   service->pool.trim.pending = true;
   return true;
 }
@@ -863,6 +897,7 @@ static void loom_serve_text_fail_admitted_session(
     if (reset_row) {
       loom_serve_text_row_reset_retired(session->row);
     }
+    loom_serve_text_session_reset_history(session);
     return;
   }
   loom_service_telemetry_diagnostic_capture(reason,
@@ -871,6 +906,7 @@ static void loom_serve_text_fail_admitted_session(
                                      session->lifetime.serial,
                                      iree_status_clone(reason));
   loom_serve_text_chat_completion_deinitialize(&session->completion);
+  loom_serve_text_session_reset_history(session);
   const bool streaming = iree_any_bit_set(session->request.chat.flags,
                                           LOOM_SERVE_TEXT_CHAT_FLAG_STREAM);
   if (!streaming) {
@@ -1121,6 +1157,41 @@ static void loom_serve_text_publish_epoch(loom_serve_text_service_t* service) {
     loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
     const bool prefill = service->epoch.prefill[i];
+    if (session->history.valid) {
+      const loom_serve_text_result_t* res = &service->epoch.results[i];
+      if (prefill) {
+        const int32_t* tokens =
+            iree_vm_buffer_const_data(session->request.input.storage);
+        loom_serve_text_session_append_history(
+            session, res->known_count,
+            tokens + session->request.input.origin +
+                session->request.input.offset);
+        if (res->consumed_count > res->known_count) {
+          const iree_host_size_t extra = res->consumed_count - res->known_count;
+          if (extra <= res->output_count) {
+            loom_serve_text_session_append_history(session, extra, res->tokens);
+          } else {
+            loom_serve_text_session_reset_history(session);
+          }
+        }
+      } else if (res->consumed_count > 0) {
+        loom_serve_text_session_append_history(
+            session, 1, service->epoch.spans[i].token_ids);
+        if (res->consumed_count > 1) {
+          const iree_host_size_t extra = res->consumed_count - 1;
+          if (extra <= res->output_count) {
+            loom_serve_text_session_append_history(session, extra, res->tokens);
+          } else {
+            loom_serve_text_session_reset_history(session);
+          }
+        }
+      }
+      if (session->history.valid &&
+          session->history.count !=
+              loom_serve_text_row_position(session->row)) {
+        loom_serve_text_session_reset_history(session);
+      }
+    }
     if (prefill) {
       session->request.input.offset += service->epoch.results[i].known_count;
       loom_serve_text_media_request_consume(
@@ -1220,6 +1291,7 @@ static void loom_serve_text_begin_output(loom_serve_text_service_t* service) {
             session->request.consumer.self)) {
       loom_serve_text_request_cancel(service, session);
       loom_serve_text_row_reset_retired(session->row);
+      loom_serve_text_session_reset_history(session);
       continue;
     }
     const loom_serve_text_context_create_t* create =
@@ -1373,8 +1445,10 @@ static iree_status_t loom_serve_text_capture_prefix(
        i < service->epoch.count && iree_status_is_ok(status); ++i) {
     loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
+    const bool full_input =
+        session->request.retained_count == session->request.input.origin;
     const iree_host_size_t count =
-        session->request.input.origin + session->request.input.offset;
+        session->request.retained_count + session->request.input.offset;
     const bool context_final =
         session->request.context_create != NULL &&
         session->request.input.offset == session->request.input.count;
@@ -1383,13 +1457,19 @@ static iree_status_t loom_serve_text_capture_prefix(
         loom_serve_text_is_cache_breakpoint(session, count);
     if (!service->epoch.prefill[i] ||
         session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
-        session->request.retained_count != session->request.input.origin ||
+        (!full_input &&
+         (!session->history.valid || session->history.count != count)) ||
         count == 0 ||
         !session->request.consumer.vtable->is_open(
             session->request.consumer.self) ||
         (!context_final && !breakpoint)) {
       continue;
     }
+    const int32_t* capture_tokens =
+        full_input
+            ? (const int32_t*)iree_vm_buffer_const_data(
+                  session->request.input.storage)
+            : session->history.tokens;
     service->prefix_capture_cursor = i + 1;
     if (context_final) {
       // Prefill-only contexts write no further tokens; release the row's write
@@ -1403,10 +1483,14 @@ static iree_status_t loom_serve_text_capture_prefix(
     loom_serve_text_prefix_entry_t* captured = NULL;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
-        iree_vm_buffer_const_data(session->request.input.storage),
+        capture_tokens,
         /*extension_start=*/0, /*tail=*/false, /*pinned=*/true,
         service->pending.prepared.prefix, &evicted, &frontier, &captured);
     service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && session->history.valid &&
+        count > session->history.last_prefix_capture) {
+      session->history.last_prefix_capture = count;
+    }
     if (iree_status_is_ok(status) && breakpoint && captured) {
       iree_slim_mutex_lock(&service->heartbeat.mutex);
       ++service->agentic.cache_breakpoints;
@@ -1436,7 +1520,7 @@ static iree_status_t loom_serve_text_capture_prefix(
         loom_serve_text_prefix_entry_t* existing =
             loom_serve_text_prefix_cache_find(
                 &service->prefixes, &session->request.chat, count + 1,
-                iree_vm_buffer_const_data(session->request.input.storage));
+                capture_tokens);
         if (existing && existing->count == count && existing->pinned) {
           disk_entry = existing;
         }
@@ -1472,24 +1556,32 @@ static iree_status_t loom_serve_text_capture_prefix(
        i < service->epoch.count && iree_status_is_ok(status); ++i) {
     loom_serve_text_session_t* session =
         service->sessions[service->epoch.spans[i].row_index];
+    const bool full_input =
+        session->request.retained_count == session->request.input.origin;
     const iree_host_size_t count =
-        session->request.input.origin + session->request.input.offset;
+        session->request.retained_count + session->request.input.offset;
     if (!service->epoch.prefill[i] ||
         session->request.phase != LOOM_SERVE_TEXT_REQUEST_PREFILL ||
         session->request.context_create ||
-        session->request.retained_count != session->request.input.origin ||
+        (!full_input &&
+         (!session->history.valid || session->history.count != count)) ||
         count < service->pool.geometry.block_size ||
         !session->request.consumer.vtable->is_open(
             session->request.consumer.self) ||
         loom_serve_text_is_cache_breakpoint(session, count)) {
       continue;
     }
+    const int32_t* capture_tokens =
+        full_input
+            ? (const int32_t*)iree_vm_buffer_const_data(
+                  session->request.input.storage)
+            : session->history.tokens;
     // A later checkpoint uses spare capacity near the prompt's end without
     // forcing a new epoch boundary or replacing an already useful ancestor.
     const iree_host_size_t window = service->scheduling.chunk_size *
                                     service->scheduling.continuation_epochs;
     const iree_host_size_t input_count =
-        session->request.input.origin + session->request.input.count;
+        session->request.retained_count + session->request.input.count;
     const iree_host_size_t extension_start =
         input_count - iree_min(input_count, window);
     const iree_host_size_t tail_pause =
@@ -1501,10 +1593,13 @@ static iree_status_t loom_serve_text_capture_prefix(
     loom_serve_text_prefix_entry_t* captured = NULL;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
-        iree_vm_buffer_const_data(session->request.input.storage),
-        extension_start, tail, /*pinned=*/false,
+        capture_tokens, extension_start, tail, /*pinned=*/false,
         service->pending.prepared.prefix, &evicted, &frontier, &captured);
     service->pool.trim.pending |= evicted;
+    if (iree_status_is_ok(status) && captured && session->history.valid &&
+        count > session->history.last_prefix_capture) {
+      session->history.last_prefix_capture = count;
+    }
     if (iree_status_is_ok(status) && frontier.semaphores[0]) {
       service->completion.frontier = frontier;
       if (service->prefix_disk.store && captured) {

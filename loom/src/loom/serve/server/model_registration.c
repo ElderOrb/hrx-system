@@ -1984,10 +1984,20 @@ static iree_status_t loom_fp_update_preparation(
                       iree_string_view_from_loomc(stage->config.json_object));
     loom_fp_update_u64(hash, (uint64_t)stage->config.binding_count);
     for (iree_host_size_t k = 0; k < stage->config.binding_count; ++k) {
-      loom_fp_update_sv(
-          hash, iree_string_view_from_loomc(stage->config.bindings[k].key));
-      loom_fp_update_sv(
-          hash, iree_string_view_from_loomc(stage->config.bindings[k].value));
+      const iree_string_view_t key =
+          iree_string_view_from_loomc(stage->config.bindings[k].key);
+      const iree_string_view_t value =
+          iree_string_view_from_loomc(stage->config.bindings[k].value);
+      loom_fp_update_sv(hash, key);
+      // Dynamic KV pool capacity scales with --memory_bytes / elastic backing,
+      // while persisted .loomkv snapshots store canonical logical blocks whose
+      // layout is invariant to pool size (captured in storage_fingerprint).
+      if (iree_string_view_equal(key, IREE_SV("pool_capacity")) ||
+          iree_string_view_ends_with(key, IREE_SV(".pool_capacity"))) {
+        loom_fp_update_u64(hash, 0);
+      } else {
+        loom_fp_update_sv(hash, value);
+      }
     }
     loom_fp_update_u64(hash, (uint64_t)stage->parameter_count);
     for (iree_host_size_t p = 0;

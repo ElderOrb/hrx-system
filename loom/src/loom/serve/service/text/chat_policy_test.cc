@@ -1374,8 +1374,9 @@ func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buf
     loom_serve_text_chat_deinitialize(&chat);
   }
 
-  // 5. Retained row continuation (retained == true) skips breakpoint mapping
-  // cleanly so continuation suffixes never carry stale full-prompt indices.
+  // 5. Retained row continuation (retained == true) skips pre-continuation
+  // breakpoints cleanly while mapping newly appended suffix breakpoints to
+  // exact full-prompt absolute token indices.
   {
     const auto* base_policy = loom_serve_test_text_policy_chat(policy_owner_);
     const auto* base_tokenizer =
@@ -1419,7 +1420,8 @@ func.def public @complete_text(%prompt: buffer, %response: buffer, %content: buf
         &next, prefix, /*require_prefix=*/true, 96, base_tokenizer, &input,
         host_allocator_));
     EXPECT_EQ(input.retained_count, 4u);
-    EXPECT_EQ(input.breakpoint_count, 0u);
+    ASSERT_EQ(input.breakpoint_count, 1u);
+    EXPECT_EQ(input.breakpoints[0], 8u);
     loom_serve_text_input_deinitialize(&input, host_allocator_);
     loom_serve_text_chat_completion_deinitialize(&completion);
     loom_serve_text_chat_scratch_deinitialize(&completion_scratch);

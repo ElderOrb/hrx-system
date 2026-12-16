@@ -2011,4 +2011,172 @@ TEST_F(PrefixDiskServiceTest,
   }
 }
 
+TEST_F(PrefixDiskServiceTest,
+       LiveRowContinuationPersistsGrowingConversationAcrossRestart) {
+  ScopedPrefixPause pause("2", "4");
+  // Single large chunk_size so captures happen via tail-pause on live-row
+  // continuations, matching real Hermes multi-turn conversations that start
+  // below min_tokens and grow turn-by-turn on the same resident row.
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/64);
+  options.prefix_disk.min_tokens = 10;
+  options.prefix_disk.min_delta_tokens = 4;
+
+  std::string messages = Message("user", "abxabb");  // 6 tokens (< min_tokens=10)
+  std::string rendered = "abxabb";
+  size_t expected_cached_after_restart = 0;
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Turn 1: 6 tokens (< min_tokens=10) -> pauses at 4 in RAM, 0 disk writes.
+    const std::string r1 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r1, rendered, 2, 0);
+    const std::string reply1 = Content(r1);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s1 = {};
+    ASSERT_TRUE(instance->Stats(&s1));
+    EXPECT_EQ(s1.writes, 0u);
+    EXPECT_EQ(s1.entry_count, 0u);
+
+    // Turn 2: feed back the ACTUAL reply1 (hits live-row continuation!) + 5
+    // user tokens -> total prompt = 6 + 2 + 1('#') + 5 = 14 tokens.
+    // Live row cached_tokens = 6 + 2 - 1 = 7 (EOS stays pending until next
+    // turn). Growing across min_tokens=10 must persist a tail frontier (~12)
+    // to NVMe!
+    messages += "," + Message("assistant", reply1) + "," +
+                Message("user", "xabxa");
+    rendered += reply1 + "#xabxa";
+    const std::string r2 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r2, rendered, 2, 7);
+    const std::string reply2 = Content(r2);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s2 = {};
+    ASSERT_TRUE(instance->Stats(&s2));
+    EXPECT_GE(s2.writes, 1u);
+    EXPECT_EQ(s2.entry_count, 1u);
+
+    // Turn 3: small incremental turn (+1 user token after 2 reply + 1 '#' ->
+    // suffix = 2(pending EOS + '#')? actually 1(EOS) + 1('#') + 1('b') = 3
+    // tokens, then Turn 4 with a tiny 1-char user turn so we exercise BOTH
+    // multi-turn accumulation across small turns and short-suffix pause!).
+    messages += "," + Message("assistant", reply2) + "," + Message("user", "b");
+    rendered += reply2 + "#b";
+    const std::string r3 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r3, rendered, 2, 15);
+    const std::string reply3 = Content(r3);
+
+    // Turn 4: another small turn pushing total past 12 + 4 = 16 -> total=22.
+    messages += "," + Message("assistant", reply3) + "," +
+                Message("user", "abx");
+    rendered += reply3 + "#abx";
+    const std::string r4 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r4, rendered, 2, 19);
+    const std::string reply4 = Content(r4);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s4 = {};
+    ASSERT_TRUE(instance->Stats(&s4));
+    EXPECT_GE(s4.writes, 2u);
+    EXPECT_EQ(s4.entry_count, 1u);
+
+    // Prepare Turn 5 (sent after cold restart).
+    messages += "," + Message("assistant", reply4) + "," + Message("user", "a");
+    rendered += reply4 + "#a";
+    // Turn 4 had 24 prompt tokens -> tail pause at 22 (or 20 if short suffix).
+    expected_cached_after_restart = 20;
+    instance->Stop();
+  }
+
+  // Cold restart: Turn 5 must restore the multi-turn prefix from NVMe!
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    EXPECT_EQ(before.entry_count, 1u);
+
+    const std::string r5 = instance->CompleteMessages(messages, 2);
+    EXPECT_EQ(Content(r5), Oracle::Complete(rendered, 2));
+    // Must restore >= 20 tokens (Turn 4's captured tail) from NVMe, NOT 0!
+    const size_t pos = r5.find("\"cached_tokens\":");
+    ASSERT_NE(pos, std::string::npos) << r5;
+    const size_t cached =
+        std::stoull(r5.substr(pos + std::strlen("\"cached_tokens\":")));
+    EXPECT_GE(cached, expected_cached_after_restart) << r5;
+
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_EQ(after.hits, 1u);
+    EXPECT_EQ(after.misses, 0u);
+    instance->Stop();
+  }
+}
+
+TEST_F(PrefixDiskServiceTest,
+       LiveRowContinuationCacheControlBreakpointPersistsAcrossRestart) {
+  ScopedPrefixPause pause("0", "1");
+  auto options = DiskServiceOptions(/*prefix_capacity=*/2, /*chunk_size=*/64);
+  options.prefix_disk.min_tokens = 32;  // High threshold; pinned must bypass.
+  options.prefix_disk.min_delta_tokens = 32;
+
+  std::string messages = Message("user", "abxa");
+  std::string rendered = "abxa";
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    // Turn 1: fresh 4-token request (below min_tokens, no cache_control).
+    const std::string r1 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r1, rendered, 2, 0);
+    const std::string reply1 = Content(r1);
+    instance->FlushDisk();
+    loom_serve_text_prefix_disk_stats_t s1 = {};
+    ASSERT_TRUE(instance->Stats(&s1));
+    EXPECT_EQ(s1.entry_count, 0u);
+
+    // Turn 2: live-row continuation with actual reply1 + a rolling
+    // cache_control breakpoint placed inside the newly appended Turn 2 suffix!
+    // Fixture renders consecutive user messages without separator:
+    // "abxa" (4) + reply1 (2) + "#" (1) + "bbxa" (4) + "xx" (2) = 13 tokens,
+    // breakpoint at 4 + 2 + 1 + 4 = 11.
+    messages += "," + Message("assistant", reply1) + "," +
+                CachedMessage("user", "bbxa") + "," + Message("user", "xx");
+    rendered += reply1 + "#bbxaxx";
+    const std::string r2 = instance->CompleteMessages(messages, 2);
+    ExpectResponse(r2, rendered, 2, 5);
+    instance->FlushDisk();
+
+    loom_serve_text_prefix_disk_stats_t s2 = {};
+    ASSERT_TRUE(instance->Stats(&s2));
+    EXPECT_EQ(s2.writes, 1u);
+    EXPECT_EQ(s2.entry_count, 1u);
+    instance->Stop();
+  }
+
+  // Cold restart: a branched follow-up sharing the Turn 2 pinned breakpoint
+  // must restore all 11 tokens from NVMe (even below min_tokens=32).
+  {
+    auto instance = CreateInstance(options);
+    ASSERT_FALSE(HasFatalFailure());
+    loom_serve_text_prefix_disk_stats_t before = {};
+    ASSERT_TRUE(instance->Stats(&before));
+    EXPECT_EQ(before.entry_count, 1u);
+
+    // Replace the last user message ("xx" -> "aa") while keeping prefix through
+    // the Turn 2 cache_control breakpoint ("bbxa").
+    const size_t cut = messages.rfind("\"xx\"");
+    ASSERT_NE(cut, std::string::npos);
+    std::string branched = messages;
+    branched.replace(cut, 4, "\"aa\"");
+    std::string branched_rendered = rendered;
+    branched_rendered.replace(branched_rendered.size() - 2, 2, "aa");
+
+    const std::string r3 = instance->CompleteMessages(branched, 2);
+    ExpectResponse(r3, branched_rendered, 2, 11);
+    loom_serve_text_prefix_disk_stats_t after = {};
+    ASSERT_TRUE(instance->Stats(&after));
+    EXPECT_EQ(after.hits, 1u);
+    instance->Stop();
+  }
+}
+
 }  // namespace

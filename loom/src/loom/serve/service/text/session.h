@@ -72,6 +72,18 @@ typedef struct loom_serve_text_session_t {
   bool preparing;
   // Canonical completed client history validating the retained raw state.
   loom_serve_text_chat_completion_t completion;
+  // Exact consumed token IDs resident in this row ([0 .. history.count - 1]),
+  // maintained across live-row continuations so multi-turn conversations can
+  // capture RAM/NVMe prefix checkpoints and rolling cache_control breakpoints.
+  struct {
+    int32_t* tokens;
+    iree_host_size_t count;
+    iree_host_size_t capacity;
+    bool valid;
+    // Absolute consumed token position of the most recent prefix checkpoint
+    // captured or restored for this row's conversation.
+    iree_host_size_t last_prefix_capture;
+  } history;
   // Preallocated streaming decoder storage reused between requests.
   iree_byte_span_t decoder_storage;
   // Active decoder within decoder_storage, or null between requests.
@@ -196,6 +208,22 @@ iree_status_t loom_serve_text_session_begin(loom_serve_text_session_t* session,
 // Canonical completion and reusable host buffers survive retained continuation.
 void loom_serve_text_session_release_request(
     loom_serve_text_session_t* session);
+
+// Clears and frees the tracked resident token history for this row.
+void loom_serve_text_session_reset_history(loom_serve_text_session_t* session);
+
+// Initializes tracked resident token history to |tokens[0..count-1]| with the
+// given last captured prefix position. Falls back to invalid on host OOM.
+void loom_serve_text_session_set_history(
+    loom_serve_text_session_t* session, iree_host_size_t count,
+    const int32_t* tokens, iree_host_size_t last_prefix_capture);
+
+// Appends |count| consumed token IDs to a valid resident token history.
+// Invalidates the history cleanly on host OOM or overflow without failing
+// active serving.
+void loom_serve_text_session_append_history(loom_serve_text_session_t* session,
+                                            iree_host_size_t count,
+                                            const int32_t* tokens);
 
 // Decodes selected tokens and stages semantic output through the consumer.
 // Source VM calls use the request policy; scratch/tool_calls are exclusive

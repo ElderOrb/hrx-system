@@ -1545,6 +1545,25 @@ static void loom_prefix_disk_execute_write(
         }
       }
     }
+    if (wjob->tail && !wjob->pinned) {
+      // Also retire any shorter unpinned tail ancestor (e.g. an earlier tail
+      // write that was still in-flight at plan time and finished before this
+      // longer tail write completed).
+      for (loom_prefix_disk_entry_t* e = store->entries_head; e;) {
+        loom_prefix_disk_entry_t* next = e->next;
+        if (e != new_entry && !e->removed && e->tail && !e->pinned &&
+            e->token_count < new_entry->token_count &&
+            loom_prefix_disk_media_equal(e->media_digest_count,
+                                         e->media_digests,
+                                         new_entry->media_digest_count,
+                                         new_entry->media_digests) &&
+            loom_prefix_disk_tokens_prefix_equal(e->token_count, e->tokens,
+                                                 new_entry->tokens)) {
+          loom_prefix_disk_retire_live_entry_locked(store, e, &to_unlink);
+        }
+        e = next;
+      }
+    }
     if (wjob->pinned) {
       // Also retire any unpinned exact-match entry (e.g. an unpinned write
       // that was in-flight at plan time and finished before this pinned write).
