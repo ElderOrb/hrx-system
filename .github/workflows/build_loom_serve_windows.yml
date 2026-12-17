@@ -45,6 +45,12 @@ jobs:
         run: python -m pip install --upgrade cmake==4.4.4 ninja zstandard
 
       - name: Bazel-to-CMake converter tests
+        # The runner's default TEMP is the 8.3 short path (RUNNER~1), which
+        # trips the converter tests that compare tempfile paths against
+        # resolved paths. Use the long-form runner.temp instead.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: >
           python -m unittest
           build_tools.bazel_to_cmake.bazel_to_cmake_loads_test
