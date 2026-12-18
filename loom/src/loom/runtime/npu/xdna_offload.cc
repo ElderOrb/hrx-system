@@ -1,4 +1,4 @@
-// Copyright 2026 The IREE Authors
+﻿// Copyright 2026 The IREE Authors
 //
 // Licensed under the Apache License v2.0 with LLVM Exceptions.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
@@ -34,6 +34,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "iree/async/frontier_tracker.h"
+#include "iree/async/util/proactor_pool.h"
+#include "iree/hal/api.h"
+#include "iree/hal/driver/amd/registration/driver_module.h"
+#include "iree/hal/slab_pool.h"
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -1954,6 +1960,476 @@ bool LoadXrtKernelBundle(XrtRuntime* rt,
 }
 
 // ---------------------------------------------------------------------------
+// NATIVE XDNA BACKEND (libamdf through Loom's XDNA HAL driver; no XRT)
+// ---------------------------------------------------------------------------
+
+std::string NativeStatusToString(iree_status_t status) {
+  if (iree_status_is_ok(status)) return {};
+  iree_allocator_t alloc = iree_allocator_system();
+  char* buf = nullptr;
+  iree_host_size_t len = 0;
+  std::string out;
+  if (iree_status_to_string(status, &alloc, &buf, &len) && buf != nullptr) {
+    out.assign(buf, len);
+    iree_allocator_free(alloc, buf);
+  } else {
+    out = "iree status code " +
+          std::to_string(static_cast<int>(iree_status_code(status)));
+  }
+  iree_status_ignore(status);
+  return out;
+}
+
+struct NativeBuffer {
+  iree_hal_buffer_t* buffer = nullptr;
+  size_t bytes = 0;
+  NativeBuffer() = default;
+  ~NativeBuffer() {
+    if (buffer != nullptr) iree_hal_buffer_release(buffer);
+  }
+  NativeBuffer(const NativeBuffer&) = delete;
+  NativeBuffer& operator=(const NativeBuffer&) = delete;
+  NativeBuffer(NativeBuffer&& o) noexcept : buffer(o.buffer), bytes(o.bytes) {
+    o.buffer = nullptr;
+    o.bytes = 0;
+  }
+  NativeBuffer& operator=(NativeBuffer&& o) noexcept {
+    if (this != &o) {
+      if (buffer != nullptr) iree_hal_buffer_release(buffer);
+      buffer = o.buffer;
+      bytes = o.bytes;
+      o.buffer = nullptr;
+      o.bytes = 0;
+    }
+    return *this;
+  }
+};
+
+struct NativeKernelBundle {
+  std::string stem;
+  std::string dtype;
+  std::string function_name;
+  uint32_t k = 0;
+  uint32_t n = 0;
+  uint32_t m_step = kMStep;
+  uint32_t tile_k = 64;
+  uint32_t tile_n = 64;
+  uint32_t columns = 8;
+  iree_hal_executable_t* executable = nullptr;
+  iree_hal_executable_function_t function =
+      iree_hal_executable_function_invalid();
+  std::vector<uint32_t> variant_m_desc;
+
+  NativeKernelBundle() = default;
+  NativeKernelBundle(const NativeKernelBundle&) = delete;
+  NativeKernelBundle& operator=(const NativeKernelBundle&) = delete;
+  ~NativeKernelBundle() {
+    if (executable != nullptr) iree_hal_executable_release(executable);
+  }
+};
+
+struct NativeRuntime {
+  iree_hal_device_t* device = nullptr;
+  iree_hal_queue_t* queue = nullptr;
+  iree_hal_device_group_t* device_group = nullptr;
+  iree_hal_pool_t* memory_pool = nullptr;
+  const iree_hal_executable_target_t* target = nullptr;
+  iree_hal_semaphore_t* sem = nullptr;
+  uint64_t sem_value = 0;
+  std::map<std::tuple<std::string, uint32_t, uint32_t>,
+           std::unique_ptr<NativeKernelBundle>>
+      kernels;
+  std::vector<std::array<NativeBuffer, kSlotCount>> weight_bufs;
+  std::vector<std::array<NativeKernelBundle*, kSlotCount>> slot_kernels;
+  std::array<NativeBuffer, 2> bo_a;
+  std::array<NativeBuffer, 2> bo_c;
+
+  void Reset() {
+    for (auto& b : bo_a) b = NativeBuffer();
+    for (auto& b : bo_c) b = NativeBuffer();
+    weight_bufs.clear();
+    slot_kernels.clear();
+    kernels.clear();
+    if (sem != nullptr) {
+      iree_hal_semaphore_release(sem);
+      sem = nullptr;
+    }
+    if (memory_pool != nullptr) {
+      iree_hal_pool_release(memory_pool);
+      memory_pool = nullptr;
+    }
+    if (device_group != nullptr) {
+      iree_hal_device_group_release(device_group);
+      device_group = nullptr;
+    }
+    queue = nullptr;
+    if (device != nullptr) {
+      iree_hal_device_release(device);
+      device = nullptr;
+    }
+  }
+  ~NativeRuntime() { Reset(); }
+};
+
+bool NativeRuntimeOpen(NativeRuntime* rt, std::string* err) {
+  iree_allocator_t alloc = iree_allocator_system();
+  iree_hal_driver_registry_t* registry = nullptr;
+  iree_hal_driver_t* driver = nullptr;
+  iree_async_proactor_pool_t* proactor = nullptr;
+  iree_hal_device_info_t* infos = nullptr;
+  auto cleanup = [&]() {
+    if (infos != nullptr) {
+      iree_allocator_free(alloc, infos);
+      infos = nullptr;
+    }
+    if (proactor != nullptr) {
+      iree_async_proactor_pool_release(proactor);
+      proactor = nullptr;
+    }
+    if (driver != nullptr) {
+      iree_hal_driver_release(driver);
+      driver = nullptr;
+    }
+    if (registry != nullptr) {
+      iree_hal_driver_registry_free(registry);
+      registry = nullptr;
+    }
+  };
+  auto fail = [&](const std::string& m) {
+    cleanup();
+    rt->Reset();
+    *err = m;
+    return false;
+  };
+
+  iree_status_t st = iree_hal_driver_registry_allocate(alloc, &registry);
+  if (!iree_status_is_ok(st)) {
+    return fail("xdna registry allocate: " + NativeStatusToString(st));
+  }
+  st = iree_hal_amd_driver_module_register(registry);
+  if (!iree_status_is_ok(st)) {
+    return fail("amd driver module register: " + NativeStatusToString(st));
+  }
+  st = iree_hal_driver_registry_acquire_driver(registry, IREE_SV("xdna"),
+                                               &driver);
+  if (!iree_status_is_ok(st)) {
+    return fail("acquire xdna driver: " + NativeStatusToString(st));
+  }
+
+  iree_host_size_t device_count = 0;
+  st = iree_hal_driver_query_available_devices(
+      driver, IREE_SV("xdna"), alloc, &device_count, &infos);
+  if (!iree_status_is_ok(st)) {
+    return fail("query xdna devices: " + NativeStatusToString(st));
+  }
+  if (device_count == 0 || infos == nullptr) {
+    return fail("no XDNA device available");
+  }
+  std::string endpoint(infos[0].path.data, infos[0].path.size);
+  iree_allocator_free(alloc, infos);
+  infos = nullptr;
+
+  st = iree_async_proactor_pool_create(
+      1, nullptr, iree_async_proactor_pool_options_default(), alloc,
+      &proactor);
+  if (!iree_status_is_ok(st)) {
+    return fail("proactor pool create: " + NativeStatusToString(st));
+  }
+  iree_hal_device_create_params_t params =
+      iree_hal_device_create_params_default();
+  params.proactor_pool = proactor;
+  iree_string_pair_t dev_params[] = {
+      {IREE_SV("columns"), IREE_SV("8")},
+  };
+  st = iree_hal_driver_create_device_by_path(
+      driver, IREE_SV("xdna"), iree_make_cstring_view(endpoint.c_str()), 1,
+      dev_params, &params, alloc, &rt->device);
+  if (!iree_status_is_ok(st)) {
+    return fail("xdna device open (" + endpoint +
+                "): " + NativeStatusToString(st));
+  }
+  cleanup();
+
+  rt->queue = iree_hal_device_queue(rt->device, 0, 0);
+  if (rt->queue == nullptr) {
+    return fail("xdna device returned null queue");
+  }
+  const iree_hal_device_executable_spec_t* targets =
+      iree_hal_device_spec_executables(iree_hal_device_spec(rt->device));
+  if (targets == nullptr || targets->target_count == 0 ||
+      targets->targets == nullptr) {
+    return fail("xdna device exposes no executable target");
+  }
+  rt->target = &targets->targets[0];
+
+  st = iree_hal_semaphore_create(
+      rt->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
+      IREE_HAL_SEMAPHORE_FLAG_NONE, &rt->sem);
+  if (!iree_status_is_ok(st)) {
+    return fail("semaphore create: " + NativeStatusToString(st));
+  }
+
+  iree_async_frontier_tracker_t* tracker = nullptr;
+  st = iree_async_frontier_tracker_create(
+      iree_async_frontier_tracker_options_default(), alloc, &tracker);
+  if (!iree_status_is_ok(st)) {
+    return fail("frontier tracker create: " + NativeStatusToString(st));
+  }
+  st = iree_hal_device_group_create_from_device(rt->device, tracker, alloc,
+                                                &rt->device_group);
+  iree_async_frontier_tracker_release(tracker);
+  if (!iree_status_is_ok(st)) {
+    return fail("device group create: " + NativeStatusToString(st));
+  }
+
+  const iree_hal_pool_family_access_t family_access = {
+      .family = iree_hal_queue_family(rt->queue),
+      .usage = IREE_HAL_BUFFER_USAGE_STORAGE | IREE_HAL_BUFFER_USAGE_TRANSFER,
+      .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_XDNA_SHIM_DMA,
+  };
+  const iree_hal_pool_scope_t scope = {
+      .family_count = 1,
+      .families = &family_access,
+      .host =
+          {
+              .access = IREE_HAL_MEMORY_ACCESS_ALL,
+              .modes = IREE_HAL_MAPPING_MODE_SCOPED,
+          },
+  };
+  iree_hal_slab_pool_options_t options;
+  iree_hal_slab_pool_options_initialize(&options);
+  st = iree_hal_slab_pool_create(rt->device_group, scope, &options, alloc,
+                                 &rt->memory_pool);
+  if (!iree_status_is_ok(st)) {
+    return fail("slab pool create: " + NativeStatusToString(st));
+  }
+  return true;
+}
+
+bool NativeAllocBuffer(NativeRuntime* rt, size_t bytes, NativeBuffer* out,
+                       std::string* err) {
+  iree_status_t st = iree_hal_pool_allocate_buffer(
+      rt->memory_pool,
+      iree_hal_make_pool_reservation_request(
+          static_cast<iree_device_size_t>(bytes), 64),
+      iree_infinite_timeout(), &out->buffer);
+  if (!iree_status_is_ok(st)) {
+    *err = "native buffer alloc failed: " + NativeStatusToString(st);
+    return false;
+  }
+  out->bytes = bytes;
+  return true;
+}
+
+bool NativeWait(NativeRuntime* rt, uint64_t value, uint32_t timeout_ms,
+                std::string* err) {
+  iree_timeout_t timeout = timeout_ms != 0
+                               ? iree_make_timeout_ms(timeout_ms)
+                               : iree_infinite_timeout();
+  iree_status_t st = iree_hal_semaphore_wait(rt->sem, value, timeout,
+                                             IREE_ASYNC_WAIT_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    *err = "native semaphore wait failed: " + NativeStatusToString(st);
+    return false;
+  }
+  return true;
+}
+
+bool NativeUpload(NativeRuntime* rt, iree_hal_buffer_t* dst, const void* src,
+                  size_t bytes, uint32_t timeout_ms, std::string* err) {
+  if (bytes == 0) return true;
+  iree_hal_transfer_region_t region = {
+      .row_length = static_cast<iree_host_size_t>(bytes),
+      .row_count = 1,
+      .slice_count = 1,
+  };
+  iree_hal_transfer_operation_t op = {};
+  op.type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPDATE;
+  op.update.source_buffer = src;
+  op.update.source_offset = 0;
+  op.update.target_buffer = dst;
+  op.update.target_offset = 0;
+  op.update.region = &region;
+  op.update.flags = 0;
+  const uint64_t signal_value = ++rt->sem_value;
+  iree_hal_semaphore_t* sem = rt->sem;
+  iree_hal_semaphore_list_t wait_list = {};
+  iree_hal_semaphore_list_t signal_list = {1, &sem,
+                                           const_cast<uint64_t*>(&signal_value)};
+  iree_status_t st = iree_hal_queue_transfer(
+      rt->queue, wait_list, signal_list, 1, &op, nullptr);
+  if (!iree_status_is_ok(st)) {
+    *err = "native upload failed: " + NativeStatusToString(st);
+    return false;
+  }
+  return NativeWait(rt, signal_value, timeout_ms, err);
+}
+
+bool NativeDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
+                    size_t src_offset, void* dst, size_t bytes,
+                    uint32_t timeout_ms, std::string* err) {
+  if (bytes == 0) return true;
+  iree_hal_transfer_region_t region = {
+      .row_length = static_cast<iree_host_size_t>(bytes),
+      .row_count = 1,
+      .slice_count = 1,
+  };
+  iree_hal_transfer_operation_t op = {};
+  op.type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD;
+  op.download.source_buffer = src;
+  op.download.source_offset = static_cast<iree_device_size_t>(src_offset);
+  op.download.target = dst;
+  op.download.region = &region;
+  const uint64_t signal_value = ++rt->sem_value;
+  iree_hal_semaphore_t* sem = rt->sem;
+  iree_hal_semaphore_list_t wait_list = {};
+  iree_hal_semaphore_list_t signal_list = {1, &sem,
+                                           const_cast<uint64_t*>(&signal_value)};
+  iree_status_t st = iree_hal_queue_transfer(
+      rt->queue, wait_list, signal_list, 1, &op, nullptr);
+  if (!iree_status_is_ok(st)) {
+    *err = "native download failed: " + NativeStatusToString(st);
+    return false;
+  }
+  return NativeWait(rt, signal_value, timeout_ms, err);
+}
+
+bool NativeDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
+                    const iree_hal_buffer_ref_t* bindings,
+                    iree_host_size_t binding_count, uint32_t timeout_ms,
+                    std::string* err) {
+  uint64_t wait_value = rt->sem_value;
+  const uint64_t signal_value = ++rt->sem_value;
+  iree_hal_semaphore_t* sem = rt->sem;
+  iree_hal_semaphore_list_t wait_list = {};
+  if (wait_value != 0) {
+    wait_list = {1, &sem, &wait_value};
+  }
+  iree_hal_semaphore_list_t signal_list = {1, &sem,
+                                           const_cast<uint64_t*>(&signal_value)};
+  iree_hal_buffer_ref_list_t binding_list = {binding_count, bindings};
+  iree_hal_dispatch_config_t config =
+      iree_hal_make_static_dispatch_config(1, 1, 1);
+  iree_status_t st = iree_hal_queue_dispatch(
+      rt->queue, wait_list, signal_list, kern->executable, kern->function,
+      config, iree_const_byte_span_empty(), binding_list, nullptr,
+      IREE_HAL_DISPATCH_FLAG_NONE);
+  if (!iree_status_is_ok(st)) {
+    *err = "native dispatch failed: " + NativeStatusToString(st);
+    return false;
+  }
+  return NativeWait(rt, signal_value, timeout_ms, err);
+}
+
+std::vector<uint8_t> PackWeightsNativeBf16(const uint16_t* raw_nk, uint32_t n,
+                                           uint32_t k) {
+  std::vector<uint16_t> out(static_cast<size_t>(n) * k, 0);
+  const uint32_t kb_count = k / 64u;
+  for (uint32_t c = 0; c < 8; ++c) {
+    for (uint32_t kb = 0; kb < kb_count; ++kb) {
+      for (uint32_t nt = 0; nt < 8; ++nt) {
+        for (uint32_t n_in = 0; n_in < 8; ++n_in) {
+          const size_t n_idx = static_cast<size_t>(c) * 64u + nt * 8u + n_in;
+          for (uint32_t kt = 0; kt < 8; ++kt) {
+            for (uint32_t k_in = 0; k_in < 8; ++k_in) {
+              const size_t k_idx =
+                  static_cast<size_t>(kb) * 64u + kt * 8u + k_in;
+              const size_t dst =
+                  ((static_cast<size_t>(c) * kb_count + kb) * 4096u) +
+                  static_cast<size_t>(kt * 8u + nt) * 64u + n_in * 8u + k_in;
+              out[dst] = raw_nk[n_idx * k + k_idx];
+            }
+          }
+        }
+      }
+    }
+  }
+  std::vector<uint8_t> bytes(out.size() * 2u);
+  std::memcpy(bytes.data(), out.data(), bytes.size());
+  return bytes;
+}
+
+bool LoadNativeKernelBundle(NativeRuntime* rt, const fs::path& bundle_dir,
+                            const std::string& dtype, uint32_t k, uint32_t n,
+                            std::unique_ptr<NativeKernelBundle>* out,
+                            std::string* err) {
+  std::string stem = KernelStem(dtype, k, n);
+  JsonVal meta_json;
+  if (!ParseJsonFile(bundle_dir / (stem + ".json"), &meta_json, err)) {
+    return false;
+  }
+  KernelBundleMeta meta;
+  if (!ParseAndValidateKernelBundleMeta(meta_json, stem, dtype, k, n, &meta,
+                                        err)) {
+    return false;
+  }
+  if (meta.dtype != "bf16") {
+    *err = "native backend supports bf16 bundles only: " + stem;
+    return false;
+  }
+  if (meta.tile_k != 64 || meta.tile_n != 64 || meta.columns != 8 ||
+      meta.m_step != kMStep) {
+    *err = "native bundle must use tile_k=tile_n=64, columns=8, m_step=256: " +
+           stem;
+    return false;
+  }
+  if (meta.n != 512) {
+    *err = "native backend currently supports N=512 only: " + stem;
+    return false;
+  }
+  if (meta.k < 128 || (meta.k % 64u) != 0 || (meta.k / 64u) > 64u) {
+    *err = "native bundle K must be a multiple of 64 in [128, 4096]: " + stem;
+    return false;
+  }
+  std::string base_rel;
+  for (const auto& [m_rows, rel] : meta.inst_variants) {
+    if (m_rows == kMStep) base_rel = rel;
+  }
+  if (base_rel.empty()) {
+    *err = "native bundle missing base m_step variant: " + stem;
+    return false;
+  }
+  std::vector<uint8_t> elf_bytes;
+  if (!ReadBinaryFile(bundle_dir / base_rel, &elf_bytes, err)) return false;
+
+  auto bundle = std::make_unique<NativeKernelBundle>();
+  bundle->stem = stem;
+  bundle->dtype = meta.dtype;
+  bundle->function_name = meta.kernel_name_prefix;
+  bundle->k = meta.k;
+  bundle->n = meta.n;
+  bundle->m_step = meta.m_step;
+  bundle->tile_k = meta.tile_k;
+  bundle->tile_n = meta.tile_n;
+  bundle->columns = meta.columns;
+
+  iree_hal_executable_load_params_t params;
+  iree_hal_executable_load_params_initialize(&params);
+  params.executable_data =
+      iree_make_const_byte_span(elf_bytes.data(), elf_bytes.size());
+  iree_status_t st = iree_hal_executable_load(
+      iree_hal_device_queue_family(rt->device, 0), rt->target, &params,
+      &bundle->executable);
+  if (!iree_status_is_ok(st)) {
+    *err = "native executable load failed for " + stem + ": " +
+           NativeStatusToString(st);
+    return false;
+  }
+  st = iree_hal_executable_lookup_function_by_name(
+      bundle->executable,
+      iree_make_cstring_view(bundle->function_name.c_str()),
+      &bundle->function);
+  if (!iree_status_is_ok(st)) {
+    *err = "native function lookup failed for " + stem + " (" +
+           bundle->function_name + "): " + NativeStatusToString(st);
+    return false;
+  }
+  bundle->variant_m_desc = {kMStep};
+  *out = std::move(bundle);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Async Context Implementation & Worker Thread
 // ---------------------------------------------------------------------------
 
@@ -1993,7 +2469,9 @@ struct ContextImpl {
   uint32_t drain_grace_ms = kDefaultDrainGraceMs;
   std::array<uint32_t, LOOM_NPU_OP_COUNT> op_widths = {};
 
+  bool use_native = false;
   std::shared_ptr<XrtRuntime> xrt_rt;
+  std::shared_ptr<NativeRuntime> native_rt;
   std::unique_ptr<MockRuntime> mock_rt;
   std::shared_ptr<StagingPool> staging_pool;
 
@@ -2401,6 +2879,124 @@ bool ExecuteXrtSharedFfn(ContextImpl* impl,
   return true;
 }
 
+bool ExecuteNativeSingleGemm(ContextImpl* impl,
+                             size_t layer_idx,
+                             WeightSlot slot,
+                             uint32_t tokens,
+                             const uint16_t* input_bf16,
+                             uint16_t* output_bf16,
+                             iree_status_code_t* out_code,
+                             std::string* out_msg) {
+  NativeRuntime* rt = impl->native_rt.get();
+  if (rt == nullptr || layer_idx >= rt->slot_kernels.size()) {
+    *out_code = IREE_STATUS_INTERNAL;
+    *out_msg = "native runtime not initialized";
+    return false;
+  }
+  NativeKernelBundle* kern = rt->slot_kernels[layer_idx][slot];
+  NativeBuffer* bo_w = &rt->weight_bufs[layer_idx][slot];
+  if (kern == nullptr || bo_w->buffer == nullptr) {
+    *out_code = IREE_STATUS_INTERNAL;
+    *out_msg = "native kernel/weight missing for slot";
+    return false;
+  }
+  const uint32_t k = kern->k;
+  const uint32_t n = kern->n;
+  const size_t a_row_bytes = static_cast<size_t>(k) * 2u;
+  const size_t c_row_bytes = static_cast<size_t>(n) * 2u;
+  const uint32_t timeout_ms = impl->watchdog_ms;
+
+  uint32_t slice_idx = 0;
+  for (uint32_t slice_start = 0; slice_start < tokens;
+       slice_start += impl->tile_tokens, ++slice_idx) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before native tile slice";
+      return false;
+    }
+    const uint32_t valid_rows =
+        std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
+    const uint32_t padded_rows =
+        ((valid_rows + kern->m_step - 1u) / kern->m_step) * kern->m_step;
+    const size_t stg = slice_idx & 1u;
+    NativeBuffer& bo_a = rt->bo_a[stg];
+    NativeBuffer& bo_c = rt->bo_c[stg];
+
+    std::vector<uint8_t> a_tmp(static_cast<size_t>(padded_rows) * a_row_bytes,
+                               0);
+    std::memcpy(a_tmp.data(),
+                input_bf16 + static_cast<size_t>(slice_start) * k,
+                static_cast<size_t>(valid_rows) * a_row_bytes);
+    if (!NativeUpload(rt, bo_a.buffer, a_tmp.data(), a_tmp.size(), timeout_ms,
+                      out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+
+    std::vector<std::pair<uint32_t, size_t>> plan;
+    if (!DecomposePaddedRows(padded_rows, kern->variant_m_desc, &plan)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      *out_msg = "failed decomposing padded_rows=" + std::to_string(padded_rows);
+      return false;
+    }
+    for (const auto& [row_off, vidx] : plan) {
+      if (IsContextAborted(impl)) {
+        *out_code = IREE_STATUS_ABORTED;
+        *out_msg = "NPU context poisoned/quarantined before native sub-tile";
+        return false;
+      }
+      const uint32_t m_rows = kern->variant_m_desc[vidx];
+      if (m_rows != kMStep) {
+        *out_code = IREE_STATUS_INTERNAL;
+        *out_msg = "native backend only supports m_rows=256 variants";
+        return false;
+      }
+      iree_hal_buffer_ref_t bindings[3] = {
+          iree_hal_make_buffer_ref(
+              bo_a.buffer,
+              static_cast<iree_device_size_t>(row_off) * a_row_bytes,
+              static_cast<iree_device_size_t>(m_rows) * a_row_bytes),
+          iree_hal_make_buffer_ref(bo_w->buffer, 0, bo_w->bytes),
+          iree_hal_make_buffer_ref(
+              bo_c.buffer,
+              static_cast<iree_device_size_t>(row_off) * c_row_bytes,
+              static_cast<iree_device_size_t>(m_rows) * c_row_bytes),
+      };
+      if (!NativeDispatch(rt, kern, bindings, 3, timeout_ms, out_msg)) {
+        *out_code = IREE_STATUS_INTERNAL;
+        return false;
+      }
+    }
+
+    if (!NativeDownload(rt, bo_c.buffer, 0,
+                        output_bf16 + static_cast<size_t>(slice_start) * n,
+                        static_cast<size_t>(valid_rows) * c_row_bytes,
+                        timeout_ms, out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ExecuteNativeSharedFfn(ContextImpl* impl,
+                            size_t layer_idx,
+                            uint32_t tokens,
+                            const uint16_t* input_bf16,
+                            uint16_t* output_bf16,
+                            iree_status_code_t* out_code,
+                            std::string* out_msg) {
+  (void)impl;
+  (void)layer_idx;
+  (void)tokens;
+  (void)input_bf16;
+  (void)output_bf16;
+  *out_code = IREE_STATUS_UNIMPLEMENTED;
+  *out_msg =
+      "native backend: shared_ffn requires N=2048 kernels (not yet supported)";
+  return false;
+}
+
 // Deterministic CPU mock GEMM over staged [padded_rows, K] -> [padded_rows, N].
 void MockGemmChunk(const uint16_t* a_bf16,
                    const MockWeight& w,
@@ -2689,6 +3285,17 @@ void WorkerLoop(std::shared_ptr<ContextImpl> impl) {
                                          job->tokens, job->input_bf16,
                                          job->output_bf16, &code, &msg);
             }
+          } else if (impl->use_native) {
+            if (job->op == LOOM_NPU_OP_SHARED_FFN) {
+              ok = ExecuteNativeSharedFfn(impl.get(), layer_idx, job->tokens,
+                                          job->input_bf16, job->output_bf16,
+                                          &code, &msg);
+            } else {
+              WeightSlot slot = static_cast<WeightSlot>(job->op);
+              ok = ExecuteNativeSingleGemm(impl.get(), layer_idx, slot,
+                                           job->tokens, job->input_bf16,
+                                           job->output_bf16, &code, &msg);
+            }
           } else {
             if (job->op == LOOM_NPU_OP_SHARED_FFN) {
               ok = ExecuteXrtSharedFfn(impl.get(), layer_idx, job->tokens,
@@ -2818,22 +3425,33 @@ iree_status_t loom_npu_init(const char* manifest_path,
                                out_ctx);
     }
 
-    // Select backend ("xrt" default, "mock" for deterministic CPU tests).
+    // Select backend ("xrt" default on Linux, "native" default on Windows,
+    // "mock" for deterministic CPU tests).
     bool use_mock = false;
+    bool use_native = false;
     if (const char* backend_env = std::getenv("LOOM_NPU_BACKEND")) {
       std::string b(backend_env);
       if (b == "mock") {
         use_mock = true;
+      } else if (b == "native") {
+        use_native = true;
       } else if (b.empty() || b == "xrt") {
         use_mock = false;
       } else {
         return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT,
                                  "unknown LOOM_NPU_BACKEND: " + b, out_ctx);
       }
+    } else {
+#if defined(_WIN32)
+      use_native = true;
+#else
+      use_mock = false;
+#endif
     }
 
     auto impl = std::make_shared<ContextImpl>();
     impl->use_mock = use_mock;
+    impl->use_native = use_native;
     impl->begin_layer = begin_layer;
     impl->end_layer = end_layer;
     impl->op_widths = mf.op_widths;
@@ -2926,6 +3544,113 @@ iree_status_t loom_npu_init(const char* manifest_path,
         impl->staging_pool->host_c[stg].assign(
             impl->staging_pool->c_slot_bytes / 2u, 0u);
       }
+    } else if (use_native) {
+      auto rt = std::make_shared<NativeRuntime>();
+      if (!NativeRuntimeOpen(rt.get(), &err)) {
+        return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err, out_ctx);
+      }
+      std::vector<std::tuple<std::string, uint32_t, uint32_t>> needed_keys;
+      std::vector<std::string> needed_stems;
+      for (size_t li = 0; li < num_slice_layers; ++li) {
+        for (size_t s = 0; s < kSlotCount; ++s) {
+          if (!mf.has_entry[li][s]) continue;
+          const WeightEntry& we = mf.layer_entries[li][s];
+          auto key = std::make_tuple(we.dtype, we.cols, we.rows);
+          if (std::find(needed_keys.begin(), needed_keys.end(), key) ==
+              needed_keys.end()) {
+            needed_keys.push_back(key);
+            needed_stems.push_back(KernelStem(we.dtype, we.cols, we.rows));
+          }
+        }
+      }
+      if (!needed_keys.empty()) {
+        fs::path bundle_dir;
+        if (!DiscoverXclbinDir(mf, needed_stems, &bundle_dir, &err)) {
+          return HandleInitFailure(mode, IREE_STATUS_NOT_FOUND, err, out_ctx);
+        }
+        for (const auto& [dt, k, n] : needed_keys) {
+          std::unique_ptr<NativeKernelBundle> kb;
+          if (!LoadNativeKernelBundle(rt.get(), bundle_dir, dt, k, n, &kb,
+                                      &err)) {
+            return HandleInitFailure(mode, IREE_STATUS_UNAVAILABLE, err,
+                                     out_ctx);
+          }
+          rt->kernels[std::make_tuple(dt, k, n)] = std::move(kb);
+        }
+        rt->weight_bufs.resize(num_slice_layers);
+        rt->slot_kernels.resize(num_slice_layers);
+        for (size_t li = 0; li < num_slice_layers; ++li) {
+          rt->slot_kernels[li].fill(nullptr);
+          for (size_t s = 0; s < kSlotCount; ++s) {
+            if (!mf.has_entry[li][s]) continue;
+            const WeightEntry& we = mf.layer_entries[li][s];
+            auto kit =
+                rt->kernels.find(std::make_tuple(we.dtype, we.cols, we.rows));
+            if (kit == rt->kernels.end() || !kit->second) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INTERNAL,
+                  "missing loaded native kernel bundle for weight entry",
+                  out_ctx);
+            }
+            NativeKernelBundle* kb = kit->second.get();
+            if (we.dtype != kb->dtype) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INVALID_ARGUMENT,
+                  "weight entry dtype does not match native bundle dtype",
+                  out_ctx);
+            }
+            rt->slot_kernels[li][s] = kb;
+            if (we.dtype != "bf16") {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INVALID_ARGUMENT,
+                  "native backend currently requires bf16 weights", out_ctx);
+            }
+            std::vector<uint8_t> raw;
+            if (!read_entry_raw(we, &raw)) {
+              return HandleInitFailure(mode, IREE_STATUS_DATA_LOSS, err,
+                                       out_ctx);
+            }
+            const size_t expected_bytes =
+                static_cast<size_t>(we.rows) * we.cols * 2u;
+            if (raw.size() != expected_bytes) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INVALID_ARGUMENT,
+                  "native weight byte length mismatch", out_ctx);
+            }
+            std::vector<uint8_t> packed = PackWeightsNativeBf16(
+                reinterpret_cast<const uint16_t*>(raw.data()), we.rows,
+                we.cols);
+            NativeBuffer nb;
+            std::string aerr;
+            if (!NativeAllocBuffer(rt.get(), packed.size(), &nb, &aerr)) {
+              return HandleInitFailure(mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                                       aerr, out_ctx);
+            }
+            if (!NativeUpload(rt.get(), nb.buffer, packed.data(), packed.size(),
+                              impl->watchdog_ms, &aerr)) {
+              return HandleInitFailure(mode, IREE_STATUS_INTERNAL, aerr,
+                                       out_ctx);
+            }
+            rt->weight_bufs[li][s] = std::move(nb);
+          }
+        }
+        for (size_t stg = 0; stg < 2; ++stg) {
+          std::string aerr;
+          if (impl->staging_pool->a_slot_bytes > 0 &&
+              !NativeAllocBuffer(rt.get(), impl->staging_pool->a_slot_bytes,
+                                 &rt->bo_a[stg], &aerr)) {
+            return HandleInitFailure(mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                                     aerr, out_ctx);
+          }
+          if (impl->staging_pool->c_slot_bytes > 0 &&
+              !NativeAllocBuffer(rt.get(), impl->staging_pool->c_slot_bytes,
+                                 &rt->bo_c[stg], &aerr)) {
+            return HandleInitFailure(mode, IREE_STATUS_RESOURCE_EXHAUSTED,
+                                     aerr, out_ctx);
+          }
+        }
+      }
+      impl->native_rt = std::move(rt);
     } else {
       auto rt = std::make_shared<XrtRuntime>();
       if (!rt->api.Load(&err)) {

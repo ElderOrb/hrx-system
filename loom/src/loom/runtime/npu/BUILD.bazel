@@ -20,7 +20,11 @@ loom_cc_library(
     deps = [
         "//build_tools/bazel:dl",
         "//build_tools/bazel:pthreads",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver/amd/registration",
     ],
 )
 
@@ -29,7 +33,11 @@ loom_cc_test(
     srcs = ["xdna_offload_test.cc"],
     deps = [
         ":xdna_offload",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/async/util:proactor_pool",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver/amd/registration",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
