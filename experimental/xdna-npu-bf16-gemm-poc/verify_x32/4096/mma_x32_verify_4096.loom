@@ -1,0 +1,985 @@
+aie2p.target<array> @array_target
+
+func.def inline @encode_tile(%value: vector<64xbf16>) -> (vector<72xi8>) {
+  %schema = encoding.define #encoding.operand<element_format=bfp16ebs8, payload_elements=64, payload_packing=target_fragment, payload_registers=18, rounding=flush_subnormal> : encoding<schema>
+  %encoded = vector.encode %value using %schema : vector<64xbf16>, encoding<schema> -> vector<72xi8>
+  func.return %encoded : vector<72xi8>
+}
+
+func.def inline @mma_encoded(%lhs_encoded: vector<72xi8>, %rhs_encoded: vector<72xi8>, %acc: vector<64xf32>) -> (vector<64xf32>) {
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %schema = encoding.define #encoding.operand<element_format=bfp16ebs8, payload_elements=64, payload_packing=target_fragment, payload_registers=18, rounding=flush_subnormal> : encoding<schema>
+  %lhs_fragment = vector.fragment<lhs> %lhs_encoded shape [%m, %k] using {schema = %schema : encoding<schema>} : vector<72xi8>
+  %rhs_fragment = vector.fragment<rhs> %rhs_encoded shape [%k, %n] using {schema = %schema : encoding<schema>} : vector<72xi8>
+  %init_fragment = vector.fragment<init> %acc shape [%m, %n] : vector<64xf32>
+  %product = vector.mma %lhs_fragment, %rhs_fragment, %init_fragment : vector<72xi8>, vector<72xi8>, vector<64xf32>
+  func.return %product : vector<64xf32>
+}
+
+func.def inline @ingress_a(%a: buffer, %a_ch: channel<tile<4096xbf16>>, %a_base: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %ct = index.constant 64 : index
+  %cstep = index.constant 128 : index
+  scf.for %kb = [%c0 to %ct step %c1] {
+    %a_kb = index.mul %kb, %cstep : index
+    %a_off_i = index.add %a_base, %a_kb : index
+    %a_off = index.cast %a_off_i : index to offset
+    %a_ext = buffer.view %a[%a_off] : buffer -> view<8x64x8xbf16, #encoding.layout.strided<strides=[8, 4096, 1]>>
+    %a_wr, %a_dst = channel.reserve %a_ch : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %a_cp = kernel.async.copy %a_ext to %a_dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<8x64x8xbf16, #encoding.layout.strided<strides=[8, 4096, 1]>> to view<4096xbf16> -> kernel.async.token
+    %a_g = kernel.async.group %a_cp : kernel.async.token -> kernel.async.group
+    kernel.async.wait %a_g {newer_groups = 0} : kernel.async.group
+    channel.publish %a_wr : write<tile<4096xbf16>>
+  }
+  func.return
+}
+
+func.def inline @ingress_w(%w: buffer, %w_ch: channel<tile<4096xbf16>>, %w_base: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %ct = index.constant 64 : index
+  %c8192 = index.constant 8192 : index
+  scf.for %kb = [%c0 to %ct step %c1] {
+    %w_kb = index.mul %kb, %c8192 : index
+    %w_off_i = index.add %w_base, %w_kb : index
+    %w_off = index.cast %w_off_i : index to offset
+    %w_ext = buffer.view %w[%w_off] : buffer -> view<4096xbf16>
+    %w_wr, %w_dst = channel.reserve %w_ch : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w_cp = kernel.async.copy %w_ext to %w_dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<4096xbf16> to view<4096xbf16> -> kernel.async.token
+    %w_g = kernel.async.group %w_cp : kernel.async.token -> kernel.async.group
+    kernel.async.wait %w_g {newer_groups = 0} : kernel.async.group
+    channel.publish %w_wr : write<tile<4096xbf16>>
+  }
+  func.return
+}
+
+func.def inline @fanout_a(%src: channel<tile<4096xbf16>>, %d0: channel<tile<4096xbf16>>, %d1: channel<tile<4096xbf16>>, %d2: channel<tile<4096xbf16>>, %d3: channel<tile<4096xbf16>>, %d4: channel<tile<4096xbf16>>, %d5: channel<tile<4096xbf16>>, %d6: channel<tile<4096xbf16>>, %d7: channel<tile<4096xbf16>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %ct = index.constant 64 : index
+  scf.for %i = [%c0 to %ct step %c1] {
+    %r, %v = channel.acquire %src : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    %o0, %o1, %o2, %o3, %o4, %o5, %o6, %o7 = channel.fanout %r : read<tile<4096xbf16>> -> (read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>)
+    %w0, %p0 = channel.reserve %d0 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w1, %p1 = channel.reserve %d1 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w2, %p2 = channel.reserve %d2 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w3, %p3 = channel.reserve %d3 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w4, %p4 = channel.reserve %d4 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w5, %p5 = channel.reserve %d5 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w6, %p6 = channel.reserve %d6 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w7, %p7 = channel.reserve %d7 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    channel.copy %o0 -> %w0 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o1 -> %w1 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o2 -> %w2 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o3 -> %w3 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o4 -> %w4 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o5 -> %w5 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o6 -> %w6 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o7 -> %w7 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+  }
+  func.return
+}
+
+func.def inline @fanout_w(%src: channel<tile<4096xbf16>>, %d0: channel<tile<4096xbf16>>, %d1: channel<tile<4096xbf16>>, %d2: channel<tile<4096xbf16>>, %d3: channel<tile<4096xbf16>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %ct = index.constant 64 : index
+  scf.for %i = [%c0 to %ct step %c1] {
+    %r, %v = channel.acquire %src : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    %o0, %o1, %o2, %o3 = channel.fanout %r : read<tile<4096xbf16>> -> (read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>, read<tile<4096xbf16>>)
+    %w0, %p0 = channel.reserve %d0 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w1, %p1 = channel.reserve %d1 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w2, %p2 = channel.reserve %d2 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    %w3, %p3 = channel.reserve %d3 : channel<tile<4096xbf16>> -> (write<tile<4096xbf16>>, view<4096xbf16>)
+    channel.copy %o0 -> %w0 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o1 -> %w1 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o2 -> %w2 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+    channel.copy %o3 -> %w3 : read<tile<4096xbf16>>, write<tile<4096xbf16>>
+  }
+  func.return
+}
+
+
+func.def inline @compute_odd(%a_ch: channel<tile<4096xbf16>>, %w_ch: channel<tile<4096xbf16>>, %c_view: view<4096xf32>, %o_ch: channel<tile<512xbf16>>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %c4096 = index.constant 4096 : index
+  %c8192 = index.constant 8192 : index
+  %ckb = index.constant 64 : index
+  %zero = vector.splatf 0.0 : vector<64xf32>
+  scf.for %chunk = [%c0 to %c64 step %c1] {
+    %zi = index.mul %chunk, %c64 : index
+    vector.store %zero, %c_view[%zi] : vector<64xf32>, view<4096xf32>
+  }
+  scf.for %kb = [%c0 to %ckb step %c1] {
+    %a_read, %a_values = channel.acquire %a_ch : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    %w_read, %w_values = channel.acquire %w_ch : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    scf.for %mi = [%c0 to %c8 step %c1] {
+      %mi512 = index.mul %mi, %c512 : index
+      %mi64 = index.mul %mi, %c64 : index
+      scf.for %nbg = [%c0 to %c4 step %c1] {
+        %ni0 = index.mul %nbg, %c2 : index
+        %ni1 = index.add %ni0, %c1 : index
+        %ni0_64 = index.mul %ni0, %c64 : index
+        %ni1_64 = index.mul %ni1, %c64 : index
+        %t0 = index.add %mi512, %ni0_64 : index
+        %t1 = index.add %mi512, %ni1_64 : index
+        %acc0_initial = vector.load %c_view[%t0] : view<4096xf32> -> vector<64xf32>
+        %acc1_initial = vector.load %c_view[%t1] : view<4096xf32> -> vector<64xf32>
+        %acc0_final, %acc1_final = scf.for %kt = [%c0 to %c8 step %c1](%acc0 = %acc0_initial : vector<64xf32>, %acc1 = %acc1_initial : vector<64xf32>) -> (vector<64xf32>, vector<64xf32>) unroll {
+          %abase = index.mul %kt, %c512 : index
+          %ai = index.add %abase, %mi64 : index
+          %bi0 = index.add %abase, %ni0_64 : index
+          %bi1 = index.add %abase, %ni1_64 : index
+          %a = vector.load %a_values[%ai] : view<4096xbf16> -> vector<64xbf16>
+          %b0 = vector.load %w_values[%bi0] : view<4096xbf16> -> vector<64xbf16>
+          %b1 = vector.load %w_values[%bi1] : view<4096xbf16> -> vector<64xbf16>
+          %ae = func.call @encode_tile(%a) : (vector<64xbf16>) -> (vector<72xi8>)
+          %b0e = func.call @encode_tile(%b0) : (vector<64xbf16>) -> (vector<72xi8>)
+          %b1e = func.call @encode_tile(%b1) : (vector<64xbf16>) -> (vector<72xi8>)
+          %n0 = func.call @mma_encoded(%ae, %b0e, %acc0) : (vector<72xi8>, vector<72xi8>, vector<64xf32>) -> (vector<64xf32>)
+          %n1 = func.call @mma_encoded(%ae, %b1e, %acc1) : (vector<72xi8>, vector<72xi8>, vector<64xf32>) -> (vector<64xf32>)
+          scf.yield %n0, %n1 : vector<64xf32>, vector<64xf32>
+        }
+        vector.store %acc0_final, %c_view[%t0] : vector<64xf32>, view<4096xf32>
+        vector.store %acc1_final, %c_view[%t1] : vector<64xf32>, view<4096xf32>
+      }
+    }
+    channel.release %w_read : read<tile<4096xbf16>>
+    channel.release %a_read : read<tile<4096xbf16>>
+  }
+  scf.for %mi = [%c0 to %c8 step %c1] {
+    %mi512 = index.mul %mi, %c512 : index
+    %o_write, %o_dest = channel.reserve %o_ch : channel<tile<512xbf16>> -> (write<tile<512xbf16>>, view<512xbf16>)
+    scf.for %ni = [%c0 to %c8 step %c1] {
+      %ni64 = index.mul %ni, %c64 : index
+      %src = index.add %mi512, %ni64 : index
+      %acc = vector.load %c_view[%src] : view<4096xf32> -> vector<64xf32>
+      %out_bf = vector.fptrunc %acc : vector<64xf32> to vector<64xbf16>
+      vector.store %out_bf, %o_dest[%ni64] : vector<64xbf16>, view<512xbf16>
+    }
+    channel.publish %o_write : write<tile<512xbf16>>
+  }
+  func.return
+}
+
+func.def inline @compute_even(%a_ch: channel<tile<4096xbf16>>, %w_ch: channel<tile<4096xbf16>>, %c_view: view<4096xf32>, %o_ch: channel<tile<512xbf16>>, %stage_ch: channel<tile<512xbf16>>, %odd_ch: channel<tile<512xbf16>>, %o_buf: buffer, %out_base: index, %odd_base: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %c4096 = index.constant 4096 : index
+  %c8192 = index.constant 8192 : index
+  %ckb = index.constant 64 : index
+  %zero = vector.splatf 0.0 : vector<64xf32>
+  scf.for %chunk = [%c0 to %c64 step %c1] {
+    %zi = index.mul %chunk, %c64 : index
+    vector.store %zero, %c_view[%zi] : vector<64xf32>, view<4096xf32>
+  }
+  scf.for %kb = [%c0 to %ckb step %c1] {
+    %a_read, %a_values = channel.acquire %a_ch : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    %w_read, %w_values = channel.acquire %w_ch : channel<tile<4096xbf16>> -> (read<tile<4096xbf16>>, view<4096xbf16>)
+    scf.for %mi = [%c0 to %c8 step %c1] {
+      %mi512 = index.mul %mi, %c512 : index
+      %mi64 = index.mul %mi, %c64 : index
+      scf.for %nbg = [%c0 to %c4 step %c1] {
+        %ni0 = index.mul %nbg, %c2 : index
+        %ni1 = index.add %ni0, %c1 : index
+        %ni0_64 = index.mul %ni0, %c64 : index
+        %ni1_64 = index.mul %ni1, %c64 : index
+        %t0 = index.add %mi512, %ni0_64 : index
+        %t1 = index.add %mi512, %ni1_64 : index
+        %acc0_initial = vector.load %c_view[%t0] : view<4096xf32> -> vector<64xf32>
+        %acc1_initial = vector.load %c_view[%t1] : view<4096xf32> -> vector<64xf32>
+        %acc0_final, %acc1_final = scf.for %kt = [%c0 to %c8 step %c1](%acc0 = %acc0_initial : vector<64xf32>, %acc1 = %acc1_initial : vector<64xf32>) -> (vector<64xf32>, vector<64xf32>) unroll {
+          %abase = index.mul %kt, %c512 : index
+          %ai = index.add %abase, %mi64 : index
+          %bi0 = index.add %abase, %ni0_64 : index
+          %bi1 = index.add %abase, %ni1_64 : index
+          %a = vector.load %a_values[%ai] : view<4096xbf16> -> vector<64xbf16>
+          %b0 = vector.load %w_values[%bi0] : view<4096xbf16> -> vector<64xbf16>
+          %b1 = vector.load %w_values[%bi1] : view<4096xbf16> -> vector<64xbf16>
+          %ae = func.call @encode_tile(%a) : (vector<64xbf16>) -> (vector<72xi8>)
+          %b0e = func.call @encode_tile(%b0) : (vector<64xbf16>) -> (vector<72xi8>)
+          %b1e = func.call @encode_tile(%b1) : (vector<64xbf16>) -> (vector<72xi8>)
+          %n0 = func.call @mma_encoded(%ae, %b0e, %acc0) : (vector<72xi8>, vector<72xi8>, vector<64xf32>) -> (vector<64xf32>)
+          %n1 = func.call @mma_encoded(%ae, %b1e, %acc1) : (vector<72xi8>, vector<72xi8>, vector<64xf32>) -> (vector<64xf32>)
+          scf.yield %n0, %n1 : vector<64xf32>, vector<64xf32>
+        }
+        vector.store %acc0_final, %c_view[%t0] : vector<64xf32>, view<4096xf32>
+        vector.store %acc1_final, %c_view[%t1] : vector<64xf32>, view<4096xf32>
+      }
+    }
+    channel.release %w_read : read<tile<4096xbf16>>
+    channel.release %a_read : read<tile<4096xbf16>>
+  }
+  scf.for %mi = [%c0 to %c8 step %c1] {
+    %mi512 = index.mul %mi, %c512 : index
+    %o_write, %o_dest = channel.reserve %o_ch : channel<tile<512xbf16>> -> (write<tile<512xbf16>>, view<512xbf16>)
+    scf.for %ni = [%c0 to %c8 step %c1] {
+      %ni64 = index.mul %ni, %c64 : index
+      %src = index.add %mi512, %ni64 : index
+      %acc = vector.load %c_view[%src] : view<4096xf32> -> vector<64xf32>
+      %out_bf = vector.fptrunc %acc : vector<64xf32> to vector<64xbf16>
+      vector.store %out_bf, %o_dest[%ni64] : vector<64xbf16>, view<512xbf16>
+    }
+    channel.publish %o_write : write<tile<512xbf16>>
+    %or, %ov = channel.acquire %odd_ch : channel<tile<512xbf16>> -> (read<tile<512xbf16>>, view<512xbf16>)
+    %sw, %sd = channel.reserve %stage_ch : channel<tile<512xbf16>> -> (write<tile<512xbf16>>, view<512xbf16>)
+    scf.for %ci = [%c0 to %c8 step %c1] {
+      %ci64 = index.mul %ci, %c64 : index
+      %cv = vector.load %ov[%ci64] : view<512xbf16> -> vector<64xbf16>
+      vector.store %cv, %sd[%ci64] : vector<64xbf16>, view<512xbf16>
+    }
+    channel.release %or : read<tile<512xbf16>>
+    channel.publish %sw : write<tile<512xbf16>>
+    %mi_b = index.mul %mi, %c8192 : index
+    %er, %ev = channel.acquire %o_ch : channel<tile<512xbf16>> -> (read<tile<512xbf16>>, view<512xbf16>)
+    %off_i = index.add %out_base, %mi_b : index
+    %off = index.cast %off_i : index to offset
+    %ext = buffer.view %o_buf[%off] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, 512, 1]>>
+    %cp = kernel.async.copy %ev to %ext {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, 512, 1]>> -> kernel.async.token
+    %g = kernel.async.group %cp : kernel.async.token -> kernel.async.group
+    kernel.async.wait %g {newer_groups = 0} : kernel.async.group
+    channel.release %er : read<tile<512xbf16>>
+    %sr, %sv = channel.acquire %stage_ch : channel<tile<512xbf16>> -> (read<tile<512xbf16>>, view<512xbf16>)
+    %off2_i = index.add %odd_base, %mi_b : index
+    %off2 = index.cast %off2_i : index to offset
+    %ext2 = buffer.view %o_buf[%off2] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, 512, 1]>>
+    %cp2 = kernel.async.copy %sv to %ext2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, 512, 1]>> -> kernel.async.token
+    %g2 = kernel.async.group %cp2 : kernel.async.token -> kernel.async.group
+    kernel.async.wait %g2 {newer_groups = 0} : kernel.async.group
+    channel.release %sr : read<tile<512xbf16>>
+  }
+  func.return
+}
+
+pipeline.def<kernel> public retain target(@array_target) @gemm_bf16_4096x512_c32() run(%a_arg: buffer, %w_arg: buffer, %c_arg: buffer) {
+  %au, %wu, %cu = buffer.assume.noalias %a_arg, %w_arg, %c_arg : buffer, buffer, buffer
+  %a, %w, %c = buffer.assume.alignment %au, %wu, %cu {minimum_alignment = 64} : buffer, buffer, buffer
+  %origin = index.constant 0 : offset
+  %ash_bytes = index.constant 32768 : offset
+  %wsh_bytes = index.constant 32768 : offset
+  %ab_bytes = index.constant 16384 : offset
+  %wb_bytes = index.constant 16384 : offset
+  %cb_bytes = index.constant 16384 : offset
+  %ob_bytes = index.constant 1024 : offset
+  %cap4 = index.constant 4 : index
+  %double = index.constant 2 : index
+  %single = index.constant 1 : index
+  %memcol_0 = pipeline.memory<workgroup>[0, 1] : pool
+  %memcol_1 = pipeline.memory<workgroup>[1, 1] : pool
+  %memcol_2 = pipeline.memory<workgroup>[2, 1] : pool
+  %memcol_3 = pipeline.memory<workgroup>[3, 1] : pool
+  %memcol_4 = pipeline.memory<workgroup>[4, 1] : pool
+  %memcol_5 = pipeline.memory<workgroup>[5, 1] : pool
+  %memcol_6 = pipeline.memory<workgroup>[6, 1] : pool
+  %memcol_7 = pipeline.memory<workgroup>[7, 1] : pool
+  %ws_sh_0 = buffer.alloca<workgroup> pool(%memcol_0) align(64) %wsh_bytes : buffer
+  %wv_sh_0 = buffer.view %ws_sh_0[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_0 = channel.bind<fifo> %wv_sh_0, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_1 = buffer.alloca<workgroup> pool(%memcol_1) align(64) %wsh_bytes : buffer
+  %wv_sh_1 = buffer.view %ws_sh_1[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_1 = channel.bind<fifo> %wv_sh_1, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_2 = buffer.alloca<workgroup> pool(%memcol_2) align(64) %wsh_bytes : buffer
+  %wv_sh_2 = buffer.view %ws_sh_2[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_2 = channel.bind<fifo> %wv_sh_2, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_3 = buffer.alloca<workgroup> pool(%memcol_3) align(64) %wsh_bytes : buffer
+  %wv_sh_3 = buffer.view %ws_sh_3[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_3 = channel.bind<fifo> %wv_sh_3, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_4 = buffer.alloca<workgroup> pool(%memcol_4) align(64) %wsh_bytes : buffer
+  %wv_sh_4 = buffer.view %ws_sh_4[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_4 = channel.bind<fifo> %wv_sh_4, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_5 = buffer.alloca<workgroup> pool(%memcol_5) align(64) %wsh_bytes : buffer
+  %wv_sh_5 = buffer.view %ws_sh_5[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_5 = channel.bind<fifo> %wv_sh_5, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_6 = buffer.alloca<workgroup> pool(%memcol_6) align(64) %wsh_bytes : buffer
+  %wv_sh_6 = buffer.view %ws_sh_6[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_6 = channel.bind<fifo> %wv_sh_6, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_sh_7 = buffer.alloca<workgroup> pool(%memcol_7) align(64) %wsh_bytes : buffer
+  %wv_sh_7 = buffer.view %ws_sh_7[%origin] : buffer -> view<4x4096xbf16>
+  %wc_sh_7 = channel.bind<fifo> %wv_sh_7, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %as_sh_0 = buffer.alloca<workgroup> pool(%memcol_0) align(64) %ash_bytes : buffer
+  %av_sh_0 = buffer.view %as_sh_0[%origin] : buffer -> view<4x4096xbf16>
+  %ac_sh_0 = channel.bind<fifo> %av_sh_0, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %as_sh_1 = buffer.alloca<workgroup> pool(%memcol_1) align(64) %ash_bytes : buffer
+  %av_sh_1 = buffer.view %as_sh_1[%origin] : buffer -> view<4x4096xbf16>
+  %ac_sh_1 = channel.bind<fifo> %av_sh_1, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %as_sh_2 = buffer.alloca<workgroup> pool(%memcol_2) align(64) %ash_bytes : buffer
+  %av_sh_2 = buffer.view %as_sh_2[%origin] : buffer -> view<4x4096xbf16>
+  %ac_sh_2 = channel.bind<fifo> %av_sh_2, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %as_sh_3 = buffer.alloca<workgroup> pool(%memcol_3) align(64) %ash_bytes : buffer
+  %av_sh_3 = buffer.view %as_sh_3[%origin] : buffer -> view<4x4096xbf16>
+  %ac_sh_3 = channel.bind<fifo> %av_sh_3, %cap4 : view<4x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %mem_0_2 = pipeline.memory<workgroup>[0, 2] : pool
+  %as_0_2 = buffer.alloca<workgroup> pool(%mem_0_2) align(64) %ab_bytes : buffer
+  %av_0_2 = buffer.view %as_0_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_0_2 = channel.bind<fifo> %av_0_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_0_2 = buffer.alloca<workgroup> pool(%mem_0_2) align(64) %wb_bytes : buffer
+  %wv_0_2 = buffer.view %ws_0_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_0_2 = channel.bind<fifo> %wv_0_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_0_2 = buffer.alloca<workgroup> pool(%mem_0_2) align(64) %cb_bytes : buffer
+  %cv_0_2 = buffer.view %cs_0_2[%origin] : buffer -> view<4096xf32>
+  %os_0_2 = buffer.alloca<workgroup> pool(%mem_0_2) align(64) %ob_bytes : buffer
+  %ov_0_2 = buffer.view %os_0_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_0_2 = channel.bind<fifo> %ov_0_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_0_2 = buffer.alloca<workgroup> pool(%mem_0_2) align(64) %ob_bytes : buffer
+  %sv_0_2 = buffer.view %ss_0_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_0_2 = channel.bind<fifo> %sv_0_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_0_3 = pipeline.memory<workgroup>[0, 3] : pool
+  %as_0_3 = buffer.alloca<workgroup> pool(%mem_0_3) align(64) %ab_bytes : buffer
+  %av_0_3 = buffer.view %as_0_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_0_3 = channel.bind<fifo> %av_0_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_0_3 = buffer.alloca<workgroup> pool(%mem_0_3) align(64) %wb_bytes : buffer
+  %wv_0_3 = buffer.view %ws_0_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_0_3 = channel.bind<fifo> %wv_0_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_0_3 = buffer.alloca<workgroup> pool(%mem_0_3) align(64) %cb_bytes : buffer
+  %cv_0_3 = buffer.view %cs_0_3[%origin] : buffer -> view<4096xf32>
+  %os_0_3 = buffer.alloca<workgroup> pool(%mem_0_3) align(64) %ob_bytes : buffer
+  %ov_0_3 = buffer.view %os_0_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_0_3 = channel.bind<fifo> %ov_0_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_0_4 = pipeline.memory<workgroup>[0, 4] : pool
+  %as_0_4 = buffer.alloca<workgroup> pool(%mem_0_4) align(64) %ab_bytes : buffer
+  %av_0_4 = buffer.view %as_0_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_0_4 = channel.bind<fifo> %av_0_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_0_4 = buffer.alloca<workgroup> pool(%mem_0_4) align(64) %wb_bytes : buffer
+  %wv_0_4 = buffer.view %ws_0_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_0_4 = channel.bind<fifo> %wv_0_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_0_4 = buffer.alloca<workgroup> pool(%mem_0_4) align(64) %cb_bytes : buffer
+  %cv_0_4 = buffer.view %cs_0_4[%origin] : buffer -> view<4096xf32>
+  %os_0_4 = buffer.alloca<workgroup> pool(%mem_0_4) align(64) %ob_bytes : buffer
+  %ov_0_4 = buffer.view %os_0_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_0_4 = channel.bind<fifo> %ov_0_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_0_4 = buffer.alloca<workgroup> pool(%mem_0_4) align(64) %ob_bytes : buffer
+  %sv_0_4 = buffer.view %ss_0_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_0_4 = channel.bind<fifo> %sv_0_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_0_5 = pipeline.memory<workgroup>[0, 5] : pool
+  %as_0_5 = buffer.alloca<workgroup> pool(%mem_0_5) align(64) %ab_bytes : buffer
+  %av_0_5 = buffer.view %as_0_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_0_5 = channel.bind<fifo> %av_0_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_0_5 = buffer.alloca<workgroup> pool(%mem_0_5) align(64) %wb_bytes : buffer
+  %wv_0_5 = buffer.view %ws_0_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_0_5 = channel.bind<fifo> %wv_0_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_0_5 = buffer.alloca<workgroup> pool(%mem_0_5) align(64) %cb_bytes : buffer
+  %cv_0_5 = buffer.view %cs_0_5[%origin] : buffer -> view<4096xf32>
+  %os_0_5 = buffer.alloca<workgroup> pool(%mem_0_5) align(64) %ob_bytes : buffer
+  %ov_0_5 = buffer.view %os_0_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_0_5 = channel.bind<fifo> %ov_0_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_1_2 = pipeline.memory<workgroup>[1, 2] : pool
+  %as_1_2 = buffer.alloca<workgroup> pool(%mem_1_2) align(64) %ab_bytes : buffer
+  %av_1_2 = buffer.view %as_1_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_1_2 = channel.bind<fifo> %av_1_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_1_2 = buffer.alloca<workgroup> pool(%mem_1_2) align(64) %wb_bytes : buffer
+  %wv_1_2 = buffer.view %ws_1_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_1_2 = channel.bind<fifo> %wv_1_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_1_2 = buffer.alloca<workgroup> pool(%mem_1_2) align(64) %cb_bytes : buffer
+  %cv_1_2 = buffer.view %cs_1_2[%origin] : buffer -> view<4096xf32>
+  %os_1_2 = buffer.alloca<workgroup> pool(%mem_1_2) align(64) %ob_bytes : buffer
+  %ov_1_2 = buffer.view %os_1_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_1_2 = channel.bind<fifo> %ov_1_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_1_2 = buffer.alloca<workgroup> pool(%mem_1_2) align(64) %ob_bytes : buffer
+  %sv_1_2 = buffer.view %ss_1_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_1_2 = channel.bind<fifo> %sv_1_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_1_3 = pipeline.memory<workgroup>[1, 3] : pool
+  %as_1_3 = buffer.alloca<workgroup> pool(%mem_1_3) align(64) %ab_bytes : buffer
+  %av_1_3 = buffer.view %as_1_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_1_3 = channel.bind<fifo> %av_1_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_1_3 = buffer.alloca<workgroup> pool(%mem_1_3) align(64) %wb_bytes : buffer
+  %wv_1_3 = buffer.view %ws_1_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_1_3 = channel.bind<fifo> %wv_1_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_1_3 = buffer.alloca<workgroup> pool(%mem_1_3) align(64) %cb_bytes : buffer
+  %cv_1_3 = buffer.view %cs_1_3[%origin] : buffer -> view<4096xf32>
+  %os_1_3 = buffer.alloca<workgroup> pool(%mem_1_3) align(64) %ob_bytes : buffer
+  %ov_1_3 = buffer.view %os_1_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_1_3 = channel.bind<fifo> %ov_1_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_1_4 = pipeline.memory<workgroup>[1, 4] : pool
+  %as_1_4 = buffer.alloca<workgroup> pool(%mem_1_4) align(64) %ab_bytes : buffer
+  %av_1_4 = buffer.view %as_1_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_1_4 = channel.bind<fifo> %av_1_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_1_4 = buffer.alloca<workgroup> pool(%mem_1_4) align(64) %wb_bytes : buffer
+  %wv_1_4 = buffer.view %ws_1_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_1_4 = channel.bind<fifo> %wv_1_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_1_4 = buffer.alloca<workgroup> pool(%mem_1_4) align(64) %cb_bytes : buffer
+  %cv_1_4 = buffer.view %cs_1_4[%origin] : buffer -> view<4096xf32>
+  %os_1_4 = buffer.alloca<workgroup> pool(%mem_1_4) align(64) %ob_bytes : buffer
+  %ov_1_4 = buffer.view %os_1_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_1_4 = channel.bind<fifo> %ov_1_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_1_4 = buffer.alloca<workgroup> pool(%mem_1_4) align(64) %ob_bytes : buffer
+  %sv_1_4 = buffer.view %ss_1_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_1_4 = channel.bind<fifo> %sv_1_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_1_5 = pipeline.memory<workgroup>[1, 5] : pool
+  %as_1_5 = buffer.alloca<workgroup> pool(%mem_1_5) align(64) %ab_bytes : buffer
+  %av_1_5 = buffer.view %as_1_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_1_5 = channel.bind<fifo> %av_1_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_1_5 = buffer.alloca<workgroup> pool(%mem_1_5) align(64) %wb_bytes : buffer
+  %wv_1_5 = buffer.view %ws_1_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_1_5 = channel.bind<fifo> %wv_1_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_1_5 = buffer.alloca<workgroup> pool(%mem_1_5) align(64) %cb_bytes : buffer
+  %cv_1_5 = buffer.view %cs_1_5[%origin] : buffer -> view<4096xf32>
+  %os_1_5 = buffer.alloca<workgroup> pool(%mem_1_5) align(64) %ob_bytes : buffer
+  %ov_1_5 = buffer.view %os_1_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_1_5 = channel.bind<fifo> %ov_1_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_2_2 = pipeline.memory<workgroup>[2, 2] : pool
+  %as_2_2 = buffer.alloca<workgroup> pool(%mem_2_2) align(64) %ab_bytes : buffer
+  %av_2_2 = buffer.view %as_2_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_2_2 = channel.bind<fifo> %av_2_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_2_2 = buffer.alloca<workgroup> pool(%mem_2_2) align(64) %wb_bytes : buffer
+  %wv_2_2 = buffer.view %ws_2_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_2_2 = channel.bind<fifo> %wv_2_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_2_2 = buffer.alloca<workgroup> pool(%mem_2_2) align(64) %cb_bytes : buffer
+  %cv_2_2 = buffer.view %cs_2_2[%origin] : buffer -> view<4096xf32>
+  %os_2_2 = buffer.alloca<workgroup> pool(%mem_2_2) align(64) %ob_bytes : buffer
+  %ov_2_2 = buffer.view %os_2_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_2_2 = channel.bind<fifo> %ov_2_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_2_2 = buffer.alloca<workgroup> pool(%mem_2_2) align(64) %ob_bytes : buffer
+  %sv_2_2 = buffer.view %ss_2_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_2_2 = channel.bind<fifo> %sv_2_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_2_3 = pipeline.memory<workgroup>[2, 3] : pool
+  %as_2_3 = buffer.alloca<workgroup> pool(%mem_2_3) align(64) %ab_bytes : buffer
+  %av_2_3 = buffer.view %as_2_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_2_3 = channel.bind<fifo> %av_2_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_2_3 = buffer.alloca<workgroup> pool(%mem_2_3) align(64) %wb_bytes : buffer
+  %wv_2_3 = buffer.view %ws_2_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_2_3 = channel.bind<fifo> %wv_2_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_2_3 = buffer.alloca<workgroup> pool(%mem_2_3) align(64) %cb_bytes : buffer
+  %cv_2_3 = buffer.view %cs_2_3[%origin] : buffer -> view<4096xf32>
+  %os_2_3 = buffer.alloca<workgroup> pool(%mem_2_3) align(64) %ob_bytes : buffer
+  %ov_2_3 = buffer.view %os_2_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_2_3 = channel.bind<fifo> %ov_2_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_2_4 = pipeline.memory<workgroup>[2, 4] : pool
+  %as_2_4 = buffer.alloca<workgroup> pool(%mem_2_4) align(64) %ab_bytes : buffer
+  %av_2_4 = buffer.view %as_2_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_2_4 = channel.bind<fifo> %av_2_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_2_4 = buffer.alloca<workgroup> pool(%mem_2_4) align(64) %wb_bytes : buffer
+  %wv_2_4 = buffer.view %ws_2_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_2_4 = channel.bind<fifo> %wv_2_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_2_4 = buffer.alloca<workgroup> pool(%mem_2_4) align(64) %cb_bytes : buffer
+  %cv_2_4 = buffer.view %cs_2_4[%origin] : buffer -> view<4096xf32>
+  %os_2_4 = buffer.alloca<workgroup> pool(%mem_2_4) align(64) %ob_bytes : buffer
+  %ov_2_4 = buffer.view %os_2_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_2_4 = channel.bind<fifo> %ov_2_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_2_4 = buffer.alloca<workgroup> pool(%mem_2_4) align(64) %ob_bytes : buffer
+  %sv_2_4 = buffer.view %ss_2_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_2_4 = channel.bind<fifo> %sv_2_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_2_5 = pipeline.memory<workgroup>[2, 5] : pool
+  %as_2_5 = buffer.alloca<workgroup> pool(%mem_2_5) align(64) %ab_bytes : buffer
+  %av_2_5 = buffer.view %as_2_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_2_5 = channel.bind<fifo> %av_2_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_2_5 = buffer.alloca<workgroup> pool(%mem_2_5) align(64) %wb_bytes : buffer
+  %wv_2_5 = buffer.view %ws_2_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_2_5 = channel.bind<fifo> %wv_2_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_2_5 = buffer.alloca<workgroup> pool(%mem_2_5) align(64) %cb_bytes : buffer
+  %cv_2_5 = buffer.view %cs_2_5[%origin] : buffer -> view<4096xf32>
+  %os_2_5 = buffer.alloca<workgroup> pool(%mem_2_5) align(64) %ob_bytes : buffer
+  %ov_2_5 = buffer.view %os_2_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_2_5 = channel.bind<fifo> %ov_2_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_3_2 = pipeline.memory<workgroup>[3, 2] : pool
+  %as_3_2 = buffer.alloca<workgroup> pool(%mem_3_2) align(64) %ab_bytes : buffer
+  %av_3_2 = buffer.view %as_3_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_3_2 = channel.bind<fifo> %av_3_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_3_2 = buffer.alloca<workgroup> pool(%mem_3_2) align(64) %wb_bytes : buffer
+  %wv_3_2 = buffer.view %ws_3_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_3_2 = channel.bind<fifo> %wv_3_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_3_2 = buffer.alloca<workgroup> pool(%mem_3_2) align(64) %cb_bytes : buffer
+  %cv_3_2 = buffer.view %cs_3_2[%origin] : buffer -> view<4096xf32>
+  %os_3_2 = buffer.alloca<workgroup> pool(%mem_3_2) align(64) %ob_bytes : buffer
+  %ov_3_2 = buffer.view %os_3_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_3_2 = channel.bind<fifo> %ov_3_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_3_2 = buffer.alloca<workgroup> pool(%mem_3_2) align(64) %ob_bytes : buffer
+  %sv_3_2 = buffer.view %ss_3_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_3_2 = channel.bind<fifo> %sv_3_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_3_3 = pipeline.memory<workgroup>[3, 3] : pool
+  %as_3_3 = buffer.alloca<workgroup> pool(%mem_3_3) align(64) %ab_bytes : buffer
+  %av_3_3 = buffer.view %as_3_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_3_3 = channel.bind<fifo> %av_3_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_3_3 = buffer.alloca<workgroup> pool(%mem_3_3) align(64) %wb_bytes : buffer
+  %wv_3_3 = buffer.view %ws_3_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_3_3 = channel.bind<fifo> %wv_3_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_3_3 = buffer.alloca<workgroup> pool(%mem_3_3) align(64) %cb_bytes : buffer
+  %cv_3_3 = buffer.view %cs_3_3[%origin] : buffer -> view<4096xf32>
+  %os_3_3 = buffer.alloca<workgroup> pool(%mem_3_3) align(64) %ob_bytes : buffer
+  %ov_3_3 = buffer.view %os_3_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_3_3 = channel.bind<fifo> %ov_3_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_3_4 = pipeline.memory<workgroup>[3, 4] : pool
+  %as_3_4 = buffer.alloca<workgroup> pool(%mem_3_4) align(64) %ab_bytes : buffer
+  %av_3_4 = buffer.view %as_3_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_3_4 = channel.bind<fifo> %av_3_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_3_4 = buffer.alloca<workgroup> pool(%mem_3_4) align(64) %wb_bytes : buffer
+  %wv_3_4 = buffer.view %ws_3_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_3_4 = channel.bind<fifo> %wv_3_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_3_4 = buffer.alloca<workgroup> pool(%mem_3_4) align(64) %cb_bytes : buffer
+  %cv_3_4 = buffer.view %cs_3_4[%origin] : buffer -> view<4096xf32>
+  %os_3_4 = buffer.alloca<workgroup> pool(%mem_3_4) align(64) %ob_bytes : buffer
+  %ov_3_4 = buffer.view %os_3_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_3_4 = channel.bind<fifo> %ov_3_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_3_4 = buffer.alloca<workgroup> pool(%mem_3_4) align(64) %ob_bytes : buffer
+  %sv_3_4 = buffer.view %ss_3_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_3_4 = channel.bind<fifo> %sv_3_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_3_5 = pipeline.memory<workgroup>[3, 5] : pool
+  %as_3_5 = buffer.alloca<workgroup> pool(%mem_3_5) align(64) %ab_bytes : buffer
+  %av_3_5 = buffer.view %as_3_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_3_5 = channel.bind<fifo> %av_3_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_3_5 = buffer.alloca<workgroup> pool(%mem_3_5) align(64) %wb_bytes : buffer
+  %wv_3_5 = buffer.view %ws_3_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_3_5 = channel.bind<fifo> %wv_3_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_3_5 = buffer.alloca<workgroup> pool(%mem_3_5) align(64) %cb_bytes : buffer
+  %cv_3_5 = buffer.view %cs_3_5[%origin] : buffer -> view<4096xf32>
+  %os_3_5 = buffer.alloca<workgroup> pool(%mem_3_5) align(64) %ob_bytes : buffer
+  %ov_3_5 = buffer.view %os_3_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_3_5 = channel.bind<fifo> %ov_3_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_4_2 = pipeline.memory<workgroup>[4, 2] : pool
+  %as_4_2 = buffer.alloca<workgroup> pool(%mem_4_2) align(64) %ab_bytes : buffer
+  %av_4_2 = buffer.view %as_4_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_4_2 = channel.bind<fifo> %av_4_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_4_2 = buffer.alloca<workgroup> pool(%mem_4_2) align(64) %wb_bytes : buffer
+  %wv_4_2 = buffer.view %ws_4_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_4_2 = channel.bind<fifo> %wv_4_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_4_2 = buffer.alloca<workgroup> pool(%mem_4_2) align(64) %cb_bytes : buffer
+  %cv_4_2 = buffer.view %cs_4_2[%origin] : buffer -> view<4096xf32>
+  %os_4_2 = buffer.alloca<workgroup> pool(%mem_4_2) align(64) %ob_bytes : buffer
+  %ov_4_2 = buffer.view %os_4_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_4_2 = channel.bind<fifo> %ov_4_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_4_2 = buffer.alloca<workgroup> pool(%mem_4_2) align(64) %ob_bytes : buffer
+  %sv_4_2 = buffer.view %ss_4_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_4_2 = channel.bind<fifo> %sv_4_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_4_3 = pipeline.memory<workgroup>[4, 3] : pool
+  %as_4_3 = buffer.alloca<workgroup> pool(%mem_4_3) align(64) %ab_bytes : buffer
+  %av_4_3 = buffer.view %as_4_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_4_3 = channel.bind<fifo> %av_4_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_4_3 = buffer.alloca<workgroup> pool(%mem_4_3) align(64) %wb_bytes : buffer
+  %wv_4_3 = buffer.view %ws_4_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_4_3 = channel.bind<fifo> %wv_4_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_4_3 = buffer.alloca<workgroup> pool(%mem_4_3) align(64) %cb_bytes : buffer
+  %cv_4_3 = buffer.view %cs_4_3[%origin] : buffer -> view<4096xf32>
+  %os_4_3 = buffer.alloca<workgroup> pool(%mem_4_3) align(64) %ob_bytes : buffer
+  %ov_4_3 = buffer.view %os_4_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_4_3 = channel.bind<fifo> %ov_4_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_4_4 = pipeline.memory<workgroup>[4, 4] : pool
+  %as_4_4 = buffer.alloca<workgroup> pool(%mem_4_4) align(64) %ab_bytes : buffer
+  %av_4_4 = buffer.view %as_4_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_4_4 = channel.bind<fifo> %av_4_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_4_4 = buffer.alloca<workgroup> pool(%mem_4_4) align(64) %wb_bytes : buffer
+  %wv_4_4 = buffer.view %ws_4_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_4_4 = channel.bind<fifo> %wv_4_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_4_4 = buffer.alloca<workgroup> pool(%mem_4_4) align(64) %cb_bytes : buffer
+  %cv_4_4 = buffer.view %cs_4_4[%origin] : buffer -> view<4096xf32>
+  %os_4_4 = buffer.alloca<workgroup> pool(%mem_4_4) align(64) %ob_bytes : buffer
+  %ov_4_4 = buffer.view %os_4_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_4_4 = channel.bind<fifo> %ov_4_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_4_4 = buffer.alloca<workgroup> pool(%mem_4_4) align(64) %ob_bytes : buffer
+  %sv_4_4 = buffer.view %ss_4_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_4_4 = channel.bind<fifo> %sv_4_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_4_5 = pipeline.memory<workgroup>[4, 5] : pool
+  %as_4_5 = buffer.alloca<workgroup> pool(%mem_4_5) align(64) %ab_bytes : buffer
+  %av_4_5 = buffer.view %as_4_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_4_5 = channel.bind<fifo> %av_4_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_4_5 = buffer.alloca<workgroup> pool(%mem_4_5) align(64) %wb_bytes : buffer
+  %wv_4_5 = buffer.view %ws_4_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_4_5 = channel.bind<fifo> %wv_4_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_4_5 = buffer.alloca<workgroup> pool(%mem_4_5) align(64) %cb_bytes : buffer
+  %cv_4_5 = buffer.view %cs_4_5[%origin] : buffer -> view<4096xf32>
+  %os_4_5 = buffer.alloca<workgroup> pool(%mem_4_5) align(64) %ob_bytes : buffer
+  %ov_4_5 = buffer.view %os_4_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_4_5 = channel.bind<fifo> %ov_4_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_5_2 = pipeline.memory<workgroup>[5, 2] : pool
+  %as_5_2 = buffer.alloca<workgroup> pool(%mem_5_2) align(64) %ab_bytes : buffer
+  %av_5_2 = buffer.view %as_5_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_5_2 = channel.bind<fifo> %av_5_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_5_2 = buffer.alloca<workgroup> pool(%mem_5_2) align(64) %wb_bytes : buffer
+  %wv_5_2 = buffer.view %ws_5_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_5_2 = channel.bind<fifo> %wv_5_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_5_2 = buffer.alloca<workgroup> pool(%mem_5_2) align(64) %cb_bytes : buffer
+  %cv_5_2 = buffer.view %cs_5_2[%origin] : buffer -> view<4096xf32>
+  %os_5_2 = buffer.alloca<workgroup> pool(%mem_5_2) align(64) %ob_bytes : buffer
+  %ov_5_2 = buffer.view %os_5_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_5_2 = channel.bind<fifo> %ov_5_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_5_2 = buffer.alloca<workgroup> pool(%mem_5_2) align(64) %ob_bytes : buffer
+  %sv_5_2 = buffer.view %ss_5_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_5_2 = channel.bind<fifo> %sv_5_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_5_3 = pipeline.memory<workgroup>[5, 3] : pool
+  %as_5_3 = buffer.alloca<workgroup> pool(%mem_5_3) align(64) %ab_bytes : buffer
+  %av_5_3 = buffer.view %as_5_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_5_3 = channel.bind<fifo> %av_5_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_5_3 = buffer.alloca<workgroup> pool(%mem_5_3) align(64) %wb_bytes : buffer
+  %wv_5_3 = buffer.view %ws_5_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_5_3 = channel.bind<fifo> %wv_5_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_5_3 = buffer.alloca<workgroup> pool(%mem_5_3) align(64) %cb_bytes : buffer
+  %cv_5_3 = buffer.view %cs_5_3[%origin] : buffer -> view<4096xf32>
+  %os_5_3 = buffer.alloca<workgroup> pool(%mem_5_3) align(64) %ob_bytes : buffer
+  %ov_5_3 = buffer.view %os_5_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_5_3 = channel.bind<fifo> %ov_5_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_5_4 = pipeline.memory<workgroup>[5, 4] : pool
+  %as_5_4 = buffer.alloca<workgroup> pool(%mem_5_4) align(64) %ab_bytes : buffer
+  %av_5_4 = buffer.view %as_5_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_5_4 = channel.bind<fifo> %av_5_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_5_4 = buffer.alloca<workgroup> pool(%mem_5_4) align(64) %wb_bytes : buffer
+  %wv_5_4 = buffer.view %ws_5_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_5_4 = channel.bind<fifo> %wv_5_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_5_4 = buffer.alloca<workgroup> pool(%mem_5_4) align(64) %cb_bytes : buffer
+  %cv_5_4 = buffer.view %cs_5_4[%origin] : buffer -> view<4096xf32>
+  %os_5_4 = buffer.alloca<workgroup> pool(%mem_5_4) align(64) %ob_bytes : buffer
+  %ov_5_4 = buffer.view %os_5_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_5_4 = channel.bind<fifo> %ov_5_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_5_4 = buffer.alloca<workgroup> pool(%mem_5_4) align(64) %ob_bytes : buffer
+  %sv_5_4 = buffer.view %ss_5_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_5_4 = channel.bind<fifo> %sv_5_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_5_5 = pipeline.memory<workgroup>[5, 5] : pool
+  %as_5_5 = buffer.alloca<workgroup> pool(%mem_5_5) align(64) %ab_bytes : buffer
+  %av_5_5 = buffer.view %as_5_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_5_5 = channel.bind<fifo> %av_5_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_5_5 = buffer.alloca<workgroup> pool(%mem_5_5) align(64) %wb_bytes : buffer
+  %wv_5_5 = buffer.view %ws_5_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_5_5 = channel.bind<fifo> %wv_5_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_5_5 = buffer.alloca<workgroup> pool(%mem_5_5) align(64) %cb_bytes : buffer
+  %cv_5_5 = buffer.view %cs_5_5[%origin] : buffer -> view<4096xf32>
+  %os_5_5 = buffer.alloca<workgroup> pool(%mem_5_5) align(64) %ob_bytes : buffer
+  %ov_5_5 = buffer.view %os_5_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_5_5 = channel.bind<fifo> %ov_5_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_6_2 = pipeline.memory<workgroup>[6, 2] : pool
+  %as_6_2 = buffer.alloca<workgroup> pool(%mem_6_2) align(64) %ab_bytes : buffer
+  %av_6_2 = buffer.view %as_6_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_6_2 = channel.bind<fifo> %av_6_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_6_2 = buffer.alloca<workgroup> pool(%mem_6_2) align(64) %wb_bytes : buffer
+  %wv_6_2 = buffer.view %ws_6_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_6_2 = channel.bind<fifo> %wv_6_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_6_2 = buffer.alloca<workgroup> pool(%mem_6_2) align(64) %cb_bytes : buffer
+  %cv_6_2 = buffer.view %cs_6_2[%origin] : buffer -> view<4096xf32>
+  %os_6_2 = buffer.alloca<workgroup> pool(%mem_6_2) align(64) %ob_bytes : buffer
+  %ov_6_2 = buffer.view %os_6_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_6_2 = channel.bind<fifo> %ov_6_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_6_2 = buffer.alloca<workgroup> pool(%mem_6_2) align(64) %ob_bytes : buffer
+  %sv_6_2 = buffer.view %ss_6_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_6_2 = channel.bind<fifo> %sv_6_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_6_3 = pipeline.memory<workgroup>[6, 3] : pool
+  %as_6_3 = buffer.alloca<workgroup> pool(%mem_6_3) align(64) %ab_bytes : buffer
+  %av_6_3 = buffer.view %as_6_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_6_3 = channel.bind<fifo> %av_6_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_6_3 = buffer.alloca<workgroup> pool(%mem_6_3) align(64) %wb_bytes : buffer
+  %wv_6_3 = buffer.view %ws_6_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_6_3 = channel.bind<fifo> %wv_6_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_6_3 = buffer.alloca<workgroup> pool(%mem_6_3) align(64) %cb_bytes : buffer
+  %cv_6_3 = buffer.view %cs_6_3[%origin] : buffer -> view<4096xf32>
+  %os_6_3 = buffer.alloca<workgroup> pool(%mem_6_3) align(64) %ob_bytes : buffer
+  %ov_6_3 = buffer.view %os_6_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_6_3 = channel.bind<fifo> %ov_6_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_6_4 = pipeline.memory<workgroup>[6, 4] : pool
+  %as_6_4 = buffer.alloca<workgroup> pool(%mem_6_4) align(64) %ab_bytes : buffer
+  %av_6_4 = buffer.view %as_6_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_6_4 = channel.bind<fifo> %av_6_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_6_4 = buffer.alloca<workgroup> pool(%mem_6_4) align(64) %wb_bytes : buffer
+  %wv_6_4 = buffer.view %ws_6_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_6_4 = channel.bind<fifo> %wv_6_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_6_4 = buffer.alloca<workgroup> pool(%mem_6_4) align(64) %cb_bytes : buffer
+  %cv_6_4 = buffer.view %cs_6_4[%origin] : buffer -> view<4096xf32>
+  %os_6_4 = buffer.alloca<workgroup> pool(%mem_6_4) align(64) %ob_bytes : buffer
+  %ov_6_4 = buffer.view %os_6_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_6_4 = channel.bind<fifo> %ov_6_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_6_4 = buffer.alloca<workgroup> pool(%mem_6_4) align(64) %ob_bytes : buffer
+  %sv_6_4 = buffer.view %ss_6_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_6_4 = channel.bind<fifo> %sv_6_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_6_5 = pipeline.memory<workgroup>[6, 5] : pool
+  %as_6_5 = buffer.alloca<workgroup> pool(%mem_6_5) align(64) %ab_bytes : buffer
+  %av_6_5 = buffer.view %as_6_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_6_5 = channel.bind<fifo> %av_6_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_6_5 = buffer.alloca<workgroup> pool(%mem_6_5) align(64) %wb_bytes : buffer
+  %wv_6_5 = buffer.view %ws_6_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_6_5 = channel.bind<fifo> %wv_6_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_6_5 = buffer.alloca<workgroup> pool(%mem_6_5) align(64) %cb_bytes : buffer
+  %cv_6_5 = buffer.view %cs_6_5[%origin] : buffer -> view<4096xf32>
+  %os_6_5 = buffer.alloca<workgroup> pool(%mem_6_5) align(64) %ob_bytes : buffer
+  %ov_6_5 = buffer.view %os_6_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_6_5 = channel.bind<fifo> %ov_6_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_7_2 = pipeline.memory<workgroup>[7, 2] : pool
+  %as_7_2 = buffer.alloca<workgroup> pool(%mem_7_2) align(64) %ab_bytes : buffer
+  %av_7_2 = buffer.view %as_7_2[%origin] : buffer -> view<2x4096xbf16>
+  %ac_7_2 = channel.bind<fifo> %av_7_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_7_2 = buffer.alloca<workgroup> pool(%mem_7_2) align(64) %wb_bytes : buffer
+  %wv_7_2 = buffer.view %ws_7_2[%origin] : buffer -> view<2x4096xbf16>
+  %wc_7_2 = channel.bind<fifo> %wv_7_2, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_7_2 = buffer.alloca<workgroup> pool(%mem_7_2) align(64) %cb_bytes : buffer
+  %cv_7_2 = buffer.view %cs_7_2[%origin] : buffer -> view<4096xf32>
+  %os_7_2 = buffer.alloca<workgroup> pool(%mem_7_2) align(64) %ob_bytes : buffer
+  %ov_7_2 = buffer.view %os_7_2[%origin] : buffer -> view<1x512xbf16>
+  %oc_7_2 = channel.bind<fifo> %ov_7_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_7_2 = buffer.alloca<workgroup> pool(%mem_7_2) align(64) %ob_bytes : buffer
+  %sv_7_2 = buffer.view %ss_7_2[%origin] : buffer -> view<1x512xbf16>
+  %sc_7_2 = channel.bind<fifo> %sv_7_2, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_7_3 = pipeline.memory<workgroup>[7, 3] : pool
+  %as_7_3 = buffer.alloca<workgroup> pool(%mem_7_3) align(64) %ab_bytes : buffer
+  %av_7_3 = buffer.view %as_7_3[%origin] : buffer -> view<2x4096xbf16>
+  %ac_7_3 = channel.bind<fifo> %av_7_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_7_3 = buffer.alloca<workgroup> pool(%mem_7_3) align(64) %wb_bytes : buffer
+  %wv_7_3 = buffer.view %ws_7_3[%origin] : buffer -> view<2x4096xbf16>
+  %wc_7_3 = channel.bind<fifo> %wv_7_3, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_7_3 = buffer.alloca<workgroup> pool(%mem_7_3) align(64) %cb_bytes : buffer
+  %cv_7_3 = buffer.view %cs_7_3[%origin] : buffer -> view<4096xf32>
+  %os_7_3 = buffer.alloca<workgroup> pool(%mem_7_3) align(64) %ob_bytes : buffer
+  %ov_7_3 = buffer.view %os_7_3[%origin] : buffer -> view<1x512xbf16>
+  %oc_7_3 = channel.bind<fifo> %ov_7_3, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_7_4 = pipeline.memory<workgroup>[7, 4] : pool
+  %as_7_4 = buffer.alloca<workgroup> pool(%mem_7_4) align(64) %ab_bytes : buffer
+  %av_7_4 = buffer.view %as_7_4[%origin] : buffer -> view<2x4096xbf16>
+  %ac_7_4 = channel.bind<fifo> %av_7_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_7_4 = buffer.alloca<workgroup> pool(%mem_7_4) align(64) %wb_bytes : buffer
+  %wv_7_4 = buffer.view %ws_7_4[%origin] : buffer -> view<2x4096xbf16>
+  %wc_7_4 = channel.bind<fifo> %wv_7_4, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_7_4 = buffer.alloca<workgroup> pool(%mem_7_4) align(64) %cb_bytes : buffer
+  %cv_7_4 = buffer.view %cs_7_4[%origin] : buffer -> view<4096xf32>
+  %os_7_4 = buffer.alloca<workgroup> pool(%mem_7_4) align(64) %ob_bytes : buffer
+  %ov_7_4 = buffer.view %os_7_4[%origin] : buffer -> view<1x512xbf16>
+  %oc_7_4 = channel.bind<fifo> %ov_7_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ss_7_4 = buffer.alloca<workgroup> pool(%mem_7_4) align(64) %ob_bytes : buffer
+  %sv_7_4 = buffer.view %ss_7_4[%origin] : buffer -> view<1x512xbf16>
+  %sc_7_4 = channel.bind<fifo> %sv_7_4, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %mem_7_5 = pipeline.memory<workgroup>[7, 5] : pool
+  %as_7_5 = buffer.alloca<workgroup> pool(%mem_7_5) align(64) %ab_bytes : buffer
+  %av_7_5 = buffer.view %as_7_5[%origin] : buffer -> view<2x4096xbf16>
+  %ac_7_5 = channel.bind<fifo> %av_7_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %ws_7_5 = buffer.alloca<workgroup> pool(%mem_7_5) align(64) %wb_bytes : buffer
+  %wv_7_5 = buffer.view %ws_7_5[%origin] : buffer -> view<2x4096xbf16>
+  %wc_7_5 = channel.bind<fifo> %wv_7_5, %double : view<2x4096xbf16>, index -> channel<tile<4096xbf16>>
+  %cs_7_5 = buffer.alloca<workgroup> pool(%mem_7_5) align(64) %cb_bytes : buffer
+  %cv_7_5 = buffer.view %cs_7_5[%origin] : buffer -> view<4096xf32>
+  %os_7_5 = buffer.alloca<workgroup> pool(%mem_7_5) align(64) %ob_bytes : buffer
+  %ov_7_5 = buffer.view %os_7_5[%origin] : buffer -> view<1x512xbf16>
+  %oc_7_5 = channel.bind<fifo> %ov_7_5, %single : view<1x512xbf16>, index -> channel<tile<512xbf16>>
+  %ab_sh_0 = index.constant 0 : index
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @ingress_a(%a, %ac_sh_0, %ab_sh_0) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @fanout_a(%ac_sh_0, %ac_0_2, %ac_1_2, %ac_2_2, %ac_3_2, %ac_4_2, %ac_5_2, %ac_6_2, %ac_7_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %ab_sh_1 = index.constant 524288 : index
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    func.call @ingress_a(%a, %ac_sh_1, %ab_sh_1) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    func.call @fanout_a(%ac_sh_1, %ac_0_3, %ac_1_3, %ac_2_3, %ac_3_3, %ac_4_3, %ac_5_3, %ac_6_3, %ac_7_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %ab_sh_2 = index.constant 1048576 : index
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    func.call @ingress_a(%a, %ac_sh_2, %ab_sh_2) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    func.call @fanout_a(%ac_sh_2, %ac_0_4, %ac_1_4, %ac_2_4, %ac_3_4, %ac_4_4, %ac_5_4, %ac_6_4, %ac_7_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %ab_sh_3 = index.constant 1572864 : index
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    func.call @ingress_a(%a, %ac_sh_3, %ab_sh_3) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    func.call @fanout_a(%ac_sh_3, %ac_0_5, %ac_1_5, %ac_2_5, %ac_3_5, %ac_4_5, %ac_5_5, %ac_6_5, %ac_7_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_0 = index.constant 0 : index
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_0, %wb_sh_0) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_0, %wc_0_2, %wc_0_3, %wc_0_4, %wc_0_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_1 = index.constant 524288 : index
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_1, %wb_sh_1) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_1, %wc_1_2, %wc_1_3, %wc_1_4, %wc_1_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_2 = index.constant 1048576 : index
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_2, %wb_sh_2) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_2, %wc_2_2, %wc_2_3, %wc_2_4, %wc_2_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_3 = index.constant 1572864 : index
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_3, %wb_sh_3) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_3, %wc_3_2, %wc_3_3, %wc_3_4, %wc_3_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_4 = index.constant 2097152 : index
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_4, %wb_sh_4) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_4, %wc_4_2, %wc_4_3, %wc_4_4, %wc_4_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_5 = index.constant 2621440 : index
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_5, %wb_sh_5) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_5, %wc_5_2, %wc_5_3, %wc_5_4, %wc_5_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_6 = index.constant 3145728 : index
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_6, %wb_sh_6) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_6, %wc_6_2, %wc_6_3, %wc_6_4, %wc_6_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %wb_sh_7 = index.constant 3670016 : index
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    func.call @ingress_w(%w, %wc_sh_7, %wb_sh_7) : (buffer, channel<tile<4096xbf16>>, index)
+  }
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    func.call @fanout_w(%wc_sh_7, %wc_7_2, %wc_7_3, %wc_7_4, %wc_7_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, channel<tile<4096xbf16>>)
+  }
+  %ob_0_2 = index.constant 0 : index
+  %obp_0_2 = index.constant 65536 : index
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_0_2, %wc_0_2, %cv_0_2, %oc_0_2, %sc_0_2, %oc_0_3, %c, %ob_0_2, %obp_0_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_0_3, %wc_0_3, %cv_0_3, %oc_0_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_0_4 = index.constant 131072 : index
+  %obp_0_4 = index.constant 196608 : index
+  pipeline.strand workers([0, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_0_4, %wc_0_4, %cv_0_4, %oc_0_4, %sc_0_4, %oc_0_5, %c, %ob_0_4, %obp_0_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([0, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_0_5, %wc_0_5, %cv_0_5, %oc_0_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_1_2 = index.constant 128 : index
+  %obp_1_2 = index.constant 65664 : index
+  pipeline.strand workers([1, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_1_2, %wc_1_2, %cv_1_2, %oc_1_2, %sc_1_2, %oc_1_3, %c, %ob_1_2, %obp_1_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([1, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_1_3, %wc_1_3, %cv_1_3, %oc_1_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_1_4 = index.constant 131200 : index
+  %obp_1_4 = index.constant 196736 : index
+  pipeline.strand workers([1, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_1_4, %wc_1_4, %cv_1_4, %oc_1_4, %sc_1_4, %oc_1_5, %c, %ob_1_4, %obp_1_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([1, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_1_5, %wc_1_5, %cv_1_5, %oc_1_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_2_2 = index.constant 256 : index
+  %obp_2_2 = index.constant 65792 : index
+  pipeline.strand workers([2, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_2_2, %wc_2_2, %cv_2_2, %oc_2_2, %sc_2_2, %oc_2_3, %c, %ob_2_2, %obp_2_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([2, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_2_3, %wc_2_3, %cv_2_3, %oc_2_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_2_4 = index.constant 131328 : index
+  %obp_2_4 = index.constant 196864 : index
+  pipeline.strand workers([2, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_2_4, %wc_2_4, %cv_2_4, %oc_2_4, %sc_2_4, %oc_2_5, %c, %ob_2_4, %obp_2_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([2, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_2_5, %wc_2_5, %cv_2_5, %oc_2_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_3_2 = index.constant 384 : index
+  %obp_3_2 = index.constant 65920 : index
+  pipeline.strand workers([3, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_3_2, %wc_3_2, %cv_3_2, %oc_3_2, %sc_3_2, %oc_3_3, %c, %ob_3_2, %obp_3_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([3, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_3_3, %wc_3_3, %cv_3_3, %oc_3_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_3_4 = index.constant 131456 : index
+  %obp_3_4 = index.constant 196992 : index
+  pipeline.strand workers([3, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_3_4, %wc_3_4, %cv_3_4, %oc_3_4, %sc_3_4, %oc_3_5, %c, %ob_3_4, %obp_3_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([3, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_3_5, %wc_3_5, %cv_3_5, %oc_3_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_4_2 = index.constant 512 : index
+  %obp_4_2 = index.constant 66048 : index
+  pipeline.strand workers([4, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_4_2, %wc_4_2, %cv_4_2, %oc_4_2, %sc_4_2, %oc_4_3, %c, %ob_4_2, %obp_4_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([4, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_4_3, %wc_4_3, %cv_4_3, %oc_4_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_4_4 = index.constant 131584 : index
+  %obp_4_4 = index.constant 197120 : index
+  pipeline.strand workers([4, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_4_4, %wc_4_4, %cv_4_4, %oc_4_4, %sc_4_4, %oc_4_5, %c, %ob_4_4, %obp_4_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([4, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_4_5, %wc_4_5, %cv_4_5, %oc_4_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_5_2 = index.constant 640 : index
+  %obp_5_2 = index.constant 66176 : index
+  pipeline.strand workers([5, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_5_2, %wc_5_2, %cv_5_2, %oc_5_2, %sc_5_2, %oc_5_3, %c, %ob_5_2, %obp_5_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([5, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_5_3, %wc_5_3, %cv_5_3, %oc_5_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_5_4 = index.constant 131712 : index
+  %obp_5_4 = index.constant 197248 : index
+  pipeline.strand workers([5, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_5_4, %wc_5_4, %cv_5_4, %oc_5_4, %sc_5_4, %oc_5_5, %c, %ob_5_4, %obp_5_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([5, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_5_5, %wc_5_5, %cv_5_5, %oc_5_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_6_2 = index.constant 768 : index
+  %obp_6_2 = index.constant 66304 : index
+  pipeline.strand workers([6, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_6_2, %wc_6_2, %cv_6_2, %oc_6_2, %sc_6_2, %oc_6_3, %c, %ob_6_2, %obp_6_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([6, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_6_3, %wc_6_3, %cv_6_3, %oc_6_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_6_4 = index.constant 131840 : index
+  %obp_6_4 = index.constant 197376 : index
+  pipeline.strand workers([6, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_6_4, %wc_6_4, %cv_6_4, %oc_6_4, %sc_6_4, %oc_6_5, %c, %ob_6_4, %obp_6_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([6, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_6_5, %wc_6_5, %cv_6_5, %oc_6_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_7_2 = index.constant 896 : index
+  %obp_7_2 = index.constant 66432 : index
+  pipeline.strand workers([7, 2], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_7_2, %wc_7_2, %cv_7_2, %oc_7_2, %sc_7_2, %oc_7_3, %c, %ob_7_2, %obp_7_2) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([7, 3], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_7_3, %wc_7_3, %cv_7_3, %oc_7_3) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+  %ob_7_4 = index.constant 131968 : index
+  %obp_7_4 = index.constant 197504 : index
+  pipeline.strand workers([7, 4], [1, 1], [1, 1]) {
+    func.call @compute_even(%ac_7_4, %wc_7_4, %cv_7_4, %oc_7_4, %sc_7_4, %oc_7_5, %c, %ob_7_4, %obp_7_4) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, channel<tile<512xbf16>>, buffer, index, index)
+  }
+  pipeline.strand workers([7, 5], [1, 1], [1, 1]) {
+    func.call @compute_odd(%ac_7_5, %wc_7_5, %cv_7_5, %oc_7_5) : (channel<tile<4096xbf16>>, channel<tile<4096xbf16>>, view<4096xf32>, channel<tile<512xbf16>>)
+  }
+}
+
+check.case public @gemm_bf16_4096x512_c32_case {
+  %a_bits = check.file.read.npy path("a_bits.npy") : tensor<256x4096xi16>
+  %b_bits = check.file.read.npy path("b_packed_bits.npy") : tensor<2097152xi16>
+  %a = check.tensor.view %a_bits offset(0) : tensor<256x4096xi16> -> tensor<256x4096xbf16>
+  %w = check.tensor.view %b_bits offset(0) : tensor<2097152xi16> -> tensor<2097152xbf16>
+  %c = check.generate.fill value(-1.0) : tensor<256x512xbf16>
+  kernel.launch @gemm_bf16_4096x512_c32(%a, %w, %c) : (tensor<256x4096xbf16>, tensor<2097152xbf16>, tensor<256x512xbf16>)
+  %expected = check.file.read.npy path("expected.npy") : tensor<256x512xf32>
+  check.expect.approximate actual(%c) expected(%expected) atol(1.0) rtol(0.03) nan(same) : tensor<256x512xbf16>, tensor<256x512xf32>
+  check.return
+}
+
+check.benchmark<@gemm_bf16_4096x512_c32_case> @gemm_bf16_4096x512_c32_bench
