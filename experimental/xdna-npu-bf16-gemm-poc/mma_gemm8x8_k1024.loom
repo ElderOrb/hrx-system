@@ -1,0 +1,97 @@
+aie2p.target<array> @array_target
+
+// Accumulate one native AIE2P 8x8x8 BFP16EBS8 matrix multiply into a 64-lane F32 accumulator.
+func.def inline @mma_accumulate(%lhs_value: vector<64xbf16>, %rhs_value: vector<64xbf16>, %acc: vector<64xf32>) -> (vector<64xf32>) {
+  %m = index.constant 8 : index
+  %n = index.constant 8 : index
+  %k = index.constant 8 : index
+  %schema = encoding.define #encoding.operand<element_format=bfp16ebs8, payload_elements=64, payload_packing=target_fragment, payload_registers=18, rounding=flush_subnormal> : encoding<schema>
+  %lhs_encoded = vector.encode %lhs_value using %schema : vector<64xbf16>, encoding<schema> -> vector<72xi8>
+  %rhs_encoded = vector.encode %rhs_value using %schema : vector<64xbf16>, encoding<schema> -> vector<72xi8>
+  %lhs_fragment = vector.fragment<lhs> %lhs_encoded shape [%m, %k] using {schema = %schema : encoding<schema>} : vector<72xi8>
+  %rhs_fragment = vector.fragment<rhs> %rhs_encoded shape [%k, %n] using {schema = %schema : encoding<schema>} : vector<72xi8>
+  %init_fragment = vector.fragment<init> %acc shape [%m, %n] : vector<64xf32>
+  %product = vector.mma %lhs_fragment, %rhs_fragment, %init_fragment : vector<72xi8>, vector<72xi8>, vector<64xf32>
+  func.return %product : vector<64xf32>
+}
+
+// C[8,8] = A[8,1024] @ B[1024,8]
+pipeline.def<kernel> public retain target(@array_target) @mma_gemm8x8_k1024() run(%lhs: buffer, %rhs: buffer, %output: buffer) {
+  %lhs_aligned, %rhs_aligned, %output_aligned = buffer.assume.alignment %lhs, %rhs, %output {minimum_alignment = 64} : buffer, buffer, buffer
+  %memory = pipeline.memory<workgroup>[0, 3] : pool
+  %origin = index.constant 0 : offset
+  %lhs_bytes = index.constant 256 : offset
+  %out_bytes = index.constant 256 : offset
+  %capacity = index.constant 2 : index
+  %single = index.constant 1 : index
+  %lhs_storage = buffer.alloca<workgroup> pool(%memory) align(64) %lhs_bytes : buffer
+  %lhs_slots = buffer.view %lhs_storage[%origin] : buffer -> view<2x64xbf16>
+  %lhs_records = channel.bind<fifo> %lhs_slots, %capacity : view<2x64xbf16>, index -> channel<tile<64xbf16>>
+  %rhs_storage = buffer.alloca<workgroup> pool(%memory) align(64) %lhs_bytes : buffer
+  %rhs_slots = buffer.view %rhs_storage[%origin] : buffer -> view<2x64xbf16>
+  %rhs_records = channel.bind<fifo> %rhs_slots, %capacity : view<2x64xbf16>, index -> channel<tile<64xbf16>>
+  %output_storage = buffer.alloca<workgroup> pool(%memory) align(64) %out_bytes : buffer
+  %output_slots = buffer.view %output_storage[%origin] : buffer -> view<1x64xf32>
+  %output_records = channel.bind<fifo> %output_slots, %single : view<1x64xf32>, index -> channel<tile<64xf32>>
+  %begin = index.constant 0 : index
+  %end = index.constant 128 : index
+  %step = index.constant 1 : index
+  %lhs_step_bytes = index.constant 16 : index
+  %rhs_step_bytes = index.constant 128 : index
+
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    scf.for %kt = [%begin to %end step %step] {
+      %lhs_byte_index = index.mul %kt, %lhs_step_bytes : index
+      %lhs_offset = index.cast %lhs_byte_index : index to offset
+      %lhs_external = buffer.view %lhs_aligned[%lhs_offset] : buffer -> view<8x8xbf16, #encoding.layout.strided<strides=[1024, 1]>>
+      %lhs_write, %lhs_destination = channel.reserve %lhs_records : channel<tile<64xbf16>> -> (write<tile<64xbf16>>, view<64xbf16>)
+      %lhs_ingress = kernel.async.copy %lhs_external to %lhs_destination {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<8x8xbf16, #encoding.layout.strided<strides=[1024, 1]>> to view<64xbf16> -> kernel.async.token
+      %lhs_incoming = kernel.async.group %lhs_ingress : kernel.async.token -> kernel.async.group
+      kernel.async.wait %lhs_incoming {newer_groups = 0} : kernel.async.group
+      channel.publish %lhs_write : write<tile<64xbf16>>
+      %rhs_byte_index = index.mul %kt, %rhs_step_bytes : index
+      %rhs_offset = index.cast %rhs_byte_index : index to offset
+      %rhs_external = buffer.view %rhs_aligned[%rhs_offset] : buffer -> view<64xbf16>
+      %rhs_write, %rhs_destination = channel.reserve %rhs_records : channel<tile<64xbf16>> -> (write<tile<64xbf16>>, view<64xbf16>)
+      %rhs_ingress = kernel.async.copy %rhs_external to %rhs_destination {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<64xbf16> to view<64xbf16> -> kernel.async.token
+      %rhs_incoming = kernel.async.group %rhs_ingress : kernel.async.token -> kernel.async.group
+      kernel.async.wait %rhs_incoming {newer_groups = 0} : kernel.async.group
+      channel.publish %rhs_write : write<tile<64xbf16>>
+    }
+    %output_read, %output_source = channel.acquire %output_records : channel<tile<64xf32>> -> (read<tile<64xf32>>, view<64xf32>)
+    %output_external = buffer.view %output_aligned[%origin] : buffer -> view<64xf32>
+    %egress = kernel.async.copy %output_source to %output_external {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<64xf32> to view<64xf32> -> kernel.async.token
+    %outgoing = kernel.async.group %egress : kernel.async.token -> kernel.async.group
+    kernel.async.wait %outgoing {newer_groups = 0} : kernel.async.group
+    channel.release %output_read : read<tile<64xf32>>
+  }
+
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %initial = vector.splatf 0.0 : vector<64xf32>
+    %final = scf.for %kt = [%begin to %end step %step](%acc = %initial : vector<64xf32>) -> (vector<64xf32>) {
+      %lhs_read, %lhs_source = channel.acquire %lhs_records : channel<tile<64xbf16>> -> (read<tile<64xbf16>>, view<64xbf16>)
+      %rhs_read, %rhs_source = channel.acquire %rhs_records : channel<tile<64xbf16>> -> (read<tile<64xbf16>>, view<64xbf16>)
+      %lhs_value = vector.load %lhs_source[0] : view<64xbf16> -> vector<64xbf16>
+      %rhs_value = vector.load %rhs_source[0] : view<64xbf16> -> vector<64xbf16>
+      %next = func.call @mma_accumulate(%lhs_value, %rhs_value, %acc) : (vector<64xbf16>, vector<64xbf16>, vector<64xf32>) -> (vector<64xf32>)
+      channel.release %rhs_read : read<tile<64xbf16>>
+      channel.release %lhs_read : read<tile<64xbf16>>
+      scf.yield %next : vector<64xf32>
+    }
+    %output_write, %output_destination = channel.reserve %output_records : channel<tile<64xf32>> -> (write<tile<64xf32>>, view<64xf32>)
+    vector.store %final, %output_destination[0] : vector<64xf32>, view<64xf32>
+    channel.publish %output_write : write<tile<64xf32>>
+  }
+}
+
+check.case public @mma_gemm8x8_k1024_case {
+  %lhs = check.generate.fill value(0.0625) : tensor<8x1024xbf16>
+  %rhs = check.generate.fill value(0.0625) : tensor<1024x8xbf16>
+  %output = check.generate.fill value(-1.0) : tensor<8x8xf32>
+  kernel.launch @mma_gemm8x8_k1024(%lhs, %rhs, %output) : (tensor<8x1024xbf16>, tensor<1024x8xbf16>, tensor<8x8xf32>)
+  %expected = check.generate.fill value(4.0) : tensor<8x8xf32>
+  check.expect.equal actual(%output) expected(%expected) : tensor<8x8xf32>
+  check.return
+}
+
+check.benchmark<@mma_gemm8x8_k1024_case> @mma_gemm8x8_k1024_bench
