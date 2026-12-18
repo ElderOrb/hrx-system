@@ -24,13 +24,33 @@ static bool ReadFile(const char* path, void* dst, size_t bytes) {
   return static_cast<size_t>(f.gcount()) == bytes;
 }
 
+static size_t FileSize(const char* path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return 0;
+  return static_cast<size_t>(f.tellg());
+}
+
+static uint16_t F32ToBf16Rne(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  uint32_t lsb = (u >> 16) & 1u;
+  return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
 int main(int argc, char** argv) {
   const char* manifest = argc > 1 ? argv[1] : "npu-prefill-manifest.json";
   uint32_t tokens = argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 256;
   const char* input_path = argc > 3 ? argv[3] : nullptr;
   const char* output_path = argc > 4 ? argv[4] : nullptr;
   const char* expected_path = argc > 5 ? argv[5] : nullptr;
+  int op_index = 0;
+  if (const char* op_env = std::getenv("SMOKE_OP")) op_index = std::atoi(op_env);
+  uint32_t K = 2048;
+  if (const char* k_env = std::getenv("SMOKE_K")) {
+    K = static_cast<uint32_t>(std::atoi(k_env));
+  }
 
+  loom_npu_op_t op = static_cast<loom_npu_op_t>(op_index);
   loom_npu_ctx_t* ctx = nullptr;
   iree_status_t st =
       loom_npu_init(manifest, 0, 1, 256, LOOM_NPU_MODE_REQUIRED, &ctx);
@@ -38,28 +58,36 @@ int main(int argc, char** argv) {
     PrintStatus("loom_npu_init", st);
     return 1;
   }
-  uint32_t width = loom_npu_op_width(ctx, LOOM_NPU_OP_GDN_Z);
-  std::printf("init OK width=%u healthy=%d\n", width,
+  uint32_t width = loom_npu_op_width(ctx, op);
+  std::printf("init OK op=%d width=%u healthy=%d\n", op_index, width,
               static_cast<int>(loom_npu_is_healthy(ctx)));
-  if (width != 512) {
+  if (width == 0 || (width % 64u) != 0) {
     std::printf("unexpected width %u\n", width);
     loom_npu_shutdown(ctx);
     return 2;
   }
-  const uint32_t K = 2048;
-  const uint32_t N = 512;
-  std::vector<uint16_t> in(static_cast<size_t>(tokens) * K, 0x3D80u);
+
+  std::vector<uint16_t> in;
   if (input_path != nullptr) {
-    if (!ReadFile(input_path, in.data(), in.size() * 2u)) {
+    size_t in_bytes = FileSize(input_path);
+    if (in_bytes == 0 || (in_bytes % (static_cast<size_t>(tokens) * 2u)) != 0) {
+      std::printf("bad input size %zu for tokens=%u\n", in_bytes, tokens);
+      loom_npu_shutdown(ctx);
+      return 1;
+    }
+    K = static_cast<uint32_t>(in_bytes / (static_cast<size_t>(tokens) * 2u));
+    in.resize(in_bytes / 2u);
+    if (!ReadFile(input_path, in.data(), in_bytes)) {
       std::printf("failed reading input %s\n", input_path);
       loom_npu_shutdown(ctx);
       return 1;
     }
+  } else {
+    in.assign(static_cast<size_t>(tokens) * K, 0x3D80u);
   }
-  std::vector<uint16_t> out(static_cast<size_t>(tokens) * N, 0u);
+  std::vector<uint16_t> out(static_cast<size_t>(tokens) * width, 0u);
   loom_npu_ticket_t ticket = 0;
-  st = loom_npu_submit(ctx, LOOM_NPU_OP_GDN_Z, 0, tokens, in.data(), out.data(),
-                       &ticket);
+  st = loom_npu_submit(ctx, op, 0, tokens, in.data(), out.data(), &ticket);
   if (!iree_status_is_ok(st)) {
     PrintStatus("loom_npu_submit", st);
     loom_npu_shutdown(ctx);
@@ -71,9 +99,9 @@ int main(int argc, char** argv) {
     loom_npu_shutdown(ctx);
     return 1;
   }
-  std::printf("wait OK ticket=%llu healthy=%d\n",
+  std::printf("wait OK ticket=%llu healthy=%d K=%u N=%u tokens=%u\n",
               static_cast<unsigned long long>(ticket),
-              static_cast<int>(loom_npu_is_healthy(ctx)));
+              static_cast<int>(loom_npu_is_healthy(ctx)), K, width, tokens);
 
   int rc = 0;
   if (output_path != nullptr) {
@@ -83,7 +111,7 @@ int main(int argc, char** argv) {
     std::printf("wrote %s (%zu bytes)\n", output_path, out.size() * 2u);
   }
   if (expected_path != nullptr) {
-    std::vector<float> expected(static_cast<size_t>(tokens) * N, 0.0f);
+    std::vector<float> expected(static_cast<size_t>(tokens) * width, 0.0f);
     if (!ReadFile(expected_path, expected.data(), expected.size() * 4u)) {
       std::printf("failed reading expected %s\n", expected_path);
       loom_npu_shutdown(ctx);
@@ -108,11 +136,15 @@ int main(int argc, char** argv) {
                 out.size(), bad, max_abs, rms);
     if (bad != 0) rc = 3;
   } else {
+    const float expected_const =
+        static_cast<float>(K) * 0.0625f * 0.0625f;
+    const uint16_t expected_bits = F32ToBf16Rne(expected_const);
     size_t bad = 0;
     for (size_t i = 0; i < out.size(); ++i) {
-      if (out[i] != 0x4100u) ++bad;
+      if (out[i] != expected_bits) ++bad;
     }
-    std::printf("verify const elems=%zu bad=%zu out0=0x%04x\n", out.size(), bad,
+    std::printf("verify const elems=%zu bad=%zu expected=0x%04x out0=0x%04x\n",
+                out.size(), bad, static_cast<unsigned>(expected_bits),
                 out.empty() ? 0u : static_cast<unsigned>(out[0]));
     if (bad != 0) rc = 3;
   }

@@ -5,7 +5,7 @@ import sys
 
 ROOT = r"C:\src\hrx-system-worktrees\win32-compat"
 BUILD = os.path.join(ROOT, "build", "cmake")
-SMOKE = r"C:\Users\ai\models\npu_smoke"
+SMOKE = os.environ.get("SMOKE_DIR", r"C:\Users\ai\models\npu_smoke")
 
 
 def parse_ninja():
