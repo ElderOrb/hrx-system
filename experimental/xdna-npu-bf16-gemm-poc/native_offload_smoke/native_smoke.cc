@@ -83,7 +83,12 @@ int main(int argc, char** argv) {
       return 1;
     }
   } else {
-    in.assign(static_cast<size_t>(tokens) * K, 0x3D80u);
+    uint16_t in_bits =
+        (op == LOOM_NPU_OP_SHARED_FFN) ? 0x3F80u : 0x3D80u;
+    if (const char* bits_env = std::getenv("SMOKE_IN_BITS")) {
+      in_bits = static_cast<uint16_t>(std::strtoul(bits_env, nullptr, 16));
+    }
+    in.assign(static_cast<size_t>(tokens) * K, in_bits);
   }
   std::vector<uint16_t> out(static_cast<size_t>(tokens) * width, 0u);
   loom_npu_ticket_t ticket = 0;
@@ -117,6 +122,10 @@ int main(int argc, char** argv) {
       loom_npu_shutdown(ctx);
       return 1;
     }
+    double atol = 1.0;
+    double rtol = 0.03;
+    if (const char* a_env = std::getenv("SMOKE_ATOL")) atol = std::atof(a_env);
+    if (const char* r_env = std::getenv("SMOKE_RTOL")) rtol = std::atof(r_env);
     size_t bad = 0;
     double max_abs = 0.0;
     double rms = 0.0;
@@ -128,7 +137,7 @@ int main(int argc, char** argv) {
       double ad = std::fabs(diff);
       if (ad > max_abs) max_abs = ad;
       rms += diff * diff;
-      double tol = 1.0 + 0.03 * std::fabs(static_cast<double>(expected[i]));
+      double tol = atol + rtol * std::fabs(static_cast<double>(expected[i]));
       if (ad > tol) ++bad;
     }
     rms = std::sqrt(rms / static_cast<double>(out.size()));
@@ -138,7 +147,11 @@ int main(int argc, char** argv) {
   } else {
     const float expected_const =
         static_cast<float>(K) * 0.0625f * 0.0625f;
-    const uint16_t expected_bits = F32ToBf16Rne(expected_const);
+    uint16_t expected_bits = F32ToBf16Rne(expected_const);
+    if (op == LOOM_NPU_OP_SHARED_FFN) expected_bits = 0x4600u;
+    if (const char* eb = std::getenv("SMOKE_EXPECT_BITS")) {
+      expected_bits = static_cast<uint16_t>(std::strtoul(eb, nullptr, 16));
+    }
     size_t bad = 0;
     for (size_t i = 0; i < out.size(); ++i) {
       if (out[i] != expected_bits) ++bad;

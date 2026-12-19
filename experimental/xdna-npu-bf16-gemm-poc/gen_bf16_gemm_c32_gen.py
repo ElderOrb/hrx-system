@@ -54,6 +54,7 @@ COLS = 8
 ROWS = 4
 M_GROUP = 64
 NP = N // (COLS * 64)
+OUT_STRIDE = int(os.environ.get("GEMM_OUT_STRIDE", str(N)))
 assert K % KB == 0 and KB_COUNT >= 2, "K must be a multiple of 64 and >= 128"
 assert N % (COLS * 64) == 0 and NP >= 1, "N must be a multiple of 512"
 NAME = f"gemm_bf16_{K}x{N}_c32"
@@ -238,7 +239,7 @@ func.def inline @mma_encoded(%lhs_encoded: vector<72xi8>, %rhs_encoded: vector<7
     L.append("\n".join(lines))
 
     # ---- compute_odd / compute_even ----
-    chunk_bytes = 8 * N * 2  # 8 rows * N cols * 2 bytes per output chunk
+    chunk_bytes = 8 * OUT_STRIDE * 2  # 8 rows * OUT_STRIDE cols * 2 bytes per chunk
     col_pass_bytes = 512 * 2  # 512 columns * 2 bytes per np pass offset in a row
     for is_even in (False, True):
         L.append(emit_compute(is_even, chunk_bytes, col_pass_bytes))
@@ -368,16 +369,16 @@ def emit_compute(is_even, chunk_bytes, col_pass_bytes):
             "  %er, %ev = channel.acquire %o_ch : channel<tile<512xbf16>> -> (read<tile<512xbf16>>, view<512xbf16>)",
             f"  %off_i = index.add {ob}, %mi_b : index",
             "  %off = index.cast %off_i : index to offset",
-            "  %ext = buffer.view %o_buf[%off] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>>".replace("N_", str(N)),
-            "  %cp = kernel.async.copy %ev to %ext {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>> -> kernel.async.token".replace("N_", str(N)),
+            "  %ext = buffer.view %o_buf[%off] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>>".replace("N_", str(OUT_STRIDE)),
+            "  %cp = kernel.async.copy %ev to %ext {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>> -> kernel.async.token".replace("N_", str(OUT_STRIDE)),
             "  %g = kernel.async.group %cp : kernel.async.token -> kernel.async.group",
             "  kernel.async.wait %g {newer_groups = 0} : kernel.async.group",
             "  channel.release %er : read<tile<512xbf16>>",
             "  %sr, %sv = channel.acquire %stage_ch : channel<tile<512xbf16>> -> (read<tile<512xbf16>>, view<512xbf16>)",
             f"  %off2_i = index.add {ob2}, %mi_b : index",
             "  %off2 = index.cast %off2_i : index to offset",
-            "  %ext2 = buffer.view %o_buf[%off2] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>>".replace("N_", str(N)),
-            "  %cp2 = kernel.async.copy %sv to %ext2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>> -> kernel.async.token".replace("N_", str(N)),
+            "  %ext2 = buffer.view %o_buf[%off2] : buffer -> view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>>".replace("N_", str(OUT_STRIDE)),
+            "  %cp2 = kernel.async.copy %sv to %ext2 {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<512xbf16> to view<8x8x8xbf16, #encoding.layout.strided<strides=[8, N_, 1]>> -> kernel.async.token".replace("N_", str(OUT_STRIDE)),
             "  %g2 = kernel.async.group %cp2 : kernel.async.token -> kernel.async.group",
             "  kernel.async.wait %g2 {newer_groups = 0} : kernel.async.group",
             "  channel.release %sr : read<tile<512xbf16>>",
@@ -475,7 +476,7 @@ def gen():
         L.append(f"  pipeline.strand workers([{c}, 2], [1, 1], [1, 1]) {{")
         L.append(f"    func.call @fanout_w(%wc_sh_{c}, {dst}) : (channel<tile<4096xbf16>>, {typ})")
         L.append("  }")
-    tile_stride = M_GROUP * N * 2
+    tile_stride = M_GROUP * OUT_STRIDE * 2
     for col in range(COLS):
         for ri in range(ROWS):
             row = ri + 2
