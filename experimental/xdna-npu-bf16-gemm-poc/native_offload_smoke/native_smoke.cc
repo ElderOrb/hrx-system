@@ -49,11 +49,23 @@ int main(int argc, char** argv) {
   if (const char* k_env = std::getenv("SMOKE_K")) {
     K = static_cast<uint32_t>(std::atoi(k_env));
   }
+  uint32_t begin_layer = 0;
+  uint32_t end_layer = 1;
+  if (const char* b_env = std::getenv("SMOKE_BEGIN")) {
+    begin_layer = static_cast<uint32_t>(std::atoi(b_env));
+  }
+  if (const char* e_env = std::getenv("SMOKE_END")) {
+    end_layer = static_cast<uint32_t>(std::atoi(e_env));
+  }
+  uint32_t smoke_layer = begin_layer;
+  if (const char* l_env = std::getenv("SMOKE_LAYER")) {
+    smoke_layer = static_cast<uint32_t>(std::atoi(l_env));
+  }
 
   loom_npu_op_t op = static_cast<loom_npu_op_t>(op_index);
   loom_npu_ctx_t* ctx = nullptr;
-  iree_status_t st =
-      loom_npu_init(manifest, 0, 1, 256, LOOM_NPU_MODE_REQUIRED, &ctx);
+  iree_status_t st = loom_npu_init(manifest, begin_layer, end_layer, 256,
+                                   LOOM_NPU_MODE_REQUIRED, &ctx);
   if (!iree_status_is_ok(st)) {
     PrintStatus("loom_npu_init", st);
     return 1;
@@ -92,7 +104,8 @@ int main(int argc, char** argv) {
   }
   std::vector<uint16_t> out(static_cast<size_t>(tokens) * width, 0u);
   loom_npu_ticket_t ticket = 0;
-  st = loom_npu_submit(ctx, op, 0, tokens, in.data(), out.data(), &ticket);
+  st = loom_npu_submit(ctx, op, smoke_layer, tokens, in.data(), out.data(),
+                       &ticket);
   if (!iree_status_is_ok(st)) {
     PrintStatus("loom_npu_submit", st);
     loom_npu_shutdown(ctx);

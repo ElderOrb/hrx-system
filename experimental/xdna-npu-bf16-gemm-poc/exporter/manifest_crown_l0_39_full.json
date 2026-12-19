@@ -1,0 +1,2024 @@
+{
+  "schema_version": 1,
+  "num_layers": 40,
+  "weights_file": "weights_l0_39_full.bin",
+  "weights_byte_len": 1761607680,
+  "weights_sha256": "86fde3eb32211e83aa4db23b8f036f9438d0df4d7dd6e1189bb21767ebf29678",
+  "weight_layout": "row_major_nk",
+  "split_config": {
+    "gdn_z": 4096,
+    "gdn_out_hi": 2048,
+    "qsa_q_hi": 8192,
+    "qsa_out_hi": 2048,
+    "shared_ffn": 512,
+    "dtypes": {
+      "gdn_z": "bf16",
+      "gdn_out_hi": "bf16",
+      "qsa_q_hi": "bf16",
+      "qsa_out_hi": "bf16",
+      "shared_ffn": "bf16"
+    }
+  },
+  "entries": [
+    {
+      "layer": 0,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 0,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 0,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 16777216,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 0,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 33554432,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 0,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 35651584,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 0,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 37748736,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 1,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 39845888,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 1,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 56623104,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 1,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 73400320,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 1,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 75497472,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 1,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 77594624,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 2,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 79691776,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 2,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 96468992,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 2,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 113246208,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 2,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 115343360,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 2,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 117440512,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 3,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 119537664,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 3,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 153092096,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 3,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 169869312,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 3,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 171966464,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 3,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 174063616,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 4,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 176160768,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 4,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 192937984,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 4,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 209715200,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 4,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 211812352,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 4,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 213909504,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 5,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 216006656,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 5,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 232783872,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 5,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 249561088,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 5,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 251658240,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 5,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 253755392,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 6,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 255852544,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 6,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 272629760,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 6,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 289406976,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 6,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 291504128,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 6,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 293601280,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 7,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 295698432,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 7,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 329252864,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 7,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 346030080,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 7,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 348127232,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 7,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 350224384,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 8,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 352321536,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 8,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 369098752,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 8,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 385875968,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 8,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 387973120,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 8,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 390070272,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 9,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 392167424,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 9,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 408944640,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 9,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 425721856,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 9,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 427819008,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 9,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 429916160,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 10,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 432013312,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 10,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 448790528,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 10,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 465567744,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 10,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 467664896,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 10,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 469762048,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 11,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 471859200,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 11,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 505413632,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 11,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 522190848,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 11,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 524288000,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 11,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 526385152,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 12,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 528482304,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 12,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 545259520,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 12,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 562036736,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 12,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 564133888,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 12,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 566231040,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 13,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 568328192,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 13,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 585105408,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 13,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 601882624,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 13,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 603979776,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 13,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 606076928,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 14,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 608174080,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 14,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 624951296,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 14,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 641728512,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 14,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 643825664,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 14,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 645922816,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 15,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 648019968,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 15,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 681574400,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 15,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 698351616,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 15,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 700448768,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 15,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 702545920,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 16,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 704643072,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 16,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 721420288,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 16,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 738197504,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 16,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 740294656,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 16,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 742391808,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 17,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 744488960,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 17,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 761266176,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 17,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 778043392,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 17,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 780140544,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 17,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 782237696,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 18,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 784334848,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 18,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 801112064,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 18,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 817889280,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 18,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 819986432,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 18,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 822083584,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 19,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 824180736,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 19,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 857735168,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 19,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 874512384,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 19,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 876609536,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 19,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 878706688,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 20,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 880803840,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 20,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 897581056,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 20,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 914358272,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 20,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 916455424,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 20,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 918552576,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 21,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 920649728,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 21,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 937426944,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 21,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 954204160,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 21,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 956301312,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 21,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 958398464,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 22,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 960495616,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 22,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 977272832,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 22,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 994050048,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 22,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 996147200,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 22,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 998244352,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 23,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 1000341504,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 23,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 1033895936,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 23,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1050673152,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 23,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1052770304,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 23,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1054867456,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 24,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1056964608,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 24,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1073741824,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 24,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1090519040,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 24,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1092616192,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 24,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1094713344,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 25,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1096810496,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 25,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1113587712,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 25,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1130364928,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 25,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1132462080,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 25,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1134559232,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 26,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1136656384,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 26,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1153433600,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 26,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1170210816,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 26,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1172307968,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 26,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1174405120,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 27,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 1176502272,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 27,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 1210056704,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 27,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1226833920,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 27,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1228931072,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 27,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1231028224,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 28,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1233125376,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 28,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1249902592,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 28,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1266679808,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 28,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1268776960,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 28,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1270874112,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 29,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1272971264,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 29,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1289748480,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 29,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1306525696,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 29,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1308622848,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 29,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1310720000,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 30,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1312817152,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 30,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1329594368,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 30,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1346371584,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 30,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1348468736,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 30,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1350565888,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 31,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 1352663040,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 31,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 1386217472,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 31,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1402994688,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 31,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1405091840,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 31,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1407188992,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 32,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1409286144,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 32,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1426063360,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 32,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1442840576,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 32,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1444937728,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 32,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1447034880,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 33,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1449132032,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 33,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1465909248,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 33,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1482686464,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 33,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1484783616,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 33,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1486880768,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 34,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1488977920,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 34,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1505755136,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 34,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1522532352,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 34,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1524629504,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 34,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1526726656,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 35,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 1528823808,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 35,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 1562378240,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 35,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1579155456,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 35,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1581252608,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 35,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1583349760,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 36,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1585446912,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 36,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1602224128,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 36,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1619001344,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 36,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1621098496,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 36,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1623195648,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 37,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1625292800,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 37,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1642070016,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 37,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1658847232,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 37,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1660944384,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 37,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1663041536,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 38,
+      "op": "gdn_z",
+      "subop": "",
+      "offset": 1665138688,
+      "byte_len": 16777216,
+      "rows": 4096,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 38,
+      "op": "gdn_out_hi",
+      "subop": "",
+      "offset": 1681915904,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 38,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1698693120,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 38,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1700790272,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 38,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1702887424,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 39,
+      "op": "qsa_q_hi",
+      "subop": "",
+      "offset": 1704984576,
+      "byte_len": 33554432,
+      "rows": 8192,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 39,
+      "op": "qsa_out_hi",
+      "subop": "",
+      "offset": 1738539008,
+      "byte_len": 16777216,
+      "rows": 2048,
+      "cols": 4096,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 39,
+      "op": "shared_ffn",
+      "subop": "gate",
+      "offset": 1755316224,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 39,
+      "op": "shared_ffn",
+      "subop": "up",
+      "offset": 1757413376,
+      "byte_len": 2097152,
+      "rows": 512,
+      "cols": 2048,
+      "dtype": "bf16"
+    },
+    {
+      "layer": 39,
+      "op": "shared_ffn",
+      "subop": "down",
+      "offset": 1759510528,
+      "byte_len": 2097152,
+      "rows": 2048,
+      "cols": 512,
+      "dtype": "bf16"
+    }
+  ]
+}

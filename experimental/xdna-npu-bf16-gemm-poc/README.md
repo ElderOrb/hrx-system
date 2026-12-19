@@ -35,5 +35,9 @@ Quick summary:
   `verify_c32/`: fixtures for the 16-core kernel;
   `verify_x32/{2048,4096}/`: fixtures + verify kernels for the 32-core kernels
   (regenerate with `verify_x32/make_x32_verify.py`).
+- `exporter/export_crown_npu_manifest.py` (numpy Python): exports real
+  `Qwen4-35B-A3B-Ciru-CROWN` GGUF tensors (Q8_0 dequant -> bf16 row_major_nk)
+  into Loom's `npu-prefill-manifest.json` schema v1; full 40-layer manifest
+  (200 entries, 1.68 GB bf16) verified with the native backend on `toth`.
 - `*.result.json` / `*_r.json` / `x32_*.json`: raw `loom-benchmark --device=xdna`
   measurements and scaling runs.
