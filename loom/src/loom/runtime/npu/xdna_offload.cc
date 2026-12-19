@@ -2323,21 +2323,27 @@ bool NativeDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
 
 std::vector<uint8_t> PackWeightsNativeBf16(const uint16_t* raw_nk, uint32_t n,
                                            uint32_t k) {
-  std::vector<uint16_t> out(static_cast<size_t>(n) * k, 0);
+  if ((n % 512u) != 0u || n == 0u) return {};
   const uint32_t kb_count = k / 64u;
-  for (uint32_t c = 0; c < 8; ++c) {
-    for (uint32_t kb = 0; kb < kb_count; ++kb) {
-      for (uint32_t nt = 0; nt < 8; ++nt) {
-        for (uint32_t n_in = 0; n_in < 8; ++n_in) {
-          const size_t n_idx = static_cast<size_t>(c) * 64u + nt * 8u + n_in;
-          for (uint32_t kt = 0; kt < 8; ++kt) {
-            for (uint32_t k_in = 0; k_in < 8; ++k_in) {
-              const size_t k_idx =
-                  static_cast<size_t>(kb) * 64u + kt * 8u + k_in;
-              const size_t dst =
-                  ((static_cast<size_t>(c) * kb_count + kb) * 4096u) +
-                  static_cast<size_t>(kt * 8u + nt) * 64u + n_in * 8u + k_in;
-              out[dst] = raw_nk[n_idx * k + k_idx];
+  const uint32_t n_blocks = n / 512u;
+  std::vector<uint16_t> out(static_cast<size_t>(n) * k, 0);
+  for (uint32_t b = 0; b < n_blocks; ++b) {
+    for (uint32_t c = 0; c < 8; ++c) {
+      for (uint32_t kb = 0; kb < kb_count; ++kb) {
+        for (uint32_t nt = 0; nt < 8; ++nt) {
+          for (uint32_t n_in = 0; n_in < 8; ++n_in) {
+            const size_t n_idx = static_cast<size_t>(b) * 512u +
+                                 static_cast<size_t>(c) * 64u + nt * 8u + n_in;
+            for (uint32_t kt = 0; kt < 8; ++kt) {
+              for (uint32_t k_in = 0; k_in < 8; ++k_in) {
+                const size_t k_idx =
+                    static_cast<size_t>(kb) * 64u + kt * 8u + k_in;
+                const size_t dst =
+                    static_cast<size_t>(b) * 512u * k +
+                    ((static_cast<size_t>(c) * kb_count + kb) * 4096u) +
+                    static_cast<size_t>(kt * 8u + nt) * 64u + n_in * 8u + k_in;
+                out[dst] = raw_nk[n_idx * k + k_idx];
+              }
             }
           }
         }
@@ -2373,8 +2379,8 @@ bool LoadNativeKernelBundle(NativeRuntime* rt, const fs::path& bundle_dir,
            stem;
     return false;
   }
-  if (meta.n != 512) {
-    *err = "native backend currently supports N=512 only: " + stem;
+  if (meta.n < 512u || (meta.n % 512u) != 0u) {
+    *err = "native backend requires N to be a multiple of 512: " + stem;
     return false;
   }
   if (meta.k < 128 || (meta.k % 64u) != 0 || (meta.k / 64u) > 64u) {
@@ -2879,6 +2885,67 @@ bool ExecuteXrtSharedFfn(ContextImpl* impl,
   return true;
 }
 
+bool RunNativeGemm(ContextImpl* impl,
+                   NativeKernelBundle* kern,
+                   NativeBuffer* bo_w,
+                   iree_hal_buffer_t* a_buf,
+                   size_t a_row_base,
+                   iree_hal_buffer_t* c_buf,
+                   size_t c_row_base,
+                   uint32_t padded_rows,
+                   iree_status_code_t* out_code,
+                   std::string* out_msg) {
+  NativeRuntime* rt = impl->native_rt.get();
+  const uint32_t k = kern->k;
+  const uint32_t n = kern->n;
+  const uint32_t n_blocks = n / 512u;
+  const size_t a_row_bytes = static_cast<size_t>(k) * 2u;
+  const size_t c_row_bytes = static_cast<size_t>(n) * 2u;
+  const size_t w_block_bytes = static_cast<size_t>(512u) * k * 2u;
+  const uint32_t timeout_ms = impl->watchdog_ms;
+  std::vector<std::pair<uint32_t, size_t>> plan;
+  if (!DecomposePaddedRows(padded_rows, kern->variant_m_desc, &plan)) {
+    *out_code = IREE_STATUS_INTERNAL;
+    *out_msg = "failed decomposing padded_rows=" + std::to_string(padded_rows);
+    return false;
+  }
+  for (const auto& [row_off, vidx] : plan) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before native sub-tile";
+      return false;
+    }
+    const uint32_t m_rows = kern->variant_m_desc[vidx];
+    if (m_rows != kMStep) {
+      *out_code = IREE_STATUS_INTERNAL;
+      *out_msg = "native backend only supports m_rows=256 variants";
+      return false;
+    }
+    for (uint32_t b = 0; b < n_blocks; ++b) {
+      const size_t a_off = (a_row_base + row_off) * a_row_bytes;
+      const size_t c_off = (c_row_base + row_off) * c_row_bytes +
+                           static_cast<size_t>(b) * 512u * 2u;
+      const size_t c_len = static_cast<size_t>(m_rows) * c_row_bytes -
+                           static_cast<size_t>(b) * 512u * 2u;
+      iree_hal_buffer_ref_t bindings[3] = {
+          iree_hal_make_buffer_ref(
+              a_buf, static_cast<iree_device_size_t>(a_off),
+              static_cast<iree_device_size_t>(m_rows) * a_row_bytes),
+          iree_hal_make_buffer_ref(
+              bo_w->buffer, static_cast<iree_device_size_t>(b) * w_block_bytes,
+              static_cast<iree_device_size_t>(w_block_bytes)),
+          iree_hal_make_buffer_ref(c_buf, static_cast<iree_device_size_t>(c_off),
+                                   static_cast<iree_device_size_t>(c_len)),
+      };
+      if (!NativeDispatch(rt, kern, bindings, 3, timeout_ms, out_msg)) {
+        *out_code = IREE_STATUS_INTERNAL;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool ExecuteNativeSingleGemm(ContextImpl* impl,
                              size_t layer_idx,
                              WeightSlot slot,
@@ -2932,42 +2999,10 @@ bool ExecuteNativeSingleGemm(ContextImpl* impl,
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
-
-    std::vector<std::pair<uint32_t, size_t>> plan;
-    if (!DecomposePaddedRows(padded_rows, kern->variant_m_desc, &plan)) {
-      *out_code = IREE_STATUS_INTERNAL;
-      *out_msg = "failed decomposing padded_rows=" + std::to_string(padded_rows);
+    if (!RunNativeGemm(impl, kern, bo_w, bo_a.buffer, 0, bo_c.buffer, 0,
+                       padded_rows, out_code, out_msg)) {
       return false;
     }
-    for (const auto& [row_off, vidx] : plan) {
-      if (IsContextAborted(impl)) {
-        *out_code = IREE_STATUS_ABORTED;
-        *out_msg = "NPU context poisoned/quarantined before native sub-tile";
-        return false;
-      }
-      const uint32_t m_rows = kern->variant_m_desc[vidx];
-      if (m_rows != kMStep) {
-        *out_code = IREE_STATUS_INTERNAL;
-        *out_msg = "native backend only supports m_rows=256 variants";
-        return false;
-      }
-      iree_hal_buffer_ref_t bindings[3] = {
-          iree_hal_make_buffer_ref(
-              bo_a.buffer,
-              static_cast<iree_device_size_t>(row_off) * a_row_bytes,
-              static_cast<iree_device_size_t>(m_rows) * a_row_bytes),
-          iree_hal_make_buffer_ref(bo_w->buffer, 0, bo_w->bytes),
-          iree_hal_make_buffer_ref(
-              bo_c.buffer,
-              static_cast<iree_device_size_t>(row_off) * c_row_bytes,
-              static_cast<iree_device_size_t>(m_rows) * c_row_bytes),
-      };
-      if (!NativeDispatch(rt, kern, bindings, 3, timeout_ms, out_msg)) {
-        *out_code = IREE_STATUS_INTERNAL;
-        return false;
-      }
-    }
-
     if (!NativeDownload(rt, bo_c.buffer, 0,
                         output_bf16 + static_cast<size_t>(slice_start) * n,
                         static_cast<size_t>(valid_rows) * c_row_bytes,
@@ -2986,15 +3021,97 @@ bool ExecuteNativeSharedFfn(ContextImpl* impl,
                             uint16_t* output_bf16,
                             iree_status_code_t* out_code,
                             std::string* out_msg) {
-  (void)impl;
-  (void)layer_idx;
-  (void)tokens;
-  (void)input_bf16;
-  (void)output_bf16;
-  *out_code = IREE_STATUS_UNIMPLEMENTED;
-  *out_msg =
-      "native backend: shared_ffn requires N=2048 kernels (not yet supported)";
-  return false;
+  NativeRuntime* rt = impl->native_rt.get();
+  if (rt == nullptr || layer_idx >= rt->slot_kernels.size()) {
+    *out_code = IREE_STATUS_INTERNAL;
+    *out_msg = "native runtime not initialized";
+    return false;
+  }
+  NativeKernelBundle* k_gate = rt->slot_kernels[layer_idx][kSlotSharedGate];
+  NativeKernelBundle* k_up = rt->slot_kernels[layer_idx][kSlotSharedUp];
+  NativeKernelBundle* k_down = rt->slot_kernels[layer_idx][kSlotSharedDown];
+  NativeBuffer* b_gate = &rt->weight_bufs[layer_idx][kSlotSharedGate];
+  NativeBuffer* b_up = &rt->weight_bufs[layer_idx][kSlotSharedUp];
+  NativeBuffer* b_down = &rt->weight_bufs[layer_idx][kSlotSharedDown];
+  if (k_gate == nullptr || k_up == nullptr || k_down == nullptr ||
+      b_gate->buffer == nullptr || b_up->buffer == nullptr ||
+      b_down->buffer == nullptr) {
+    *out_code = IREE_STATUS_INTERNAL;
+    *out_msg = "native shared_ffn kernel/weight missing";
+    return false;
+  }
+  const uint32_t timeout_ms = impl->watchdog_ms;
+  const size_t dim_row_bytes = static_cast<size_t>(kSharedFfnDim) * 2u;
+  const size_t hid_row_bytes = static_cast<size_t>(kSharedFfnHidden) * 2u;
+  NativeBuffer& bo_a0 = rt->bo_a[0];
+  NativeBuffer& bo_a1 = rt->bo_a[1];
+  NativeBuffer& bo_c0 = rt->bo_c[0];
+  NativeBuffer& bo_c1 = rt->bo_c[1];
+
+  for (uint32_t slice_start = 0; slice_start < tokens;
+       slice_start += impl->tile_tokens) {
+    if (IsContextAborted(impl)) {
+      *out_code = IREE_STATUS_ABORTED;
+      *out_msg = "NPU context poisoned/quarantined before shared_ffn slice";
+      return false;
+    }
+    const uint32_t valid_rows =
+        std::min<uint32_t>(impl->tile_tokens, tokens - slice_start);
+    const uint32_t padded_rows =
+        ((valid_rows + kMStep - 1u) / kMStep) * kMStep;
+
+    std::vector<uint8_t> a0_tmp(static_cast<size_t>(padded_rows) * dim_row_bytes,
+                                0);
+    std::memcpy(a0_tmp.data(),
+                input_bf16 + static_cast<size_t>(slice_start) * kSharedFfnDim,
+                static_cast<size_t>(valid_rows) * dim_row_bytes);
+    if (!NativeUpload(rt, bo_a0.buffer, a0_tmp.data(), a0_tmp.size(),
+                      timeout_ms, out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    if (!RunNativeGemm(impl, k_gate, b_gate, bo_a0.buffer, 0, bo_c0.buffer, 0,
+                       padded_rows, out_code, out_msg)) {
+      return false;
+    }
+    if (!RunNativeGemm(impl, k_up, b_up, bo_a0.buffer, 0, bo_c1.buffer, 0,
+                       padded_rows, out_code, out_msg)) {
+      return false;
+    }
+    std::vector<uint16_t> gate(static_cast<size_t>(valid_rows) * kSharedFfnHidden);
+    std::vector<uint16_t> up(static_cast<size_t>(valid_rows) * kSharedFfnHidden);
+    if (!NativeDownload(rt, bo_c0.buffer, 0, gate.data(),
+                        static_cast<size_t>(valid_rows) * hid_row_bytes,
+                        timeout_ms, out_msg) ||
+        !NativeDownload(rt, bo_c1.buffer, 0, up.data(),
+                        static_cast<size_t>(valid_rows) * hid_row_bytes,
+                        timeout_ms, out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    std::vector<uint16_t> mid(static_cast<size_t>(padded_rows) * kSharedFfnHidden,
+                              0);
+    SharedSiluMulBf16(gate.data(), up.data(), mid.data(),
+                      static_cast<size_t>(valid_rows) * kSharedFfnHidden);
+    if (!NativeUpload(rt, bo_a1.buffer, mid.data(), mid.size() * 2u,
+                      timeout_ms, out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    if (!RunNativeGemm(impl, k_down, b_down, bo_a1.buffer, 0, bo_c0.buffer, 0,
+                       padded_rows, out_code, out_msg)) {
+      return false;
+    }
+    if (!NativeDownload(rt, bo_c0.buffer, 0,
+                        output_bf16 +
+                            static_cast<size_t>(slice_start) * kSharedFfnDim,
+                        static_cast<size_t>(valid_rows) * dim_row_bytes,
+                        timeout_ms, out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+  }
+  return true;
 }
 
 // Deterministic CPU mock GEMM over staged [padded_rows, K] -> [padded_rows, N].
@@ -3617,9 +3734,18 @@ iree_status_t loom_npu_init(const char* manifest_path,
                   mode, IREE_STATUS_INVALID_ARGUMENT,
                   "native weight byte length mismatch", out_ctx);
             }
+            if (we.rows != kb->n || we.cols != kb->k) {
+              return HandleInitFailure(
+                  mode, IREE_STATUS_INVALID_ARGUMENT,
+                  "native weight shape does not match bundle K/N", out_ctx);
+            }
             std::vector<uint8_t> packed = PackWeightsNativeBf16(
                 reinterpret_cast<const uint16_t*>(raw.data()), we.rows,
                 we.cols);
+            if (packed.empty()) {
+              return HandleInitFailure(mode, IREE_STATUS_INVALID_ARGUMENT,
+                                       "native weight packing failed", out_ctx);
+            }
             NativeBuffer nb;
             std::string aerr;
             if (!NativeAllocBuffer(rt.get(), packed.size(), &nb, &aerr)) {
