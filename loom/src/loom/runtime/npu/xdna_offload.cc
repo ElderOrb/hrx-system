@@ -51,11 +51,21 @@
 #include <sched.h>
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #define LOOM_NPU_HAVE_X86_AVX512_DISPATCH 1
 #else
 #define LOOM_NPU_HAVE_X86_AVX512_DISPATCH 0
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define LOOM_AVX512_TARGET \
+  __attribute__((target("avx512f,avx512bw,avx512vl")))
+#else
+#define LOOM_AVX512_TARGET
 #endif
 
 namespace {
@@ -641,7 +651,7 @@ void SharedSiluMulScalar(const uint16_t* gate,
 }
 
 #if LOOM_NPU_HAVE_X86_AVX512_DISPATCH
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+LOOM_AVX512_TARGET
 static inline __m512 Avx512ExpNegF32(__m512 neg_abs_x) {
   const __m512 v_min_x = _mm512_set1_ps(-87.33654475f);
   __m512 x = _mm512_max_ps(neg_abs_x, v_min_x);
@@ -677,7 +687,7 @@ static inline __m512 Avx512ExpNegF32(__m512 neg_abs_x) {
   return _mm512_mask_blend_ps(under, res, _mm512_setzero_ps());
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+LOOM_AVX512_TARGET
 static void SharedSiluMulAvx512(const uint16_t* __restrict gate,
                                 const uint16_t* __restrict up,
                                 uint16_t* __restrict out,
@@ -721,17 +731,32 @@ static void SharedSiluMulAvx512(const uint16_t* __restrict gate,
 }
 #endif
 
+#if LOOM_NPU_HAVE_X86_AVX512_DISPATCH
+static bool DetectAvx512() {
+#if defined(_MSC_VER)
+  int regs[4] = {0, 0, 0, 0};
+  __cpuidex(regs, 1, 0);
+  if ((regs[2] & (1 << 27)) == 0) return false;  // OSXSAVE
+  const unsigned long long xcr0 = _xgetbv(0);
+  if ((xcr0 & 0xE6ull) != 0xE6ull) return false;  // ZMM+opmask state
+  __cpuidex(regs, 7, 0);
+  const uint32_t ebx = static_cast<uint32_t>(regs[1]);
+  return (ebx & (1u << 16)) && (ebx & (1u << 30)) && (ebx & (1u << 31));
+#else
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx512f") &&
+         __builtin_cpu_supports("avx512bw") &&
+         __builtin_cpu_supports("avx512vl");
+#endif
+}
+#endif
+
 void SharedSiluMulBf16(const uint16_t* gate,
                        const uint16_t* up,
                        uint16_t* out,
                        size_t n_elems) {
 #if LOOM_NPU_HAVE_X86_AVX512_DISPATCH
-  static const bool kHasAvx512 = []() {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx512f") &&
-           __builtin_cpu_supports("avx512bw") &&
-           __builtin_cpu_supports("avx512vl");
-  }();
+  static const bool kHasAvx512 = DetectAvx512();
   if (kHasAvx512) {
     SharedSiluMulAvx512(gate, up, out, n_elems);
     return;
@@ -2235,8 +2260,14 @@ bool NativeWait(NativeRuntime* rt, uint64_t value, uint32_t timeout_ms,
   return true;
 }
 
-bool NativeUpload(NativeRuntime* rt, iree_hal_buffer_t* dst, const void* src,
-                  size_t bytes, uint32_t timeout_ms, std::string* err) {
+bool NativeSyncPending(NativeRuntime* rt, uint32_t timeout_ms,
+                       std::string* err) {
+  if (rt->sem_value == 0) return true;
+  return NativeWait(rt, rt->sem_value, timeout_ms, err);
+}
+
+bool NativeQueueUpload(NativeRuntime* rt, iree_hal_buffer_t* dst,
+                       const void* src, size_t bytes, std::string* err) {
   if (bytes == 0) return true;
   iree_hal_transfer_region_t region = {
       .row_length = static_cast<iree_host_size_t>(bytes),
@@ -2251,9 +2282,13 @@ bool NativeUpload(NativeRuntime* rt, iree_hal_buffer_t* dst, const void* src,
   op.update.target_offset = 0;
   op.update.region = &region;
   op.update.flags = 0;
+  uint64_t wait_value = rt->sem_value;
   const uint64_t signal_value = ++rt->sem_value;
   iree_hal_semaphore_t* sem = rt->sem;
   iree_hal_semaphore_list_t wait_list = {};
+  if (wait_value != 0) {
+    wait_list = {1, &sem, &wait_value};
+  }
   iree_hal_semaphore_list_t signal_list = {1, &sem,
                                            const_cast<uint64_t*>(&signal_value)};
   iree_status_t st = iree_hal_queue_transfer(
@@ -2262,12 +2297,18 @@ bool NativeUpload(NativeRuntime* rt, iree_hal_buffer_t* dst, const void* src,
     *err = "native upload failed: " + NativeStatusToString(st);
     return false;
   }
-  return NativeWait(rt, signal_value, timeout_ms, err);
+  return true;
 }
 
-bool NativeDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
-                    size_t src_offset, void* dst, size_t bytes,
-                    uint32_t timeout_ms, std::string* err) {
+bool NativeUpload(NativeRuntime* rt, iree_hal_buffer_t* dst, const void* src,
+                  size_t bytes, uint32_t timeout_ms, std::string* err) {
+  if (!NativeQueueUpload(rt, dst, src, bytes, err)) return false;
+  return NativeSyncPending(rt, timeout_ms, err);
+}
+
+bool NativeQueueDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
+                         size_t src_offset, void* dst, size_t bytes,
+                         std::string* err) {
   if (bytes == 0) return true;
   iree_hal_transfer_region_t region = {
       .row_length = static_cast<iree_host_size_t>(bytes),
@@ -2280,9 +2321,13 @@ bool NativeDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
   op.download.source_offset = static_cast<iree_device_size_t>(src_offset);
   op.download.target = dst;
   op.download.region = &region;
+  uint64_t wait_value = rt->sem_value;
   const uint64_t signal_value = ++rt->sem_value;
   iree_hal_semaphore_t* sem = rt->sem;
   iree_hal_semaphore_list_t wait_list = {};
+  if (wait_value != 0) {
+    wait_list = {1, &sem, &wait_value};
+  }
   iree_hal_semaphore_list_t signal_list = {1, &sem,
                                            const_cast<uint64_t*>(&signal_value)};
   iree_status_t st = iree_hal_queue_transfer(
@@ -2291,13 +2336,19 @@ bool NativeDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
     *err = "native download failed: " + NativeStatusToString(st);
     return false;
   }
-  return NativeWait(rt, signal_value, timeout_ms, err);
+  return true;
 }
 
-bool NativeDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
-                    const iree_hal_buffer_ref_t* bindings,
-                    iree_host_size_t binding_count, uint32_t timeout_ms,
-                    std::string* err) {
+bool NativeDownload(NativeRuntime* rt, iree_hal_buffer_t* src,
+                    size_t src_offset, void* dst, size_t bytes,
+                    uint32_t timeout_ms, std::string* err) {
+  if (!NativeQueueDownload(rt, src, src_offset, dst, bytes, err)) return false;
+  return NativeSyncPending(rt, timeout_ms, err);
+}
+
+bool NativeQueueDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
+                         const iree_hal_buffer_ref_t* bindings,
+                         iree_host_size_t binding_count, std::string* err) {
   uint64_t wait_value = rt->sem_value;
   const uint64_t signal_value = ++rt->sem_value;
   iree_hal_semaphore_t* sem = rt->sem;
@@ -2318,7 +2369,17 @@ bool NativeDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
     *err = "native dispatch failed: " + NativeStatusToString(st);
     return false;
   }
-  return NativeWait(rt, signal_value, timeout_ms, err);
+  return true;
+}
+
+bool NativeDispatch(NativeRuntime* rt, NativeKernelBundle* kern,
+                    const iree_hal_buffer_ref_t* bindings,
+                    iree_host_size_t binding_count, uint32_t timeout_ms,
+                    std::string* err) {
+  if (!NativeQueueDispatch(rt, kern, bindings, binding_count, err)) {
+    return false;
+  }
+  return NativeSyncPending(rt, timeout_ms, err);
 }
 
 std::vector<uint8_t> PackWeightsNativeBf16(const uint16_t* raw_nk, uint32_t n,
@@ -2902,7 +2963,6 @@ bool RunNativeGemm(ContextImpl* impl,
   const size_t a_row_bytes = static_cast<size_t>(k) * 2u;
   const size_t c_row_bytes = static_cast<size_t>(n) * 2u;
   const size_t w_block_bytes = static_cast<size_t>(512u) * k * 2u;
-  const uint32_t timeout_ms = impl->watchdog_ms;
   std::vector<std::pair<uint32_t, size_t>> plan;
   if (!DecomposePaddedRows(padded_rows, kern->variant_m_desc, &plan)) {
     *out_code = IREE_STATUS_INTERNAL;
@@ -2937,7 +2997,7 @@ bool RunNativeGemm(ContextImpl* impl,
           iree_hal_make_buffer_ref(c_buf, static_cast<iree_device_size_t>(c_off),
                                    static_cast<iree_device_size_t>(c_len)),
       };
-      if (!NativeDispatch(rt, kern, bindings, 3, timeout_ms, out_msg)) {
+      if (!NativeQueueDispatch(rt, kern, bindings, 3, out_msg)) {
         *out_code = IREE_STATUS_INTERNAL;
         return false;
       }
@@ -2994,8 +3054,8 @@ bool ExecuteNativeSingleGemm(ContextImpl* impl,
     std::memcpy(a_tmp.data(),
                 input_bf16 + static_cast<size_t>(slice_start) * k,
                 static_cast<size_t>(valid_rows) * a_row_bytes);
-    if (!NativeUpload(rt, bo_a.buffer, a_tmp.data(), a_tmp.size(), timeout_ms,
-                      out_msg)) {
+    if (!NativeQueueUpload(rt, bo_a.buffer, a_tmp.data(), a_tmp.size(),
+                           out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
@@ -3003,10 +3063,15 @@ bool ExecuteNativeSingleGemm(ContextImpl* impl,
                        padded_rows, out_code, out_msg)) {
       return false;
     }
-    if (!NativeDownload(rt, bo_c.buffer, 0,
-                        output_bf16 + static_cast<size_t>(slice_start) * n,
-                        static_cast<size_t>(valid_rows) * c_row_bytes,
-                        timeout_ms, out_msg)) {
+    if (!NativeQueueDownload(rt, bo_c.buffer, 0,
+                             output_bf16 +
+                                 static_cast<size_t>(slice_start) * n,
+                             static_cast<size_t>(valid_rows) * c_row_bytes,
+                             out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    if (!NativeSyncPending(rt, timeout_ms, out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
@@ -3065,8 +3130,8 @@ bool ExecuteNativeSharedFfn(ContextImpl* impl,
     std::memcpy(a0_tmp.data(),
                 input_bf16 + static_cast<size_t>(slice_start) * kSharedFfnDim,
                 static_cast<size_t>(valid_rows) * dim_row_bytes);
-    if (!NativeUpload(rt, bo_a0.buffer, a0_tmp.data(), a0_tmp.size(),
-                      timeout_ms, out_msg)) {
+    if (!NativeQueueUpload(rt, bo_a0.buffer, a0_tmp.data(), a0_tmp.size(),
+                           out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
@@ -3080,12 +3145,16 @@ bool ExecuteNativeSharedFfn(ContextImpl* impl,
     }
     std::vector<uint16_t> gate(static_cast<size_t>(valid_rows) * kSharedFfnHidden);
     std::vector<uint16_t> up(static_cast<size_t>(valid_rows) * kSharedFfnHidden);
-    if (!NativeDownload(rt, bo_c0.buffer, 0, gate.data(),
-                        static_cast<size_t>(valid_rows) * hid_row_bytes,
-                        timeout_ms, out_msg) ||
-        !NativeDownload(rt, bo_c1.buffer, 0, up.data(),
-                        static_cast<size_t>(valid_rows) * hid_row_bytes,
-                        timeout_ms, out_msg)) {
+    if (!NativeQueueDownload(rt, bo_c0.buffer, 0, gate.data(),
+                             static_cast<size_t>(valid_rows) * hid_row_bytes,
+                             out_msg) ||
+        !NativeQueueDownload(rt, bo_c1.buffer, 0, up.data(),
+                             static_cast<size_t>(valid_rows) * hid_row_bytes,
+                             out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    if (!NativeSyncPending(rt, timeout_ms, out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
@@ -3093,8 +3162,8 @@ bool ExecuteNativeSharedFfn(ContextImpl* impl,
                               0);
     SharedSiluMulBf16(gate.data(), up.data(), mid.data(),
                       static_cast<size_t>(valid_rows) * kSharedFfnHidden);
-    if (!NativeUpload(rt, bo_a1.buffer, mid.data(), mid.size() * 2u,
-                      timeout_ms, out_msg)) {
+    if (!NativeQueueUpload(rt, bo_a1.buffer, mid.data(), mid.size() * 2u,
+                           out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
@@ -3102,11 +3171,15 @@ bool ExecuteNativeSharedFfn(ContextImpl* impl,
                        padded_rows, out_code, out_msg)) {
       return false;
     }
-    if (!NativeDownload(rt, bo_c0.buffer, 0,
-                        output_bf16 +
-                            static_cast<size_t>(slice_start) * kSharedFfnDim,
-                        static_cast<size_t>(valid_rows) * dim_row_bytes,
-                        timeout_ms, out_msg)) {
+    if (!NativeQueueDownload(rt, bo_c0.buffer, 0,
+                             output_bf16 +
+                                 static_cast<size_t>(slice_start) * kSharedFfnDim,
+                             static_cast<size_t>(valid_rows) * dim_row_bytes,
+                             out_msg)) {
+      *out_code = IREE_STATUS_INTERNAL;
+      return false;
+    }
+    if (!NativeSyncPending(rt, timeout_ms, out_msg)) {
       *out_code = IREE_STATUS_INTERNAL;
       return false;
     }
