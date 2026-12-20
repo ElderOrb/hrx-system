@@ -73,6 +73,41 @@ for tok in libs:
     if "loom-serve-main" in low or "loom-serve_main" in low:
         continue
     filtered.append(tok)
+
+xdna_src = os.environ.get("SMOKE_XDNA_SRC", "").strip()
+if xdna_src:
+    xdna_obj = os.path.join(SMOKE, "xdna_offload_override.obj")
+    compile_x = (
+        ["cl.exe", "/nologo", "/c", xdna_src, "/Fo" + xdna_obj]
+        + cv.get("DEFINES", "").split()
+        + cv.get("INCLUDES", "").split()
+        + cv.get("FLAGS", "").split()
+    )
+    print("compiling xdna override:", xdna_src)
+    rx = subprocess.run(compile_x, cwd=BUILD, capture_output=True, text=True)
+    print("cl xdna rc=", rx.returncode)
+    if rx.returncode != 0:
+        print(rx.stdout[-4000:])
+        print(rx.stderr[-4000:])
+        sys.exit(1)
+    replaced = []
+    did_replace = False
+    for tok in filtered:
+        low = tok.strip().strip('"').lower()
+        if low.endswith("loom_runtime_npu_xdna_offload.lib") or (
+            "xdna_offload" in low and low.endswith(".obj")
+        ):
+            if not did_replace:
+                replaced.append(xdna_obj)
+                did_replace = True
+        else:
+            if "xdna_offload" in low:
+                print("  link token (not replaced):", tok)
+            replaced.append(tok)
+    if not did_replace:
+        print("ERROR: no xdna_offload lib/object token found in LINK_LIBRARIES")
+        sys.exit(1)
+    filtered = replaced
 print("libs total=", len(libs), "filtered=", len(filtered))
 for tok in libs:
     low = tok.lower()

@@ -39,5 +39,8 @@ Quick summary:
   `Qwen4-35B-A3B-Ciru-CROWN` GGUF tensors (Q8_0 dequant -> bf16 row_major_nk)
   into Loom's `npu-prefill-manifest.json` schema v1; full 40-layer manifest
   (200 entries, 1.68 GB bf16) verified with the native backend on `toth`.
+- `native_offload_smoke/native_smoke.cc` supports `SMOKE_ITERS` latency timing;
+  `build_smoke.py` supports `SMOKE_XDNA_SRC` to link an experimental
+  `xdna_offload.cc` override for A/B benchmarking.
 - `*.result.json` / `*_r.json` / `x32_*.json`: raw `loom-benchmark --device=xdna`
   measurements and scaling runs.

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -103,23 +105,38 @@ int main(int argc, char** argv) {
     in.assign(static_cast<size_t>(tokens) * K, in_bits);
   }
   std::vector<uint16_t> out(static_cast<size_t>(tokens) * width, 0u);
+  uint32_t iters = 1;
+  if (const char* it_env = std::getenv("SMOKE_ITERS")) {
+    iters = static_cast<uint32_t>(std::atoi(it_env));
+    if (iters == 0) iters = 1;
+  }
   loom_npu_ticket_t ticket = 0;
-  st = loom_npu_submit(ctx, op, smoke_layer, tokens, in.data(), out.data(),
-                       &ticket);
-  if (!iree_status_is_ok(st)) {
-    PrintStatus("loom_npu_submit", st);
-    loom_npu_shutdown(ctx);
-    return 1;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (uint32_t it = 0; it < iters; ++it) {
+    if (it > 0 && out.size() > 0) std::fill(out.begin(), out.end(), 0);
+    st = loom_npu_submit(ctx, op, smoke_layer, tokens, in.data(), out.data(),
+                         &ticket);
+    if (!iree_status_is_ok(st)) {
+      PrintStatus("loom_npu_submit", st);
+      loom_npu_shutdown(ctx);
+      return 1;
+    }
+    st = loom_npu_wait(ctx, ticket, 30000);
+    if (!iree_status_is_ok(st)) {
+      PrintStatus("loom_npu_wait", st);
+      loom_npu_shutdown(ctx);
+      return 1;
+    }
   }
-  st = loom_npu_wait(ctx, ticket, 30000);
-  if (!iree_status_is_ok(st)) {
-    PrintStatus("loom_npu_wait", st);
-    loom_npu_shutdown(ctx);
-    return 1;
-  }
-  std::printf("wait OK ticket=%llu healthy=%d K=%u N=%u tokens=%u\n",
-              static_cast<unsigned long long>(ticket),
-              static_cast<int>(loom_npu_is_healthy(ctx)), K, width, tokens);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  std::printf(
+      "wait OK ticket=%llu healthy=%d K=%u N=%u tokens=%u iters=%u "
+      "total_ms=%.3f per_ms=%.3f\n",
+      static_cast<unsigned long long>(ticket),
+      static_cast<int>(loom_npu_is_healthy(ctx)), K, width, tokens, iters,
+      elapsed_ms, elapsed_ms / static_cast<double>(iters));
 
   int rc = 0;
   if (output_path != nullptr) {
