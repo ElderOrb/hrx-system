@@ -41,6 +41,10 @@ typedef struct loom_serve_text_prefix_entry_t {
   // Protected from tail takeover and preferred over unpinned entries during
   // LRU eviction.
   bool pinned;
+  // True when every media projection recorded in |media| lies strictly inside
+  // [0, count), allowing later requests with appended images after |count| to
+  // reuse this prefix safely.
+  bool media_complete;
 } loom_serve_text_prefix_entry_t;
 
 typedef struct loom_serve_text_prefix_cache_t {
@@ -77,6 +81,16 @@ loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     iree_host_size_t count, const int32_t* tokens);
 
+// Like loom_serve_text_prefix_cache_find(), but when |media_spans| are provided
+// also allows matching a |media_complete| prefix whose ordered media identity
+// is an exact prefix of |chat| and whose projections all lie strictly inside
+// [0, entry->count), with all newly appended images starting at >= entry->count.
+loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find_for_input(
+    loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
+    iree_host_size_t count, const int32_t* tokens,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count);
+
 // Records one successful admission using an endpoint, not a lookup attempt.
 void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
                                         loom_serve_text_prefix_entry_t* entry);
@@ -101,6 +115,7 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t extension_start, bool tail, bool pinned,
+    bool media_boundary, iree_host_size_t media_count, bool media_complete,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier,
     loom_serve_text_prefix_entry_t** out_entry);

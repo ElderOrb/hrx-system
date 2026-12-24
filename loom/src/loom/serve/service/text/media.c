@@ -343,29 +343,37 @@ iree_status_t loom_serve_text_media_parse_spans(
   return status;
 }
 
-iree_status_t loom_serve_text_chat_media_identity_initialize(
-    const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
+iree_status_t loom_serve_text_chat_media_identity_initialize_prefix(
+    const loom_serve_text_chat_t* chat, iree_host_size_t count,
+    iree_allocator_t host_allocator,
     loom_serve_text_chat_media_identity_t* out_identity) {
   memset(out_identity, 0, sizeof(*out_identity));
-  if (!chat->projections.count) {
+  count = iree_min(count, chat->projections.count);
+  if (!count) {
     return iree_ok_status();
   }
-  const iree_host_size_t length =
-      chat->projections.count * sizeof(loom_serve_media_digest_t);
+  const iree_host_size_t length = count * sizeof(loom_serve_media_digest_t);
   iree_vm_buffer_t* storage = NULL;
   IREE_RETURN_IF_ERROR(
       iree_vm_buffer_create(length, 1, host_allocator, &storage));
   uint8_t* bytes = iree_vm_buffer_data(storage);
-  for (iree_host_size_t i = 0; i < chat->projections.count; ++i) {
+  for (iree_host_size_t i = 0; i < count; ++i) {
     const loom_serve_text_media_projection_t* projection =
         &chat->projections.values[i];
     memcpy(bytes + i * sizeof(projection->identity_digest),
            projection->identity_digest.bytes,
            sizeof(projection->identity_digest));
   }
-  *out_identity = (loom_serve_text_chat_media_identity_t){
-      .storage = storage, .count = chat->projections.count};
+  *out_identity =
+      (loom_serve_text_chat_media_identity_t){.storage = storage, .count = count};
   return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_chat_media_identity_initialize(
+    const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
+    loom_serve_text_chat_media_identity_t* out_identity) {
+  return loom_serve_text_chat_media_identity_initialize_prefix(
+      chat, chat->projections.count, host_allocator, out_identity);
 }
 
 void loom_serve_text_chat_media_identity_retain(
@@ -403,9 +411,16 @@ bool loom_serve_text_chat_media_identity_is_prefix(
   return true;
 }
 
+bool loom_serve_text_chat_media_identity_equal_prefix(
+    const loom_serve_text_chat_media_identity_t* identity,
+    const loom_serve_text_chat_t* chat, iree_host_size_t count) {
+  return identity->count == count &&
+         loom_serve_text_chat_media_identity_is_prefix(identity, chat);
+}
+
 bool loom_serve_text_chat_media_identity_equal_chat(
     const loom_serve_text_chat_media_identity_t* identity,
     const loom_serve_text_chat_t* chat) {
-  return identity->count == chat->projections.count &&
-         loom_serve_text_chat_media_identity_is_prefix(identity, chat);
+  return loom_serve_text_chat_media_identity_equal_prefix(
+      identity, chat, chat->projections.count);
 }

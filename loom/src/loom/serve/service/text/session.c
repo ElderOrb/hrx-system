@@ -98,6 +98,8 @@ void loom_serve_text_session_release_request(
                                       session->request.context_create);
   iree_tokenizer_decode_state_deinitialize(session->decoder);
   session->decoder = NULL;
+  iree_allocator_free(session->host_allocator,
+                      session->request.input.media_spans);
   iree_vm_buffer_release(session->request.input.storage);
   memset(&session->request, 0, sizeof(session->request));
 }

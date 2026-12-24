@@ -727,6 +727,30 @@ TEST_P(PackedResidencyPressureTest, ReturningWorkspaceCannotFundTwoConsumers) {
   loom_runtime_residency_cancel_admission(residencies_[0]);
 }
 
+TEST_P(ResidencyPressureTest, ActiveWorkIgnoresRetainedOutputBytesWhenIdle) {
+  ASSERT_NO_FATAL_FAILURE(UseDeferredBacking(2 * kSlabBytes));
+  IREE_ASSERT_OK(Register(0, 0, 0));
+  // Idle residency with no active pins, pending pool ops, or reclaiming work
+  // reports no active work even when retained output_bytes is non-zero (e.g.,
+  // finished multimodal embeddings waiting behind a head-of-queue request).
+  EXPECT_FALSE(loom_runtime_residency_has_active_work(residencies_[0]));
+  IREE_ASSERT_OK(Register(1, 0, 0));
+  IREE_ASSERT_OK(
+      loom_runtime_residency_prepare_working_set(residencies_[1], 0, kSlabBytes));
+  IREE_ASSERT_OK(loom_runtime_residency_acquire(residencies_[1]));
+  EXPECT_TRUE(loom_runtime_residency_has_active_work(residencies_[0]));
+  const auto request = iree_hal_make_pool_reservation_request(4096, 256);
+  iree_hal_buffer_t* output = nullptr;
+  IREE_ASSERT_OK(
+      loom_runtime_execution_alloca(execution_, 1, &request, &output));
+  IREE_ASSERT_OK(loom_runtime_residency_track_output(residencies_[1], &output));
+  loom_runtime_residency_release(residencies_[1]);
+  // Producer released its pin, while output_bytes remains live via `output`.
+  EXPECT_FALSE(loom_runtime_residency_has_active_work(residencies_[0]));
+  iree_hal_buffer_release(output);
+  EXPECT_FALSE(loom_runtime_residency_has_active_work(residencies_[0]));
+}
+
 INSTANTIATE_TEST_SUITE_P(Pressure, PackedResidencyPressureTest,
                          ::testing::Values(true));
 

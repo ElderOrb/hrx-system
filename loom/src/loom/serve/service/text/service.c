@@ -649,16 +649,26 @@ static iree_host_size_t loom_serve_text_prefix_tail_pause(
   if (!tail || !service->prefixes.capacity ||
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
       session->request.context_create ||
-      session->request.chat.images.count ||
       !loom_serve_text_session_can_capture_prefix(session)) {
     return 0;
   }
   if (session->request.retained_count == session->request.input.origin) {
-    if (session->request.input.count <= tail) {
+    if (session->request.input.count <= 1) {
       return 0;
     }
-    const iree_host_size_t pause = session->request.input.count - tail;
-    if (pause < service->prefix_pause.minimum ||
+    const iree_host_size_t total =
+        session->request.input.origin + session->request.input.count;
+    iree_host_size_t pause = session->request.input.count > tail
+                                 ? session->request.input.count - tail
+                                 : 0;
+    if (session->request.input.media_end >
+        session->request.input.origin + pause) {
+      if (session->request.input.media_end >= total) {
+        return 0;
+      }
+      pause = session->request.input.media_end - session->request.input.origin;
+    }
+    if (!pause || pause < service->prefix_pause.minimum ||
         session->request.input.origin + pause <
             service->pool.geometry.block_size) {
       return 0;
@@ -670,11 +680,20 @@ static iree_host_size_t loom_serve_text_prefix_tail_pause(
   // RAM/NVMe. When the new suffix is shorter than |tail| (e.g. a brief follow-
   // up after many small turns), pause right after the pending turn-close token
   // (offset 1) as long as input.count > 1.
-  const iree_host_size_t pause = session->request.input.count > tail
-                                     ? session->request.input.count - tail
-                                     : (session->request.input.count > 1 ? 1 : 0);
-  if (!pause) {
+  if (session->request.input.count <= 1) {
     return 0;
+  }
+  const iree_host_size_t total =
+      session->request.retained_count + session->request.input.count;
+  iree_host_size_t pause = session->request.input.count > tail
+                               ? session->request.input.count - tail
+                               : 1;
+  if (session->request.input.media_end >
+      session->request.retained_count + pause) {
+    if (session->request.input.media_end >= total) {
+      return 0;
+    }
+    pause = session->request.input.media_end - session->request.retained_count;
   }
   const iree_host_size_t abs_pos = session->request.retained_count + pause;
   if (abs_pos < service->pool.geometry.block_size ||
@@ -712,21 +731,130 @@ static iree_host_size_t loom_serve_text_prefix_breakpoint_pause(
   return 0;
 }
 
+// Computes the completed media projection count and whether |count| is cleanly
+// outside every media span in |session| (allowing prefix reuse when images
+// after |count| are appended or retracted).
+static void loom_serve_text_session_media_at(
+    const loom_serve_text_session_t* session, iree_host_size_t count,
+    iree_host_size_t* out_media_count, bool* out_media_complete) {
+  const iree_host_size_t origin = session->request.input.media_spans_origin;
+  for (iree_host_size_t i = 0; i < session->request.input.media_span_count;
+       ++i) {
+    const loom_serve_text_media_span_t* span =
+        &session->request.input.media_spans[i];
+    const iree_host_size_t begin = origin + (iree_host_size_t)span->input_offset;
+    const iree_host_size_t end = begin + (iree_host_size_t)span->input_count;
+    if (end > count) {
+      if (begin < count) {
+        *out_media_count = session->request.chat.projections.count;
+        *out_media_complete = false;
+        return;
+      }
+      *out_media_count = (iree_host_size_t)span->projection_index;
+      *out_media_complete = true;
+      return;
+    }
+  }
+  *out_media_count = session->request.chat.projections.count;
+  *out_media_complete = count >= session->request.input.media_end;
+}
+
+// Absolute token position for an automatic pre-image rollback checkpoint before
+// media span |index|, or zero when no valid pre-image position exists.
+static iree_host_size_t loom_serve_text_media_pause_position(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session, iree_host_size_t index) {
+  const iree_host_size_t origin = session->request.input.media_spans_origin;
+  const loom_serve_text_media_span_t* span =
+      &session->request.input.media_spans[index];
+  const iree_host_size_t begin = origin + (iree_host_size_t)span->input_offset;
+  const iree_host_size_t margin = service->prefix_pause.tail;
+  iree_host_size_t pos = begin > margin ? begin - margin : 0;
+  iree_host_size_t floor_pos = session->request.retained_count;
+  if (index > 0) {
+    const loom_serve_text_media_span_t* prev =
+        &session->request.input.media_spans[index - 1];
+    const iree_host_size_t prev_end = origin +
+                                      (iree_host_size_t)prev->input_offset +
+                                      (iree_host_size_t)prev->input_count;
+    if (prev_end > floor_pos) {
+      floor_pos = prev_end;
+    }
+  }
+  if (pos < floor_pos) {
+    pos = floor_pos;
+  }
+  const iree_host_size_t total =
+      session->request.retained_count + session->request.input.count;
+  if (pos < service->pool.geometry.block_size ||
+      pos <= session->request.retained_count || pos > begin || pos >= total) {
+    return 0;
+  }
+  return pos;
+}
+
+// Next unpassed pre-image rollback checkpoint as an input-relative offset, or
+// zero if none remains ahead of the current prefill cursor.
+static iree_host_size_t loom_serve_text_prefix_media_pause(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session) {
+  if (service->prefixes.capacity < 2 || !service->prefix_pause.tail ||
+      service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE ||
+      session->request.context_create ||
+      !loom_serve_text_session_can_capture_prefix(session) ||
+      !session->request.input.media_span_count) {
+    return 0;
+  }
+  const iree_host_size_t current =
+      session->request.retained_count + session->request.input.offset;
+  for (iree_host_size_t i = 0; i < session->request.input.media_span_count;
+       ++i) {
+    const iree_host_size_t pos =
+        loom_serve_text_media_pause_position(service, session, i);
+    if (pos > current) {
+      return pos - session->request.retained_count;
+    }
+  }
+  return 0;
+}
+
+static bool loom_serve_text_is_media_pause(
+    const loom_serve_text_service_t* service,
+    const loom_serve_text_session_t* session, iree_host_size_t count) {
+  if (service->prefixes.capacity < 2 || !service->prefix_pause.tail ||
+      !session->request.input.media_span_count) {
+    return false;
+  }
+  for (iree_host_size_t i = 0; i < session->request.input.media_span_count;
+       ++i) {
+    if (loom_serve_text_media_pause_position(service, session, i) == count) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Next unpassed input-relative prefill pause: the earliest of any explicit
-// cache_control breakpoint and the prompt-end tail pause.
+// cache_control breakpoint, pre-image rollback pause, and prompt-end tail.
 static iree_host_size_t loom_serve_text_prefix_pause(
     const loom_serve_text_service_t* service,
     const loom_serve_text_session_t* session) {
   const iree_host_size_t bp_pause =
       loom_serve_text_prefix_breakpoint_pause(service, session);
+  const iree_host_size_t media_pause =
+      loom_serve_text_prefix_media_pause(service, session);
   const iree_host_size_t tail_pause =
       loom_serve_text_prefix_tail_pause(service, session);
   const iree_host_size_t next_tail =
       tail_pause > session->request.input.offset ? tail_pause : 0;
-  if (bp_pause && (!next_tail || bp_pause <= next_tail)) {
-    return bp_pause;
+  iree_host_size_t best = bp_pause;
+  if (media_pause && (!best || media_pause < best)) {
+    best = media_pause;
   }
-  return next_tail;
+  if (next_tail && (!best || next_tail < best)) {
+    best = next_tail;
+  }
+  return best;
 }
 
 // Unconsumed input IDs before the row's next pause, or zero once all passed.
@@ -1478,6 +1606,10 @@ static iree_status_t loom_serve_text_capture_prefix(
       loom_serve_text_row_release_reservation(session->row);
       service->pool.trim.pending = true;
     }
+    iree_host_size_t media_count = 0;
+    bool media_complete = false;
+    loom_serve_text_session_media_at(session, count, &media_count,
+                                     &media_complete);
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
     loom_serve_text_prefix_entry_t* captured = NULL;
@@ -1485,6 +1617,7 @@ static iree_status_t loom_serve_text_capture_prefix(
         &service->prefixes, &session->request.chat, session->row, count,
         capture_tokens,
         /*extension_start=*/0, /*tail=*/false, /*pinned=*/true,
+        /*media_boundary=*/false, media_count, media_complete,
         service->pending.prepared.prefix, &evicted, &frontier, &captured);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && session->history.valid &&
@@ -1588,13 +1721,20 @@ static iree_status_t loom_serve_text_capture_prefix(
         loom_serve_text_prefix_tail_pause(service, session);
     const bool tail =
         tail_pause && session->request.input.offset == tail_pause;
+    const bool media_boundary =
+        !tail && loom_serve_text_is_media_pause(service, session, count);
+    iree_host_size_t media_count = 0;
+    bool media_complete = false;
+    loom_serve_text_session_media_at(session, count, &media_count,
+                                     &media_complete);
     bool evicted = false;
     loom_runtime_execution_frontier_t frontier;
     loom_serve_text_prefix_entry_t* captured = NULL;
     status = loom_serve_text_prefix_cache_submit(
         &service->prefixes, &session->request.chat, session->row, count,
-        capture_tokens, extension_start, tail, /*pinned=*/false,
-        service->pending.prepared.prefix, &evicted, &frontier, &captured);
+        capture_tokens, extension_start, tail, /*pinned=*/false, media_boundary,
+        media_count, media_complete, service->pending.prepared.prefix, &evicted,
+        &frontier, &captured);
     service->pool.trim.pending |= evicted;
     if (iree_status_is_ok(status) && captured && session->history.valid &&
         count > session->history.last_prefix_capture) {

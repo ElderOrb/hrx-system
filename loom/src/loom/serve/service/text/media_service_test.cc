@@ -617,4 +617,145 @@ TEST_F(MediaServiceTest, CrossRequestImagesConditionTextAndRetainedFollowup) {
   EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
 }
 
+class PrefixMediaServiceTest : public MediaServiceTest {
+ protected:
+  void SetUp() override {
+    const char* prev_tail = std::getenv("LOOM_SERVE_PREFIX_TAIL");
+    const char* prev_min = std::getenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+    if (prev_tail) {
+      has_prev_tail_ = true;
+      prev_tail_ = prev_tail;
+    }
+    if (prev_min) {
+      has_prev_min_ = true;
+      prev_min_ = prev_min;
+    }
+    setenv("LOOM_SERVE_PREFIX_TAIL", "2", 1);
+    setenv("LOOM_SERVE_PREFIX_TAIL_MIN", "2", 1);
+    MediaServiceTest::SetUp();
+  }
+
+  void TearDown() override {
+    MediaServiceTest::TearDown();
+    if (has_prev_tail_) {
+      setenv("LOOM_SERVE_PREFIX_TAIL", prev_tail_.c_str(), 1);
+    } else {
+      unsetenv("LOOM_SERVE_PREFIX_TAIL");
+    }
+    if (has_prev_min_) {
+      setenv("LOOM_SERVE_PREFIX_TAIL_MIN", prev_min_.c_str(), 1);
+    } else {
+      unsetenv("LOOM_SERVE_PREFIX_TAIL_MIN");
+    }
+  }
+
+  loom_serve_text_options_t ModelOptions() const override {
+    auto options = SourceTextServiceTest::ModelOptions();
+    options.pool_capacity = 64;
+    return options;
+  }
+
+  loom_serve_text_service_options_t ServiceOptions() const override {
+    auto options = SourceTextServiceTest::ServiceOptions();
+    options.prefix_cache_capacity = 2;
+    options.session_cache_capacity = 0;
+    return options;
+  }
+
+  bool has_prev_tail_ = false;
+  bool has_prev_min_ = false;
+  std::string prev_tail_;
+  std::string prev_min_;
+};
+
+TEST_F(PrefixMediaServiceTest,
+       MultimodalPrefixCacheReusedWhenAppendingNewImage) {
+  if (!loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    return;
+  }
+  const std::string first =
+      ImageMessage("abxa", "image/x-portable-arbitrarymap", kPam, "low", "b");
+  const int client1 = Send(Request(first, 4));
+  loom_serve_http_connection_t* conn1 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(client1, interface_, &conn1));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle oracle1;
+  oracle1.Consume("abxa");
+  oracle1.Consume(Feature(511));
+  oracle1.Consume("b");
+  const auto response1 = Read(client1);
+  EXPECT_EQ(Content(response1), Complete(oracle1, 4));
+
+  // Turn 2 replays Turn 1's user message (with image A) followed by a
+  // different assistant message and a newly appended user message with image B.
+  // Even though image A sat within `tail` tokens of Turn 1's end (media_end=5,
+  // total=6), Turn 1 clamped the tail pause to media_end and captured a
+  // media-complete prefix of length 5. Turn 2 must reuse all 5 cached tokens
+  // and project only image B (count=1 cohort, feature=11).
+  const std::string second =
+      first + "," + Message("assistant", "aa") + "," +
+      ImageMessage("x", "image/x-portable-arbitrarymap", kAlphaPam, "low", "a");
+  const int client2 = Send(Request(second, 4));
+  loom_serve_http_connection_t* conn2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(client2, interface_, &conn2));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle oracle2;
+  oracle2.Consume("abxa");
+  oracle2.Consume(Feature(511));
+  oracle2.Consume("baa#x");
+  oracle2.Consume(Feature(11));
+  oracle2.Consume("a");
+  const auto response2 = Read(client2);
+  EXPECT_EQ(Content(response2), Complete(oracle2, 4));
+  EXPECT_NE(response2.find("\"cached_tokens\":5}"), std::string::npos)
+      << response2;
+  EXPECT_EQ(interface_.telemetry.counters->completed, 2u);
+  EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
+}
+
+TEST_F(PrefixMediaServiceTest,
+       MultimodalPreImageCheckpointSurvivesOldImageRetraction) {
+  if (!loom_serve_media_image_codec(LOOM_SERVE_MEDIA_IMAGE_FORMAT_PAM)) {
+    return;
+  }
+  // Turn 1 has 6 prefix tokens before image A ("abxabx", span_begin=6,
+  // margin=2, block_size=4), so the service automatically captures a pre-image
+  // rollback checkpoint at position 4 (media=[]) and a prompt-end tail
+  // checkpoint at position 7 (media=[kPam]).
+  const std::string first =
+      ImageMessage("abxabx", "image/x-portable-arbitrarymap", kPam, "low", "b");
+  const int client1 = Send(Request(first, 4));
+  loom_serve_http_connection_t* conn1 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(client1, interface_, &conn1));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle oracle1;
+  oracle1.Consume("abxabx");
+  oracle1.Consume(Feature(511));
+  oracle1.Consume("b");
+  EXPECT_EQ(Content(Read(client1)), Complete(oracle1, 4));
+
+  // Turn 2 simulates a rolling-window harness (e.g. OMP) retracting image A
+  // and its wrapper starting at position 4 while appending image B later.
+  // The tail checkpoint at position 7 cannot match (image A is gone), but the
+  // pre-image checkpoint at position 4 (media=[]) must match and reuse 4
+  // cached tokens!
+  const std::string second =
+      Message("user", "abxaa") + "," + Message("assistant", "aa") + "," +
+      ImageMessage("x", "image/x-portable-arbitrarymap", kAlphaPam, "low", "a");
+  const int client2 = Send(Request(second, 4));
+  loom_serve_http_connection_t* conn2 = nullptr;
+  ASSERT_NO_FATAL_FAILURE(Accept(client2, interface_, &conn2));
+  ASSERT_NO_FATAL_FAILURE(AdvanceUntil(interface_, [&] { return Idle(); }));
+  Oracle oracle2;
+  oracle2.Consume("abxaaaa#x");
+  oracle2.Consume(Feature(11));
+  oracle2.Consume("a");
+  const auto response2 = Read(client2);
+  EXPECT_EQ(Content(response2), Complete(oracle2, 4));
+  EXPECT_NE(response2.find("\"cached_tokens\":4}"), std::string::npos)
+      << response2;
+  EXPECT_EQ(interface_.telemetry.counters->completed, 2u);
+  EXPECT_EQ(interface_.telemetry.counters->rejected, 0u);
+}
+
 }  // namespace

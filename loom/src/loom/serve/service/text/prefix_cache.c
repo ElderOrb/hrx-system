@@ -43,20 +43,63 @@ void loom_serve_text_prefix_cache_deinitialize(
   memset(cache, 0, sizeof(*cache));
 }
 
-loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
+static bool loom_serve_text_prefix_entry_matches_media(
+    const loom_serve_text_prefix_entry_t* entry,
+    const loom_serve_text_chat_t* chat,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count) {
+  if (loom_serve_text_chat_media_identity_equal_chat(&entry->media, chat)) {
+    return true;
+  }
+  if (!entry->media_complete || !media_spans ||
+      !loom_serve_text_chat_media_identity_is_prefix(&entry->media, chat)) {
+    return false;
+  }
+  // Verify exact boundary alignment: all entry->media.count projections lie
+  // strictly inside [0, entry->count), no span straddles entry->count, and
+  // every newly appended projection starts at >= entry->count.
+  iree_host_size_t prefix_count = 0;
+  for (iree_host_size_t i = 0; i < media_span_count; ++i) {
+    const loom_serve_text_media_span_t* span = &media_spans[i];
+    const iree_host_size_t begin = (iree_host_size_t)span->input_offset;
+    const iree_host_size_t end = begin + (iree_host_size_t)span->input_count;
+    if (begin < entry->count) {
+      if (end > entry->count ||
+          (iree_host_size_t)span->projection_index >= entry->media.count) {
+        return false;
+      }
+      ++prefix_count;
+    } else if ((iree_host_size_t)span->projection_index < entry->media.count) {
+      return false;
+    }
+  }
+  return prefix_count == entry->media.count;
+}
+
+loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find_for_input(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
-    iree_host_size_t count, const int32_t* tokens) {
+    iree_host_size_t count, const int32_t* tokens,
+    const loom_serve_text_media_span_t* media_spans,
+    iree_host_size_t media_span_count) {
   loom_serve_text_prefix_entry_t* selected = NULL;
   for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
     loom_serve_text_prefix_entry_t* entry = &cache->entries[i];
     if (entry->state && entry->count < count &&
         (!selected || entry->count > selected->count) &&
-        loom_serve_text_chat_media_identity_equal_chat(&entry->media, chat) &&
+        loom_serve_text_prefix_entry_matches_media(entry, chat, media_spans,
+                                                   media_span_count) &&
         !memcmp(entry->tokens, tokens, entry->count * sizeof(*tokens))) {
       selected = entry;
     }
   }
   return selected;
+}
+
+loom_serve_text_prefix_entry_t* loom_serve_text_prefix_cache_find(
+    loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
+    iree_host_size_t count, const int32_t* tokens) {
+  return loom_serve_text_prefix_cache_find_for_input(cache, chat, count, tokens,
+                                                     NULL, 0);
 }
 
 void loom_serve_text_prefix_cache_touch(loom_serve_text_prefix_cache_t* cache,
@@ -130,6 +173,7 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     loom_serve_text_prefix_cache_t* cache, const loom_serve_text_chat_t* chat,
     loom_serve_text_row_t* row, iree_host_size_t count, const int32_t* tokens,
     iree_host_size_t extension_start, bool tail, bool pinned,
+    bool media_boundary, iree_host_size_t media_count, bool media_complete,
     const loom_serve_text_prefix_entry_t* protected_entry, bool* out_evicted,
     loom_runtime_execution_frontier_t* out_frontier,
     loom_serve_text_prefix_entry_t** out_entry) {
@@ -138,9 +182,38 @@ iree_status_t loom_serve_text_prefix_cache_submit(
   if (out_entry) {
     *out_entry = NULL;
   }
-  // Include equality when checking ancestors; admission itself is strict.
-  loom_serve_text_prefix_entry_t* ancestor =
-      loom_serve_text_prefix_cache_find(cache, chat, count + 1, tokens);
+  const iree_host_size_t record_media_count =
+      media_complete ? iree_min(media_count, chat->projections.count)
+                     : chat->projections.count;
+  // Find the longest matching ancestor whose recorded media identity matches
+  // the first |record_media_count| projections (or is a prefix for growing
+  // media-complete tail captures). Include equality; admission is strict.
+  loom_serve_text_prefix_entry_t* ancestor = NULL;
+  for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+    loom_serve_text_prefix_entry_t* cand = &cache->entries[i];
+    if (cand->state && cand->count <= count &&
+        (!ancestor || cand->count > ancestor->count) &&
+        loom_serve_text_chat_media_identity_equal_prefix(
+            &cand->media, chat, record_media_count) &&
+        !memcmp(cand->tokens, tokens, cand->count * sizeof(*tokens))) {
+      ancestor = cand;
+    }
+  }
+  if (!ancestor && tail && media_complete) {
+    // Allow a growing multimodal tail capture (with newly appended images) to
+    // take over its own unborrowed media-complete tail ancestor rather than
+    // occupying an extra cache slot.
+    for (iree_host_size_t i = 0; i < cache->capacity; ++i) {
+      loom_serve_text_prefix_entry_t* cand = &cache->entries[i];
+      if (cand->state && cand->tail && !cand->pinned && cand->media_complete &&
+          cand->count < count && (!ancestor || cand->count > ancestor->count) &&
+          cand->media.count <= record_media_count &&
+          loom_serve_text_chat_media_identity_is_prefix(&cand->media, chat) &&
+          !memcmp(cand->tokens, tokens, cand->count * sizeof(*tokens))) {
+        ancestor = cand;
+      }
+    }
+  }
   loom_serve_text_prefix_entry_t* entry = NULL;
   if (pinned) {
     if (ancestor && ancestor->count == count) {
@@ -159,10 +232,19 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     }
     // The previous turn's prompt-end frontier is covered by this one; reusing
     // its record keeps one growing conversation from filling the table.
-    // Never overwrite a pinned composable-context breakpoint.
+    // Never overwrite a pinned composable-context breakpoint or a pre-image
+    // checkpoint.
     if (ancestor && ancestor->tail && !ancestor->pinned &&
         loom_serve_text_prefix_cache_eligible(ancestor, protected_entry)) {
       entry = ancestor;
+    }
+  } else if (media_boundary) {
+    // Pre-image checkpoints preserve independent rollback frontiers before each
+    // image so rolling-window image retraction hits the pre-image state rather
+    // than re-prefilling from token 0. Skip only an exact duplicate.
+    if (ancestor && ancestor->count == count) {
+      loom_serve_text_prefix_cache_touch(cache, ancestor);
+      return iree_ok_status();
     }
   } else if (ancestor &&
              (cache->count == cache->capacity || count < extension_start ||
@@ -190,8 +272,8 @@ iree_status_t loom_serve_text_prefix_cache_submit(
       iree_make_const_byte_span(tokens, count * sizeof(*tokens)),
       (void**)&copy));
   loom_serve_text_chat_media_identity_t media = {0};
-  iree_status_t status = loom_serve_text_chat_media_identity_initialize(
-      chat, cache->host_allocator, &media);
+  iree_status_t status = loom_serve_text_chat_media_identity_initialize_prefix(
+      chat, record_media_count, cache->host_allocator, &media);
   if (!iree_status_is_ok(status)) {
     iree_allocator_free(cache->host_allocator, copy);
     return status;
@@ -207,6 +289,7 @@ iree_status_t loom_serve_text_prefix_cache_submit(
     entry->media = media;
     entry->tail = pinned ? false : tail;
     entry->pinned = pinned;
+    entry->media_complete = media_complete;
     entry->from_disk = false;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;
@@ -332,6 +415,7 @@ iree_status_t loom_serve_text_prefix_cache_import_cold(
     entry->pending = 0;
     entry->tail = pinned ? false : tail;
     entry->pinned = pinned;
+    entry->media_complete = tail;
     entry->from_disk = true;
     loom_serve_text_prefix_cache_touch(cache, entry);
     ++cache->count;

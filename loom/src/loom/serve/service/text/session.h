@@ -127,6 +127,15 @@ typedef struct loom_serve_text_session_t {
       // breakpoints, transferred from prepared input at admission.
       iree_host_size_t breakpoint_count;
       iree_host_size_t breakpoints[LOOM_SERVE_TEXT_MAX_CACHE_BREAKPOINTS];
+      // Full-prompt absolute token position strictly after the last media span
+      // in this request (zero when the request has no media projections).
+      iree_host_size_t media_end;
+      // Owned media spans transferred from preparation at admission, with
+      // input_offset relative to |media_spans_origin| (= retained_count at
+      // preparation time, 0 for full-prompt replay).
+      loom_serve_text_media_span_t* media_spans;
+      iree_host_size_t media_span_count;
+      iree_host_size_t media_spans_origin;
     } input;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;

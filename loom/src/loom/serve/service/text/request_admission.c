@@ -490,9 +490,11 @@ static iree_status_t loom_serve_text_prepare_media(
       service->pending.prepared.request;
   if (!pending->continuation.session && !pending->replay_prefix &&
       !pending->input.retained_count && !pending->checkpoint) {
-    service->pending.prepared.prefix = loom_serve_text_prefix_cache_find(
-        &service->prefixes, &pending->chat, pending->input.count,
-        pending->input.tokens);
+    service->pending.prepared.prefix =
+        loom_serve_text_prefix_cache_find_for_input(
+            &service->prefixes, &pending->chat, pending->input.count,
+            pending->input.tokens, pending->input.media_spans,
+            pending->input.media_span_count);
   }
   const bool disk_eligible =
       service->prefix_disk.store != NULL && !pending->continuation.session &&
@@ -652,6 +654,13 @@ static iree_status_t loom_serve_text_prepare_media(
       *out_state_capacity = service->completion.work == TEXT_WORK_NONE;
       return iree_ok_status();
     }
+    if (!pending->input.retained_count && !service->pending.prepared.cached &&
+        loom_serve_text_row_position(service->pending.prepared.session->row)) {
+      // Not continuing |session|'s resident history (any named session was
+      // already retained above). Release its obsolete KV/recurrent state before
+      // trimming and admitting image parameters.
+      loom_serve_text_reset_session(service, service->pending.prepared.session);
+    }
     IREE_RETURN_IF_ERROR(loom_serve_text_submit_trim(service));
     if (service->completion.work != TEXT_WORK_NONE) {
       return iree_ok_status();
@@ -701,6 +710,12 @@ static iree_status_t loom_serve_text_prepare_media(
         service->readiness.proactor, service->readiness.observer,
         service->host_allocator, &service->projector));
   }
+  if (service->completion.work == TEXT_WORK_NONE) {
+    IREE_RETURN_IF_ERROR(loom_serve_text_submit_trim(service));
+    if (service->completion.work != TEXT_WORK_NONE) {
+      return iree_ok_status();
+    }
+  }
   uint64_t consumer_bytes = 0;
   IREE_RETURN_IF_ERROR(loom_serve_text_reservation_memory_footprint(
       &pending->continuation.reservation, &consumer_bytes));
@@ -714,6 +729,8 @@ static iree_status_t loom_serve_text_reject_prepared(
   loom_serve_text_pending_request_t* pending =
       service->pending.prepared.request;
   const iree_host_size_t index = service->pending.prepared.index;
+  loom_runtime_residency_cancel_admission(
+      loom_serve_text_model_residency(service->model));
   loom_serve_text_media_projector_cancel(service->projector, pending->media);
   status = loom_serve_text_pending_request_reject(
       pending, &service->telemetry, status, service->host_allocator);
@@ -868,6 +885,13 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
     loom_serve_text_pending_request_t* pending =
         service->pending.prepared.request;
     loom_serve_text_session_t* session = service->pending.prepared.session;
+    if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING) ||
+        !pending->consumer.vtable->is_open(pending->consumer.self)) {
+      loom_runtime_residency_cancel_admission(
+          loom_serve_text_model_residency(service->model));
+      loom_serve_text_pending_cancel(service, service->pending.prepared.index);
+      continue;
+    }
     const iree_host_size_t retained_count = pending->input.retained_count;
     const iree_host_size_t reservation = pending->reservation;
     bool media_ready = true;
@@ -875,6 +899,42 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
     status =
         loom_serve_text_prepare_media(service, &media_ready, &state_capacity);
     if (!iree_status_is_ok(status)) {
+      if (iree_status_code(status) == IREE_STATUS_RESOURCE_EXHAUSTED &&
+          pending->media) {
+        bool reclaimed =
+            loom_serve_text_prefix_cache_evict(
+                &service->prefixes, service->pending.prepared.prefix) ||
+            loom_serve_text_session_cache_evict(
+                &service->cache, service->row_count, service->sessions, session,
+                service->pending.prepared.cached, &service->telemetry);
+        if (reclaimed) {
+          // Deinitialize the tentative continuation before trimming so
+          // prepared_reservations clears and compaction/unmapping can actually
+          // release the evicted cache slabs while keeping prepared.prefix.
+          loom_serve_text_pending_continuation_deinitialize(
+              &pending->continuation);
+        } else if (service->pending.prepared.prefix) {
+          loom_serve_text_pending_continuation_deinitialize(
+              &pending->continuation);
+          if (!service->pending.prepared.prefix->pending) {
+            loom_serve_text_prefix_cache_release(
+                &service->prefixes, service->pending.prepared.prefix);
+          }
+          service->pending.prepared.prefix = NULL;
+          pending->replay_prefix = true;
+          reclaimed = true;
+        }
+        if (reclaimed) {
+          iree_status_ignore(status);
+          status = iree_ok_status();
+          loom_serve_text_media_projector_cancel(service->projector,
+                                                 pending->media);
+          loom_serve_text_media_request_free(pending->media);
+          pending->media = NULL;
+          service->pool.trim.pending = true;
+          continue;
+        }
+      }
       status = loom_serve_text_reject_prepared(service, status);
       continue;
     }
@@ -935,15 +995,99 @@ iree_status_t loom_serve_text_admit_pending(loom_serve_text_service_t* service,
       break;
     }
     if (admission == TEXT_ADMISSION_QUEUED) {
+      bool active =
+          loom_serve_text_media_projector_is_pending(service->projector) ||
+          loom_runtime_residency_has_active_work(
+              loom_serve_text_model_residency(service->model));
+      for (iree_host_size_t i = 0; i < service->row_count; ++i) {
+        active |= service->sessions[i]->request.consumer.self != NULL;
+      }
+      if (!active && pending->media) {
+        // All runtime work is idle; the only retained residency output_bytes
+        // belong to queued media continuations blocked behind this head-of-queue
+        // request. First release any stale pre-media continuation so admission
+        // can replan cleanly while keeping the prefix; only if replanning still
+        // fails, drop opportunistic prefix sharing or reject with
+        // RESOURCE_EXHAUSTED instead of self-deadlocking forever.
+        if (service->pending.prepared.prefix) {
+          if (pending->continuation.session) {
+            loom_serve_text_pending_continuation_deinitialize(
+                &pending->continuation);
+            service->pool.trim.pending = true;
+            status = loom_serve_text_submit_trim(service);
+            if (!iree_status_is_ok(status) ||
+                service->completion.work != TEXT_WORK_NONE) {
+              break;
+            }
+            continue;
+          }
+          if (loom_serve_text_prefix_cache_evict(
+                  &service->prefixes, service->pending.prepared.prefix) ||
+              loom_serve_text_session_cache_evict(
+                  &service->cache, service->row_count, service->sessions,
+                  session, service->pending.prepared.cached,
+                  &service->telemetry)) {
+            service->pool.trim.pending = true;
+            status = loom_serve_text_submit_trim(service);
+            if (!iree_status_is_ok(status) ||
+                service->completion.work != TEXT_WORK_NONE) {
+              break;
+            }
+            continue;
+          }
+          if (!service->pending.prepared.prefix->pending) {
+            loom_serve_text_prefix_cache_release(
+                &service->prefixes, service->pending.prepared.prefix);
+          }
+          service->pending.prepared.prefix = NULL;
+          pending->replay_prefix = true;
+          service->pool.trim.pending = true;
+          continue;
+        }
+        status = loom_serve_text_reject_prepared(
+            service,
+            iree_make_status(
+                IREE_STATUS_RESOURCE_EXHAUSTED,
+                "retained state leaves insufficient completion capacity; "
+                "release a checkpoint, lower max_tokens, or use elastic backing "
+                "with a larger memory budget"));
+        continue;
+      }
       break;
     }
     if (admission == TEXT_ADMISSION_CAPACITY ||
         admission == TEXT_ADMISSION_STATE_CAPACITY) {
       if (service->pending.prepared.prefix) {
+        if (pending->continuation.session) {
+          // Retry with a replannable reservation before discarding a valid
+          // prefix hit.
+          loom_serve_text_pending_continuation_deinitialize(
+              &pending->continuation);
+          service->pool.trim.pending = true;
+          status = loom_serve_text_submit_trim(service);
+          if (!iree_status_is_ok(status) ||
+              service->completion.work != TEXT_WORK_NONE) {
+            break;
+          }
+          continue;
+        }
+        // Evict other prefix/session caches and trim their backing slabs before
+        // discarding this request's own matched prefix hit.
+        if (loom_serve_text_prefix_cache_evict(
+                &service->prefixes, service->pending.prepared.prefix) ||
+            loom_serve_text_session_cache_evict(
+                &service->cache, service->row_count, service->sessions, session,
+                service->pending.prepared.cached, &service->telemetry)) {
+          service->pool.trim.pending = true;
+          status = loom_serve_text_submit_trim(service);
+          if (!iree_status_is_ok(status) ||
+              service->completion.work != TEXT_WORK_NONE) {
+            break;
+          }
+          continue;
+        }
         // Opportunistic sharing must not make an otherwise fitting request
         // impossible. The original full replay tokens remain unchanged.
-        loom_serve_text_pending_continuation_deinitialize(
-            &pending->continuation);
         if (!service->pending.prepared.prefix->pending) {
           loom_serve_text_prefix_cache_release(
               &service->prefixes, service->pending.prepared.prefix);

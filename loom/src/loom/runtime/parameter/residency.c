@@ -1165,6 +1165,30 @@ static bool loom_runtime_residency_parameter_budget(
 // owner turn. Other invocation pins release through the serialized owner.
 // Persistent protection must still leave room for the incoming working set.
 // This residency's own nested consumers remain its caller's responsibility.
+bool loom_runtime_residency_has_active_work(
+    const loom_runtime_residency_t* residency) {
+  if (!residency || !residency->cache) {
+    return false;
+  }
+  loom_runtime_residency_cache_t* cache = residency->cache;
+  if (cache->pool && loom_runtime_memory_pool_is_pending(cache->pool)) {
+    return true;
+  }
+  if (loom_runtime_residency_cache_is_reclaiming(cache)) {
+    return true;
+  }
+  if (cache->admission.first && cache->admission.first != residency) {
+    return true;
+  }
+  for (const loom_runtime_residency_t* entry = cache->oldest; entry;
+       entry = entry->next) {
+    if (entry != residency && entry->pin_count) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool loom_runtime_residency_can_wait_for_consumers(
     loom_runtime_residency_t* residency) {
   loom_runtime_residency_cache_t* cache = residency->cache;

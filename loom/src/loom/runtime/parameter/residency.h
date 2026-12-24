@@ -325,6 +325,14 @@ iree_status_t loom_runtime_residency_try_admit_state(
 void loom_runtime_residency_cancel_admission(
     loom_runtime_residency_t* residency);
 
+// Returns true when in-flight runtime work outside retained output_bytes can
+// still free capacity (pending pool operations, active reclamation, another
+// pinned residency, or an earlier admission waiter). Callers use this to
+// distinguish genuine backpressure from self-deadlocks where the waiting
+// request owns the only live cache->output_bytes.
+bool loom_runtime_residency_has_active_work(
+    const loom_runtime_residency_t* residency);
+
 // Invocation admission: capacity denial is an execution error. Like
 // try_acquire this only enqueues activation and does not wait for readiness.
 // New-work schedulers use try_admit; accepted consumers use acquire directly.

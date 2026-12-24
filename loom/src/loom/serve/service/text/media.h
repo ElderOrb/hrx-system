@@ -191,6 +191,13 @@ iree_status_t loom_serve_text_chat_media_identity_initialize(
     const loom_serve_text_chat_t* chat, iree_allocator_t host_allocator,
     loom_serve_text_chat_media_identity_t* out_identity);
 
+// Captures the ordered image semantics of only the first |count| projections
+// of |chat| (clamped to chat->projections.count). Failure zeros |out_identity|.
+iree_status_t loom_serve_text_chat_media_identity_initialize_prefix(
+    const loom_serve_text_chat_t* chat, iree_host_size_t count,
+    iree_allocator_t host_allocator,
+    loom_serve_text_chat_media_identity_t* out_identity);
+
 // Copies an identity reference. Source and target may be released
 // independently.
 void loom_serve_text_chat_media_identity_retain(
@@ -205,6 +212,11 @@ void loom_serve_text_chat_media_identity_deinitialize(
 bool loom_serve_text_chat_media_identity_equal_chat(
     const loom_serve_text_chat_media_identity_t* identity,
     const loom_serve_text_chat_t* chat);
+
+// Whether the identity matches the first |count| projections of |chat| exactly.
+bool loom_serve_text_chat_media_identity_equal_prefix(
+    const loom_serve_text_chat_media_identity_t* identity,
+    const loom_serve_text_chat_t* chat, iree_host_size_t count);
 
 // Whether the identity is an exact ordered prefix of the request images.
 bool loom_serve_text_chat_media_identity_is_prefix(

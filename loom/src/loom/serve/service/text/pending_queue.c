@@ -204,6 +204,17 @@ iree_status_t loom_serve_text_pending_queue_admit(
   const iree_host_size_t input_count = pending->input.count - input_origin;
   const iree_host_size_t retained_count =
       pending->input.retained_count + input_origin;
+  iree_host_size_t media_end =
+      pending->chat.projections.count ? pending->input.retained_count : 0;
+  for (iree_host_size_t i = 0; i < pending->input.media_span_count; ++i) {
+    const loom_serve_text_media_span_t* span = &pending->input.media_spans[i];
+    const iree_host_size_t span_end =
+        pending->input.retained_count + (iree_host_size_t)span->input_offset +
+        (iree_host_size_t)span->input_count;
+    if (span_end > media_end) {
+      media_end = span_end;
+    }
+  }
   const iree_host_size_t reservation = pending->reservation;
   const iree_host_size_t restored_bytes = queue->prepared.restored_bytes;
   loom_serve_text_pending_request_t request = *pending;
@@ -233,6 +244,11 @@ iree_status_t loom_serve_text_pending_queue_admit(
              session->history.count != pending->input.retained_count) {
     loom_serve_text_session_reset_history(session);
   }
+  const iree_host_size_t media_spans_origin = pending->input.retained_count;
+  loom_serve_text_media_span_t* media_spans = pending->input.media_spans;
+  const iree_host_size_t media_span_count = pending->input.media_span_count;
+  pending->input.media_spans = NULL;
+  pending->input.media_span_count = 0;
   session->request.input.storage = pending->input.token_storage;
   pending->input.token_storage = NULL;
   pending->owned_body = NULL;
@@ -275,6 +291,10 @@ iree_status_t loom_serve_text_pending_queue_admit(
   session->request.phase = LOOM_SERVE_TEXT_REQUEST_PREFILL;
   session->request.input.count = input_count;
   session->request.input.origin = input_origin;
+  session->request.input.media_end = media_end;
+  session->request.input.media_spans = media_spans;
+  session->request.input.media_span_count = media_span_count;
+  session->request.input.media_spans_origin = media_spans_origin;
   session->request.input.breakpoint_count = request.input.breakpoint_count;
   if (request.input.breakpoint_count) {
     memcpy(session->request.input.breakpoints, request.input.breakpoints,
